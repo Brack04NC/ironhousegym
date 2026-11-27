@@ -1,0 +1,38 @@
+export type Member={id:string;name:string;email:string;role:'admin'|'user';status:'active'|'suspended';created_at:string;workout_count?:number;entry_count?:number;last_entry?:string|null};
+export type Exercise={equipment?:'free'|'machine';archived?:number;id:string;owner_id:string|null;name:string;muscle:string;description:string};
+export type Workout={id:string;member_id:string;creator_id:string;title:string;description:string;official:number;archived:number;version:number;created_at:string;updated_at:string;member_name?:string};
+export type WorkoutItem={machine_id?:string|null;machine_name?:string;id:string;workout_id:string;exercise_id:string;position:number;sets:number;reps:string;target_weight:number|null;notes:string;description:string};
+export type Annotation={member_id:string;item_id:string;weight:number|null;note:string;updated_at:string};
+export type Entry={speed?:number|null;kind?:string;duration?:number|null;distance?:number|null;id:string;member_id:string;exercise_id:string;workout_id:string|null;weight:number;reps:number;sets:number;note:string;performed_at:string;created_at:string};
+export type GymData={initialized:boolean;identity:{name:string;email:string};member?:Member;selectedMember?:Member;members:Member[];exercises:Exercise[];workouts:Workout[];items:WorkoutItem[];annotations:Annotation[];entries:Entry[];adminWorkouts:Workout[];machines:Machine[];machineSettings:MachineSettings[]};
+// Include broad categories for existing exercises and specific training groups.
+export const MUSCLES=[
+ 'Petto','Pettorali superiori','Pettorali inferiori',
+ 'Dorso','Dorsali','Trapezi','Romboidi','Lombari','Erettori spinali',
+ 'Spalle','Deltoidi anteriori','Deltoidi laterali','Deltoidi posteriori','Cuffia dei rotatori',
+ 'Bicipiti','Brachiale','Brachioradiale','Tricipiti','Avambracci',
+ 'Gambe','Quadricipiti','Ischiocrurali','Glutei','Adduttori','Abduttori','Flessori dell’anca','Polpacci','Tibiali',
+ 'Core','Addominali','Obliqui','Trasverso dell’addome','Serrato anteriore',
+ 'Collo','Full body','Cardio','Corsi',
+];
+
+export const MUSCLE_GROUPS=[
+ {name:'Petto',parts:['Pettorali superiori','Pettorali inferiori']},
+ {name:'Dorso',parts:['Dorsali','Trapezi','Romboidi','Lombari','Erettori spinali']},
+ {name:'Spalle',parts:['Deltoidi anteriori','Deltoidi laterali','Deltoidi posteriori','Cuffia dei rotatori']},
+ {name:'Braccia',parts:['Bicipiti','Brachiale','Brachioradiale','Tricipiti','Avambracci']},
+ {name:'Gambe',parts:['Quadricipiti','Ischiocrurali','Glutei','Adduttori','Abduttori','Flessori dell’anca','Polpacci','Tibiali']},
+ {name:'Core',parts:['Addominali','Obliqui','Trasverso dell’addome','Serrato anteriore']},
+ {name:'Collo',parts:[]}, {name:'Full body',parts:[]}, {name:'Cardio',parts:[]}, {name:'Corsi',parts:[]},
+];
+export function matchesMuscle(category:string,selected:string){
+ if(selected==='all')return true;
+ const group=MUSCLE_GROUPS.find(g=>g.name===selected);
+ return category===selected||!!group?.parts.includes(category);
+}
+
+export type MachineField={id:string;label:string;type:'text'|'number'|'boolean';value:string};
+export type Machine={id:string;exercise_id:string|null;name:string;muscle:string;description:string;status:'available'|'maintenance';settings:MachineField[]};
+export type MachineSettings={member_id:string;machine_id:string;fields:MachineField[];version:number;updated_at:string};
+
+export const CARDIO_EXERCISES=[{id:'cardio-run',name:'Corsa'},{id:'cardio-elliptical',name:'Ellittica'},{id:'cardio-stairs',name:'Scale mobili / Stair climber'},{id:'cardio-treadmill',name:'Tapis roulant'},{id:'cardio-bike',name:'Cyclette'}];

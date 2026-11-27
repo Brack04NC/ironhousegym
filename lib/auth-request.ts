@@ -1,0 +1,10 @@
+import {AuthError} from './gym-auth';
+export async function readLimitedJson(req:Request,limit=8192):Promise<unknown>{
+ if(Number(req.headers.get('content-length')||0)>limit)throw new AuthError(413,'La richiesta è troppo grande.');
+ const reader=req.body?.getReader();if(!reader)throw new SyntaxError();
+ const parts:Uint8Array[]=[];let length=0;
+ try{for(;;){const {done,value}=await reader.read();if(done)break;length+=value.byteLength;if(length>limit){await reader.cancel();throw new AuthError(413,'La richiesta è troppo grande.');}parts.push(value);}}
+ finally{reader.releaseLock();}
+ const bytes=new Uint8Array(length);let offset=0;for(const part of parts){bytes.set(part,offset);offset+=part.length;}
+ return JSON.parse(new TextDecoder().decode(bytes));
+}

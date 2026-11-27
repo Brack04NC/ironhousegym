@@ -1,0 +1,65 @@
+{
+  "$schema": "node_modules/wrangler/config-schema.json",
+  "name": "iron-house-gym-local",
+  "main": "deployment/cloudflare/worker.ts",
+  "compatibility_date": "2026-05-15",
+  "compatibility_flags": [
+    "nodejs_compat"
+  ],
+  "workers_dev": true,
+  "vars": {
+    "AUTH_MODE": "standalone",
+    "INVITE_EMAIL_ENABLED": "false",
+    "INVITE_EMAIL_FROM": ""
+  },
+  "d1_databases": [
+    {
+      "binding": "DB",
+      "database_name": "iron-house-gym-local",
+      "database_id": "00000000-0000-4000-8000-000000000000",
+      "migrations_dir": "drizzle"
+    }
+  ],
+  "observability": {
+    "enabled": true,
+    "head_sampling_rate": 0.1
+  },
+  "env": {
+    "staging": {
+      "name": "iron-house-gym-staging",
+      "vars": {
+        "AUTH_MODE": "standalone",
+        "INVITE_EMAIL_ENABLED": "false",
+        "INVITE_EMAIL_FROM": "",
+        "PUBLIC_APP_URL": "",
+        "GOOGLE_CLIENT_ID": ""
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "iron-house-gym-staging-db",
+          "database_id": "00000000-0000-4000-8000-000000000000",
+          "migrations_dir": "drizzle"
+        }
+      ]
+    },
+    "production": {
+      "name": "iron-house-gym",
+      "vars": {
+        "AUTH_MODE": "standalone",
+        "INVITE_EMAIL_ENABLED": "false",
+        "INVITE_EMAIL_FROM": "",
+        "PUBLIC_APP_URL": "",
+        "GOOGLE_CLIENT_ID": ""
+      },
+      "d1_databases": [
+        {
+          "binding": "DB",
+          "database_name": "iron-house-gym-db",
+          "database_id": "00000000-0000-4000-8000-000000000000",
+          "migrations_dir": "drizzle"
+        }
+      ]
+    }
+  }
+}

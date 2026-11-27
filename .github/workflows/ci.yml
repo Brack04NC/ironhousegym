@@ -1,0 +1,36 @@
+name: Verifiche
+on: [push, pull_request]
+permissions:
+  contents: read
+jobs:
+  verifica:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version-file: .node-version
+      - uses: pnpm/action-setup@v4
+      - run: pnpm install --frozen-lockfile
+      - run: pnpm run lint
+      - run: pnpm exec tsc --noEmit
+      - run: pnpm test
+      - run: pnpm run db:local
+      - run: pnpm run build
+      - name: Verifica Worker compilato e D1 locale
+        run: |
+          pnpm run start --port 8787 > "$RUNNER_TEMP/worker.log" 2>&1 &
+          server_pid=$!
+          trap 'kill "$server_pid" 2>/dev/null || true' EXIT
+          curl --retry 15 --retry-connrefused --retry-delay 1 --max-time 5 -fsS http://127.0.0.1:8787/api/health |
+            jq -e '.status == "ok" and .schema == "ready"'
+          curl -fsS http://127.0.0.1:8787/ > "$RUNNER_TEMP/gym.html"
+          grep -qi 'password' "$RUNNER_TEMP/gym.html"
+          test "$(curl -sS -o /dev/null -w '%{http_code}' http://127.0.0.1:8787/api/gym)" = 401
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - run: python -m pip install playwright==1.62.0
+      - run: python -m playwright install --with-deps chromium
+      - run: python tests/offline-browser.py

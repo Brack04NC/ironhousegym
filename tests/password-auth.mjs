@@ -1,0 +1,94 @@
+import assert from 'node:assert/strict';
+import {DatabaseSync} from 'node:sqlite';
+import {readFile,readdir,mkdir,rm} from 'node:fs/promises';
+import {resolve} from 'node:path';
+import {pathToFileURL} from 'node:url';
+const folder=(await readdir('node_modules/.pnpm')).find(x=>x.startsWith('esbuild@'));
+const {build}=await import(pathToFileURL(resolve('node_modules/.pnpm',folder,'node_modules/esbuild/lib/main.js')).href);
+const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON');
+for(const file of (await readdir('drizzle')).filter(x=>x.endsWith('.sql')).sort())db.exec(await readFile('drizzle/'+file,'utf8'));
+class Statement{
+ constructor(sql,params=[]){this.sql=sql;this.params=params;}
+ bind(...params){return new Statement(this.sql,params);}
+ async first(){return db.prepare(this.sql).get(...this.params)??null;}
+ async all(){return {success:true,results:db.prepare(this.sql).all(...this.params),meta:{changes:Number(db.prepare('SELECT changes() n').get().n)}};}
+ async run(){const r=db.prepare(this.sql).run(...this.params);return {success:true,results:[],meta:{changes:Number(r.changes)}};}
+}
+let queue=Promise.resolve();
+globalThis.__passwordEnv={DB:{prepare:sql=>new Statement(sql),batch:statements=>{
+ const operation=queue.then(async()=>{db.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.all());db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}});
+ queue=operation.catch(()=>{});return operation;
+}}};
+await mkdir('.sites-runtime',{recursive:true});
+const compiled=resolve('.sites-runtime/password-auth-tests.mjs');
+await build({stdin:{contents:`export * as password from './app/api/auth/password/route.ts'; export * as gym from './app/api/gym/route.ts'; export * as auth from './lib/gym-auth.ts'; export * as hashing from './lib/password-hash.ts'; export * as logout from './app/api/auth/logout/route.ts';`,resolveDir:process.cwd(),loader:'ts'},outfile:compiled,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:[{name:'password-env',setup(b){b.onResolve({filter:/^cloudflare:workers$/},()=>({path:'env',namespace:'password-test'}));b.onLoad({filter:/.*/,namespace:'password-test'},()=>({contents:'export const env=globalThis.__passwordEnv;',loader:'js'}));}}]});
+const {password,gym,auth,hashing,logout}=await import(pathToFileURL(compiled).href);
+const origin='https://gym.test',pw='Una frase segreta di prova 2026!',pw2='Una nuova frase riservata 2026!';
+const native={'oai-authenticated-user-id':'owner','oai-authenticated-user-email':'owner@gmail.com'};
+let checks=0,ip=1;
+function equal(a,b,message){assert.deepEqual(a,b,message);checks++;}
+function ok(value,message){assert.ok(value,message);checks++;}
+function cookie(response){return response.headers.getSetCookie().find(x=>x.startsWith(auth.GOOGLE_SESSION_COOKIE+'='))?.split(';')[0];}
+function resetLimits(){db.exec('DELETE FROM auth_rate_limits');}
+async function post(body,headers={},expected=200){
+ const response=await password.POST(new Request(origin+'/api/auth/password',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json','CF-Connecting-IP':'192.0.2.'+ip++,...headers},body:JSON.stringify(body)}));
+ const data=await response.json();if(expected!==null)equal(response.status,expected,data.error||'password response');return {response,data,session:cookie(response)};
+}
+async function login(identifier,passwordValue=pw,expected=200){return post({action:'login',identifier,password:passwordValue},{},expected);}
+function tokenFrom(data){return new URLSearchParams(new URL(data.url).hash.slice(1)).get('attiva');}
+async function invite(session,id='alice',expected=200,currentPassword=pw){return post({action:'invite',memberId:id,currentPassword},{Cookie:session},expected);}
+try{
+ db.prepare("INSERT INTO gym(id,owner_auth_id,created_at) VALUES('main','owner',?)").run(new Date().toISOString());
+ for(const [id,email,role,status]of [['owner','owner@gmail.com','admin','active'],['alice','alice@example.test','user','active'],['bob','bob@example.test','user','active'],['blocked','blocked@example.test','user','suspended']])db.prepare('INSERT INTO members(id,auth_id,name,email,role,status,created_at) VALUES(?,?,?,?,?,?,?)').run(id,id==='owner'?'owner':null,id,email,role,status,new Date().toISOString());
+ const encoded=await hashing.passwordHash(pw),encoded2=await hashing.passwordHash(pw);
+ ok(encoded!==encoded2,'individual random salts');ok(!encoded.includes(pw),'no plaintext password');ok(await hashing.passwordMatches(pw,encoded),'scrypt verification');equal(await hashing.passwordMatches('bad',encoded),false,'wrong password rejected');equal(await hashing.passwordMatches(pw,null),false,'missing account dummy verification');
+ const anon=await password.GET(new Request(origin+'/api/auth/password'));equal(anon.status,401,'anonymous settings denied');
+ await post({action:'save',username:'evil',password:pw},{},401);
+ await post({action:'login',identifier:'owner@gmail.com',password:pw},{Origin:'https://attacker.test'},403);
+ await post({action:'login',identifier:'owner@gmail.com',password:pw},{Origin:''},403);
+ await post({action:'login',identifier:'owner@gmail.com',password:pw},{'Content-Type':'text/plain'},415);
+ await post({action:'save',username:'bad@alias',password:pw},native,400);
+ await post({action:'save',username:'owner',password:'short'},native,400);
+ const owner=await post({action:'save',username:'Owner.Gym',password:pw},native);
+ ok(owner.session,'password cookie created');ok(owner.response.headers.getSetCookie().some(c=>c.includes('HttpOnly')&&c.includes('Secure')&&c.includes('SameSite=Lax')&&c.includes('Path=/')),'secure session cookie');
+ let identity=await auth.gymIdentity(new Headers({Cookie:owner.session}));equal(identity.provider,'password','password identity');equal(identity.memberId,'owner','same member ID');
+ globalThis.__passwordEnv.GOOGLE_CLIENT_ID='';ok(await auth.gymIdentity(new Headers({Cookie:owner.session})),'password independent of Google config');
+ resetLimits();const ownerByName=await login('OWNER.GYM');const ownerByEmail=await login(' OWNER@GMAIL.COM ');ok(ownerByName.session&&ownerByEmail.session,'username and email logins');
+ await invite(owner.session,'alice',401,'wrong password');
+ const link=await invite(owner.session);const activation=tokenFrom(link.data);
+ equal(activation.length,43,'random activation token');ok(!link.data.url.split('#')[0].includes(activation),'token stays in fragment');ok(!db.prepare('SELECT token_hash FROM password_setup_tokens').get().token_hash.includes(activation),'only token hash stored');
+ await post({action:'activate',token:activation,username:'alice.fit',password:'short'},{},400);
+ await post({action:'activate',token:activation,username:'OWNER.GYM',password:pw},{},409);
+ equal(db.prepare('SELECT count(*) n FROM member_credentials WHERE member_id=?').get('alice').n,0,'duplicate alias rollback');
+ const activated=await post({action:'activate',token:activation,username:'Alice.Fit',password:pw});
+ equal((await auth.gymIdentity(new Headers({Cookie:activated.session}))).memberId,'alice','activation same member');
+ await post({action:'activate',token:activation,username:'alice.fit',password:pw},{},400);
+ resetLimits();const alice=await login('ALICE.FIT');await login('alice@example.test');
+ const wrong=await login('alice.fit','not the password',401),unknown=await login('nobody@example.test','not the password',401);equal(wrong.data.error,unknown.data.error,'no account enumeration');
+ await post({action:'invite',memberId:'owner',currentPassword:pw},{Cookie:alice.session},403);
+ let g=await gym.GET(new Request(origin+'/api/gym?member=owner',{headers:{Cookie:alice.session}}));equal(g.status,403,'member cannot read other members');
+ g=await gym.GET(new Request(origin+'/api/gym',{headers:{Cookie:alice.session}}));const data=await g.json();equal(g.status,200,'password gym data');equal(data.member.id,'alice','same app member');ok(!JSON.stringify(data).includes('password_hash'),'hashes not returned');
+ const role=await gym.POST(new Request(origin+'/api/gym',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:alice.session},body:JSON.stringify({action:'member',name:'Malicious admin',email:'attack@example.test',role:'admin',status:'active'})}));equal(role.status,403,'member cannot grant admin');
+ const csrf=await gym.POST(new Request(origin+'/api/gym',{method:'POST',headers:{'Content-Type':'application/json',Cookie:alice.session},body:JSON.stringify({action:'entry'})}));equal(csrf.status,403,'password gym actions require origin');
+ resetLimits();await post({action:'save',username:'alice.new',password:pw2,currentPassword:'bad'},{Cookie:alice.session},401);
+ const saved=await post({action:'save',username:'Alice.New',password:pw2,currentPassword:pw},{Cookie:alice.session});
+ equal(await auth.gymIdentity(new Headers({Cookie:alice.session})),null,'old session revoked');equal(await auth.gymIdentity(new Headers({Cookie:activated.session})),null,'all sessions revoked');ok(await auth.gymIdentity(new Headers({Cookie:saved.session})),'new session kept');
+ await login('alice.fit',pw,401);await login('alice.new',pw,401);resetLimits();const aliceNew=await login('ALICE.NEW',pw2);await login('alice@example.test',pw2);
+ const logoutResponse=await logout.GET(new Request(origin+'/api/auth/logout',{headers:{Cookie:aliceNew.session}}));equal(logoutResponse.status,303,'logout redirect');equal(await auth.gymIdentity(new Headers({Cookie:aliceNew.session})),null,'logout revokes password session');
+ resetLimits();const expiredLink=await invite(owner.session,'bob');const expiredToken=tokenFrom(expiredLink.data);db.exec('UPDATE password_setup_tokens SET expires_at=0');await post({action:'activate',token:expiredToken,username:'bob',password:pw},{},400);
+ const stale=await invite(owner.session,'bob');const fresh=await invite(owner.session,'bob');await post({action:'activate',token:tokenFrom(stale.data),username:'bob',password:pw},{},400);
+ const race=await Promise.all([post({action:'activate',token:tokenFrom(fresh.data),username:'bob.one',password:pw},{},null),post({action:'activate',token:tokenFrom(fresh.data),username:'bob.two',password:pw},{},null)]);
+ equal(race.map(r=>r.response.status).sort(),[200,400],'activation consumed atomically');
+ resetLimits();await invite(owner.session,'blocked',400);
+ db.prepare("UPDATE members SET status='suspended' WHERE id='alice'").run();await login('alice.new',pw2,401);equal(await auth.gymIdentity(new Headers({Cookie:saved.session})),null,'suspension ends access');
+ resetLimits();for(let n=0;n<10;n++)await login('missing@example.test','wrong',401);const locked=await login('missing@example.test','wrong',429);equal(locked.response.headers.get('Retry-After'),'600','rate limit retry hint');
+ db.exec('UPDATE auth_rate_limits SET expires_at=0');await login('missing@example.test','wrong',401);
+ resetLimits();await post({action:'login',identifier:'x'.repeat(9000),password:pw},{},413);
+ // An existing, recently verified Google session may recover a forgotten password.
+ db.prepare("UPDATE members SET google_subject='google-owner' WHERE id='owner'").run();globalThis.__passwordEnv.GOOGLE_CLIENT_ID='123-valid.apps.googleusercontent.com';
+ const googleToken=auth.secret();db.prepare("INSERT INTO google_sessions(token_hash,member_id,expires_at,created_at,provider) VALUES(?,?,?,?,'google')").run(await auth.hash(googleToken),'owner',Math.floor(Date.now()/1000)+3600,new Date().toISOString());
+ const googleCookie=auth.GOOGLE_SESSION_COOKIE+'='+googleToken;
+ const recovered=await post({action:'save',username:'owner.gym',password:pw2},{Cookie:googleCookie});ok(recovered.session,'Google password recovery');equal(await auth.gymIdentity(new Headers({Cookie:owner.session})),null,'recovery revokes old password sessions');
+ resetLimits();await login('owner.gym',pw,401);await login('owner.gym',pw2);
+ console.log(JSON.stringify({passed:checks,verified:['migration','scrypt salts','username/email login','Google recovery','single-use activation','expiry','activation race','duplicate username rollback','CSRF','roles and data ownership','suspension','session rotation','logout','rate limits','request limits']}));
+}finally{db.close();await rm(compiled,{force:true});}
