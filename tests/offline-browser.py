@@ -5,6 +5,7 @@ Set CHROMIUM_EXECUTABLE for a system browser, or install Playwright's Chromium.
 """
 import hashlib
 import os
+import re
 from pathlib import Path
 import secrets
 import shutil
@@ -36,7 +37,7 @@ def seed_local_db(directory, env):
     passwords = [secrets.token_urlsafe(24) for _ in range(2)]
     sql = ["INSERT INTO gym(id,owner_auth_id,machine_catalog_version,created_at)"
            " VALUES ('main','fixture-owner',1,CURRENT_TIMESTAMP);",
-           "INSERT INTO exercises(id,name,muscle) VALUES ('bench','Panca di prova','Petto');"]
+           "INSERT INTO exercises(id,name,muscle) VALUES ('bench','Panca di prova','Petto'),('bike','Spinning di prova','Cardio');"]
     for i, name in enumerate([ATHLETE_NAME, "Secondo atleta"]):
         salt = secrets.token_hex(16)
         digest = hashlib.scrypt(passwords[i].encode(), salt=salt.encode(), n=16384, r=8, p=5, dklen=32).hex()
@@ -111,6 +112,13 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     dialog.get_by_label("Note dell’allenamento").fill(ENTRY_NOTE)
     dialog.get_by_role("button", name="Registra prestazione").click()
     expect(dialog).to_have_count(0)
+    page.get_by_role("button", name="Esercizi e record", exact=True).click()
+    page.get_by_role("button", name=re.compile("Spinning di prova")).first.click()
+    page.get_by_role("button", name="Registra progressione", exact=True).click()
+    dialog.get_by_label("Durata (minuti)").fill("30")
+    dialog.get_by_label("Distanza (km, facoltativa)").fill("8")
+    dialog.get_by_role("button", name="Registra prestazione").click()
+    expect(dialog).to_have_count(0)
     expect(page.get_by_label("Disponibilità offline").get_by_role("status")).to_contain_text("in attesa")
     context.close()
 
@@ -118,7 +126,11 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     context = open_browser(offline=True)
     page = context.pages[0]
     page.on("pageerror", lambda exc: print("Browser error:", exc, flush=True))
-    page.goto(origin)
+    response = page.goto(origin)
+    expect(page.get_by_label("Disponibilità offline")).to_be_visible()
+    page.get_by_role("button", name="Le mie schede", exact=True).click()
+    expect(page.get_by_role("heading", name=FINAL_TITLE, exact=True)).to_be_visible()
+    assert response and response.from_service_worker
     page.get_by_role("heading", name=FINAL_TITLE, exact=True).click()
     expect(page.get_by_text("Panca di prova", exact=True).first).to_be_visible()
     start_server()
@@ -133,32 +145,34 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     deadline = time.monotonic() + 30
     while True:
         snapshot = server_data(context, origin)
-        if snapshot["entries"] and any(w["title"] == FINAL_TITLE for w in snapshot["workouts"]):
+        if len(snapshot["entries"]) == 2 and any(w["title"] == FINAL_TITLE for w in snapshot["workouts"]):
             break
         if time.monotonic() >= deadline:
             raise AssertionError("La coda offline non ha raggiunto il Worker locale")
         page.wait_for_timeout(250)
     assert len(snapshot["workouts"]) == 1
     assert len(snapshot["items"]) == 1
-    assert len(snapshot["entries"]) == 1
-    entry = snapshot["entries"][0]
+    assert len(snapshot["entries"]) == 2
+    cardio = next(e for e in snapshot["entries"] if e["kind"] == "cardio")
+    assert (cardio["duration"], cardio["distance"], cardio["exercise_id"]) == (1800, 8, "bike")
+    entry = next(e for e in snapshot["entries"] if e["kind"] == "weight")
     assert (entry["note"], entry["weight"], entry["workout_id"]) == (
         ENTRY_NOTE, 42.5, snapshot["workouts"][0]["id"])
 
     expect(page.get_by_label("Disponibilità offline").get_by_role("status")).to_contain_text("Sincronizzato")
-    # A later reconnect and reload must preserve exactly one workout and one entry.
+    # A later reconnect and reload must preserve exactly one workout and both entries.
     context.set_offline(True)
     context.set_offline(False)
     page.reload()
     expect(page.get_by_role("heading", name=FINAL_TITLE, exact=True)).to_be_visible()
     snapshot = server_data(context, origin)
-    assert len(snapshot["workouts"]) == len(snapshot["entries"]) == 1
+    assert (len(snapshot["workouts"]), len(snapshot["entries"])) == (1, 2)
 
-    replay = next(body for body in outgoing if body["action"] == "entry")
+    replay = next(body for body in outgoing if body["action"] == "entry" and body["kind"] == "weight")
     assert replay.get("operationId")
     receipt = context.request.post(origin + "/api/gym", data=replay, headers=api_headers(context, origin))
     assert receipt.ok and receipt.json()["id"] == entry["id"]
-    assert len(server_data(context, origin)["entries"]) == 1
+    assert len(server_data(context, origin)["entries"]) == 2
     page.get_by_role("heading", name=FINAL_TITLE, exact=True).click()
     check_navigation_and_notes(page, FINAL_TITLE)
 
