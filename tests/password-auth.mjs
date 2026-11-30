@@ -47,7 +47,8 @@ try{
  await post({action:'login',identifier:'owner@gmail.com',password:pw},{Origin:'https://attacker.test'},403);
  await post({action:'login',identifier:'owner@gmail.com',password:pw},{Origin:''},403);
  await post({action:'login',identifier:'owner@gmail.com',password:pw},{'Content-Type':'text/plain'},415);
- await post({action:'save',username:'bad@alias',password:pw},native,400);
+ const invalidUsername=await post({action:'save',username:'Nome Cognome',password:pw},native,400);
+ equal(invalidUsername.data.field,'username','invalid username identifies the field');
  await post({action:'save',username:'owner',password:'short'},native,400);
  const owner=await post({action:'save',username:'Owner.Gym',password:pw},native);
  ok(owner.session,'password cookie created');ok(owner.response.headers.getSetCookie().some(c=>c.includes('HttpOnly')&&c.includes('Secure')&&c.includes('SameSite=Lax')&&c.includes('Path=/')),'secure session cookie');
@@ -58,7 +59,8 @@ try{
  const link=await invite(owner.session);const activation=tokenFrom(link.data);
  equal(activation.length,43,'random activation token');ok(!link.data.url.split('#')[0].includes(activation),'token stays in fragment');ok(!db.prepare('SELECT token_hash FROM password_setup_tokens').get().token_hash.includes(activation),'only token hash stored');
  await post({action:'activate',token:activation,username:'alice.fit',password:'short'},{},400);
- await post({action:'activate',token:activation,username:'OWNER.GYM',password:pw},{},409);
+ const duplicateUsername=await post({action:'activate',token:activation,username:'OWNER.GYM',password:pw},{},409);
+ equal(duplicateUsername.data.field,'username','unavailable username identifies the field');
  equal(db.prepare('SELECT count(*) n FROM member_credentials WHERE member_id=?').get('alice').n,0,'duplicate alias rollback');
  const activated=await post({action:'activate',token:activation,username:'Alice.Fit',password:pw});
  equal((await auth.gymIdentity(new Headers({Cookie:activated.session}))).memberId,'alice','activation same member');

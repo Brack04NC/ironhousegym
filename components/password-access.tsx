@@ -1,31 +1,80 @@
 'use client';
-import {useEffect,useState,type FormEvent} from 'react';
+import {useEffect,useId,useRef,useState,type FormEvent} from 'react';
 import {LockKeyhole,LoaderCircle,Eye,EyeOff,Copy,Check} from 'lucide-react';
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription} from '@/components/ui/dialog';
 
+const usernamePattern=String.raw`[a-zA-Z0-9][a-zA-Z0-9._\-]{2,31}`;
+
+class PasswordRequestError extends Error {
+ constructor(message:string,readonly field?:'username'){super(message);}
+}
+
 async function request(body:Record<string,unknown>){
  const response=await fetch('/api/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- const result=await response.json() as {error?:string;url?:string;expiresAt?:string};
- if(!response.ok)throw new Error(result.error||'Operazione non riuscita. Riprova.');
+ const result=await response.json() as {error?:string;field?:'username';url?:string;expiresAt?:string};
+ if(!response.ok)throw new PasswordRequestError(result.error||'Operazione non riuscita. Riprova.',result.field);
  return result;
 }
+
+function usernameFeedback(input:HTMLInputElement){
+ if(input.validity.valid)return '';
+ if(/\s/.test(input.value))return 'Il nome utente non può contenere spazi. Prova nome.cognome.';
+ if(input.value.length<3||input.value.length>32)return 'Il nome utente deve avere da 3 a 32 caratteri.';
+ if(!/^[a-z0-9]/i.test(input.value))return 'Il nome utente deve iniziare con una lettera o un numero.';
+ return 'Nel nome utente puoi usare solo lettere, numeri, punto, trattino e underscore.';
+}
+
+function UsernameField({value,onChange,serverError}:{value:string;onChange:(value:string)=>void;serverError:string}){
+ const id=useId(),input=useRef<HTMLInputElement>(null);
+ const [localError,setLocalError]=useState('');
+ const error=localError||serverError;
+
+ useEffect(()=>{
+  if(serverError)input.current?.focus();
+ },[serverError]);
+
+ return <div className="field password-username">
+  <label htmlFor={id}>Nome utente (facoltativo)</label>
+  <input id={id} ref={input} name="username" autoComplete="username" autoCapitalize="none" spellCheck={false}
+   value={value} minLength={3} maxLength={32} pattern={usernamePattern} placeholder="es. nome.cognome"
+   aria-invalid={error?true:undefined} aria-describedby={error?`${id}-error ${id}-hint`:`${id}-hint`}
+   onChange={event=>{
+    if(localError)setLocalError(usernameFeedback(event.currentTarget));
+    onChange(event.currentTarget.value);
+   }}
+   onBlur={event=>setLocalError(usernameFeedback(event.currentTarget))}
+   onInvalid={event=>{
+    event.preventDefault();
+    setLocalError(usernameFeedback(event.currentTarget));
+    event.currentTarget.focus();
+   }}/>
+  {error&&<p className="password-field-error" id={`${id}-error`} role="alert">{error}</p>}
+  <small id={`${id}-hint`}>Usa 3–32 caratteri tra lettere, numeri, punto, trattino e underscore, ad esempio nome.cognome. Puoi lasciare il campo vuoto e accedere con l’email.</small>
+ </div>;
+}
+
 function PasswordField({label,value,onChange,newValue=false,required=true}:{label:string;value:string;onChange:(value:string)=>void;newValue?:boolean;required?:boolean}){
  const [visible,setVisible]=useState(false);
  return <label className="field"><span>{label}</span><span className="password-input"><input aria-label={label} name={newValue?'new-password':'password'} type={visible?'text':'password'} autoComplete={newValue?'new-password':'current-password'} value={value} onChange={e=>onChange(e.target.value)} required={required} minLength={newValue?15:undefined} maxLength={128}/><button type="button" className="icon-button" aria-label={visible?'Nascondi password':'Mostra password'} aria-pressed={visible} onClick={()=>setVisible(v=>!v)}>{visible?<EyeOff size={17}/>:<Eye size={17}/>}</button></span>{newValue&&<small>Da 15 a 128 caratteri. Puoi usare una frase con spazi.</small>}</label>;
 }
 export function PasswordLogin({activationToken=''}:{activationToken?:string}){
  const [identifier,setIdentifier]=useState(''),[password,setPassword]=useState(''),[confirm,setConfirm]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[help,setHelp]=useState(false);
+ const [usernameError,setUsernameError]=useState('');
  const activation=!!activationToken;
  async function submit(event:FormEvent){
-  event.preventDefault();setError('');
+  event.preventDefault();setError('');setUsernameError('');
   if(activation&&password!==confirm){setError('Le due password non coincidono.');return;}
   setBusy(true);
   try{await request(activation?{action:'activate',token:activationToken,username:identifier,password}:{action:'login',identifier,password});window.location.replace('/');}
-  catch(e){setError((e as Error).message);setBusy(false);}
+  catch(e){
+   if(e instanceof PasswordRequestError&&e.field==='username')setUsernameError(e.message);
+   else setError((e as Error).message);
+   setBusy(false);
+  }
  }
  return <form className="password-form" onSubmit={submit}>
   {activation&&<p>Scegli la tua password. Il link può essere usato una sola volta.</p>}
-  <label className="field"><span>{activation?'Nome utente (facoltativo)':'Nome utente o email'}</span><input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={identifier} onChange={e=>setIdentifier(e.target.value)} required={!activation} maxLength={activation?32:254} minLength={activation?3:undefined} pattern={activation?'[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}':undefined} placeholder={activation?'es. nicola.braconi':'Il tuo nome utente o la tua email'}/>{activation&&<small>Puoi sempre accedere anche con l’email abilitata dalla palestra.</small>}</label>
+  {activation?<UsernameField value={identifier} onChange={next=>{setIdentifier(next);setUsernameError('');}} serverError={usernameError}/>:<label className="field"><span>Nome utente o email</span><input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={identifier} onChange={e=>setIdentifier(e.target.value)} required maxLength={254} placeholder="Il tuo nome utente o la tua email"/></label>}
   <PasswordField label={activation?'Nuova password':'Password'} value={password} onChange={setPassword} newValue={activation}/>
   {activation&&<PasswordField label="Ripeti la nuova password" value={confirm} onChange={setConfirm} newValue/>}
   {error&&<p className="auth-error" role="alert">{error}</p>}
@@ -38,6 +87,7 @@ type AccountDialogProps={open:boolean;onClose:()=>void;memberId?:string;memberNa
 export function PasswordAccountDialog(props:AccountDialogProps){return props.open?<PasswordAccountForm key={props.memberId||'self'} {...props}/>:null;}
 function PasswordAccountForm({open,onClose,memberId,memberName}:AccountDialogProps){
  const [status,setStatus]=useState<Status|null>(null),[username,setUsername]=useState(''),[password,setPassword]=useState(''),[confirm,setConfirm]=useState(''),[current,setCurrent]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[link,setLink]=useState(''),[copied,setCopied]=useState(false);
+ const [usernameError,setUsernameError]=useState('');
  const invitation=!!memberId;
  useEffect(()=>{
   if(!open)return;
@@ -46,14 +96,17 @@ function PasswordAccountForm({open,onClose,memberId,memberName}:AccountDialogPro
   return()=>controller.abort();
  },[open,memberId]);
  async function submit(event:FormEvent){
-  event.preventDefault();setError('');
+  event.preventDefault();setError('');setUsernameError('');
   if(!invitation&&password!==confirm){setError('Le due password non coincidono.');return;}
   setBusy(true);
   try{
    const result=await request(invitation?{action:'invite',memberId,currentPassword:current}:{action:'save',username,password,currentPassword:current});
    setCurrent('');
    if(invitation)setLink(result.url||'');else window.location.replace('/');
-  }catch(e){setError((e as Error).message);}finally{setBusy(false);}
+  }catch(e){
+   if(e instanceof PasswordRequestError&&e.field==='username')setUsernameError(e.message);
+   else setError((e as Error).message);
+  }finally{setBusy(false);}
  }
  const needsPassword=!!status?.hasPassword&&!status.recentGoogle;
  const needsGoogle=!!status&&!status.hasPassword&&!status.recentGoogle;
@@ -61,7 +114,7 @@ function PasswordAccountForm({open,onClose,memberId,memberName}:AccountDialogPro
   {!status&&!error&&<p className="password-loading"><LoaderCircle size={18} className="spin"/>Caricamento…</p>}
   {status&&!link&&<form className="password-form" onSubmit={submit}>
    {needsGoogle&&<p className="settings-help" role="status">Per confermare la tua identità, esci e accedi nuovamente con Google, poi riapri questa finestra.</p>}
-   {!invitation&&<><label className="field"><span>Nome utente (facoltativo)</span><input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={username} onChange={e=>setUsername(e.target.value)} minLength={3} maxLength={32} pattern="[a-zA-Z0-9][a-zA-Z0-9._-]{2,31}"/><small>3–32 caratteri: lettere, numeri, punto, trattino o underscore. Puoi accedere anche con la tua email.</small></label><PasswordField label="Nuova password" value={password} onChange={setPassword} newValue/><PasswordField label="Ripeti la nuova password" value={confirm} onChange={setConfirm} newValue/></>}
+   {!invitation&&<><UsernameField value={username} onChange={next=>{setUsername(next);setUsernameError('');}} serverError={usernameError}/><PasswordField label="Nuova password" value={password} onChange={setPassword} newValue/><PasswordField label="Ripeti la nuova password" value={confirm} onChange={setConfirm} newValue/></>}
    {needsPassword&&<PasswordField label={invitation?'La tua password amministratore':'Password attuale'} value={current} onChange={setCurrent}/>}
    {invitation&&<p className="settings-help">Il link scade dopo 24 ore e sostituisce eventuali link precedenti. Consegnalo direttamente all’iscritto: sceglierà la propria password. La password attuale resta valida fino all’utilizzo del link.</p>}
    {!invitation&&<p className="settings-help">Il salvataggio chiude le altre sessioni del tuo account. L’accesso Google collegato resta disponibile.</p>}

@@ -70,6 +70,74 @@ def server_data(context, origin):
     return response.json()
 
 
+def check_activation_username(playwright, origin):
+    executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
+    with playwright.chromium.launch(executable_path=executable) as browser:
+        page = browser.new_page(viewport={"width": 390, "height": 844}, service_workers="block")
+        page.goto(origin + "/#attiva=" + secrets.token_urlsafe(32))
+        expect(page.get_by_role("heading", name="Attiva il tuo accesso")).to_be_visible()
+        username = page.get_by_label("Nome utente (facoltativo)")
+        password = secrets.token_urlsafe(24)
+        page.get_by_label("Nuova password", exact=True).fill(password)
+        page.get_by_label("Ripeti la nuova password", exact=True).fill(password)
+        username.fill("Mario Rossi")
+        username.press("Enter")
+        message = page.get_by_role("alert")
+        expect(message).to_contain_text("Il nome utente non può contenere spazi")
+        expect(username).to_be_focused()
+        expect(username).to_have_attribute("aria-invalid", "true")
+        assert message.get_attribute("id") in username.get_attribute("aria-describedby").split()
+
+        for valid in ("mario.rossi", "mario-rossi", "mario_rossi", ""):
+            username.fill(valid)
+            assert username.evaluate("input => input.validity.valid"), valid
+        expect(message).to_have_count(0)
+        expect(page.get_by_label("Nuova password", exact=True)).to_have_value(password)
+        username.press("Enter")
+        expect(page.get_by_role("alert")).to_contain_text("Link non valido o scaduto")
+        assert username.get_attribute("aria-invalid") is None
+
+
+def check_sidebar_after_login(playwright, origin, password):
+    executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
+    with playwright.chromium.launch(executable_path=executable) as browser:
+        mobile = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
+        mobile.goto(origin)
+        login(mobile, 0, password)
+        trigger = mobile.get_by_role("button", name="Menu", exact=True)
+        expect(trigger).to_be_visible()
+        expect(trigger).to_have_attribute("aria-expanded", "false")
+        trigger.tap()
+        navigation = mobile.get_by_role("dialog", name="Menu di navigazione")
+        expect(navigation).to_be_visible()
+        expect(navigation.get_by_role("button", name="Le mie schede")).to_be_visible()
+        navigation.get_by_role("button", name="Chiudi").tap()
+        expect(navigation).not_to_be_visible()
+        expect(trigger).to_be_focused()
+        trigger.tap()
+        navigation.get_by_role("button", name="Le mie schede").tap()
+        expect(mobile.get_by_role("heading", name="Le mie schede")).to_be_visible()
+        expect(navigation).not_to_be_visible()
+        mobile.close()
+
+        desktop = browser.new_page(viewport={"width": 1024, "height": 844})
+        desktop.goto(origin)
+        login(desktop, 0, password)
+        trigger = desktop.get_by_role("button", name="Menu", exact=True)
+        expect(trigger).to_be_visible()
+        expect(trigger).to_have_attribute("aria-expanded", "true")
+        trigger.click()
+        expect(trigger).to_have_attribute("aria-expanded", "false")
+        expect(desktop.get_by_role("button", name="Le mie schede")).to_have_count(0)
+        sidebar = desktop.locator('[data-slot="sidebar-container"]')
+        expect(sidebar).to_have_attribute("inert", "")
+        desktop.wait_for_function(
+            'document.querySelector(\'[data-slot="sidebar-container"]\').getBoundingClientRect().right <= 0'
+        )
+        trigger.click()
+        expect(desktop.get_by_role("button", name="Le mie schede")).to_be_visible()
+
+
 def browser_scenario(playwright, origin, directory, passwords, start_server, stop_server):
     executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
     profile = directory / "browser"
@@ -252,8 +320,10 @@ def main():
             try:
                 start_server()
                 with sync_playwright() as playwright:
+                    check_activation_username(playwright, origin)
+                    check_sidebar_after_login(playwright, origin, passwords[0])
                     browser_scenario(playwright, origin, directory, passwords, start_server, stop_server)
-                print("OK: apertura, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
+                print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()
 

@@ -1,19 +1,17 @@
 import * as React from "react"
 
-const MOBILE_BREAKPOINT = 768
+const DESKTOP_QUERY = "(min-width: 48rem)"
+
+export function matchesMobileViewport() {
+  return !window.matchMedia(DESKTOP_QUERY).matches
+}
+
+function subscribeToViewport(onChange: () => void) {
+  const query = window.matchMedia(DESKTOP_QUERY)
+  query.addEventListener("change", onChange)
+  return () => query.removeEventListener("change", onChange)
+}
 
 export function useIsMobile() {
-  const [isMobile, setIsMobile] = React.useState<boolean | undefined>(undefined)
-
-  React.useEffect(() => {
-    const mql = window.matchMedia(`(max-width: ${MOBILE_BREAKPOINT - 1}px)`)
-    const onChange = () => {
-      setIsMobile(window.innerWidth < MOBILE_BREAKPOINT)
-    }
-    mql.addEventListener("change", onChange)
-    setIsMobile(window.innerWidth < MOBILE_BREAKPOINT)
-    return () => mql.removeEventListener("change", onChange)
-  }, [])
-
-  return !!isMobile
+  return React.useSyncExternalStore(subscribeToViewport, matchesMobileViewport, () => false)
 }

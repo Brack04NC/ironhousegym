@@ -11,9 +11,12 @@ const schema=z.discriminatedUnion('action',[
 ]);
 function failure(error:unknown){
  if(error instanceof AuthError){const r=authReply({error:error.message},error.status);if(error.status===429)r.headers.set('Retry-After','600');return r;}
- if(error instanceof z.ZodError)return authReply({error:error.issues[0]?.message||'Controlla i dati inseriti.'},400);
+ if(error instanceof z.ZodError){
+  const issue=error.issues[0], message=issue?.message||'Controlla i dati inseriti.';
+  return authReply({error:message,...(issue?.path[0]==='username'?{field:'username'}:{})},400);
+ }
  if(error instanceof SyntaxError)return authReply({error:'Richiesta non valida.'},400);
- if(/unique constraint.*member_credentials\.username|idx_credentials_username/i.test(error instanceof Error?error.message:''))return authReply({error:'Nome utente non disponibile. Scegline un altro.'},409);
+ if(/unique constraint.*member_credentials\.username|idx_credentials_username/i.test(error instanceof Error?error.message:''))return authReply({error:'Nome utente non disponibile. Scegline un altro.',field:'username'},409);
  return authReply({error:'Accesso temporaneamente non disponibile. Riprova.'},503);
 }
 
