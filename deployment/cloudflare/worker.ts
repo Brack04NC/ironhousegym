@@ -2,6 +2,19 @@ import handler from 'vinext/server/fetch-handler';
 import { googleClientId } from '../../lib/gym-auth';
 import { schemaProbe } from './schema-readiness';
 
+// Measure resource restrictions on the standalone app before enforcing them.
+// Google Identity Services uses its own scripts, CSS, frames and connections.
+const resourcePolicy = [
+  "default-src 'self'",
+  "script-src 'self' https://accounts.google.com/gsi/",
+  "style-src 'self' 'unsafe-inline' https://accounts.google.com/gsi/style",
+  "frame-src 'self' https://accounts.google.com/gsi/",
+  "connect-src 'self' https://accounts.google.com/gsi/",
+  "img-src 'self' data:",
+  "worker-src 'self'",
+  "manifest-src 'self'",
+].join('; ');
+
 // Cloudflare receives client requests directly, without a Sites authentication gateway.
 export function standaloneRequest(request: Request): Request {
   const headers = new Headers(request.headers);
@@ -39,6 +52,12 @@ const worker = {
     const response = new Response(original.body, original);
     response.headers.set('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
     response.headers.set('Referrer-Policy', 'strict-origin-when-cross-origin');
+    response.headers.set('X-Content-Type-Options', 'nosniff');
+    if (response.headers.get('Content-Type')?.startsWith('text/html')) {
+      response.headers.set('Content-Security-Policy', "frame-ancestors 'self'; base-uri 'self'; object-src 'none'");
+      response.headers.set('X-Frame-Options', 'SAMEORIGIN');
+      response.headers.set('Content-Security-Policy-Report-Only', resourcePolicy);
+    }
     return response;
   },
 };

@@ -24,6 +24,12 @@ function loadSdk(): Promise<GoogleApi> {
   return sdk;
 }
 export function GoogleLogin({ clientId, compact = false }: { clientId: string; compact?: boolean }) {
+  const [requested, setRequested] = useState(false);
+  if (!requested) {
+    return <button type="button" className="btn btn-outline wide" onClick={() => setRequested(true)}>
+      {compact ? 'Collega Google' : 'Accedi con Google'}
+    </button>;
+  }
   return <GoogleButton key={clientId} clientId={clientId} compact={compact}/>;
 }
 function GoogleButton({clientId,compact}:{clientId:string;compact:boolean}){

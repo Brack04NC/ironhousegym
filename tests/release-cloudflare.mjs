@@ -51,6 +51,7 @@ try {
       b.onLoad({ filter: /^env$/, namespace: 'test' }, () => ({ contents: 'export const env=globalThis.__releaseEnv;', loader: 'js' }));
       b.onLoad({ filter: /^handler$/, namespace: 'test' }, () => ({ contents: `export default {fetch:async(req)=>{
         const path=new URL(req.url).pathname;
+        if(path==='/')return new Response('<html lang="it"></html>',{headers:{'Content-Type':'text/html; charset=utf-8'}});
         if(path==='/api/gym')return req.method==='POST'?globalThis.__releaseGym.POST(req):globalThis.__releaseGym.GET(req);
         if(path==='/api/auth/logout')return globalThis.__releaseLogout.GET(req);
         return Response.json({headers:Object.fromEntries(req.headers),body:req.method==='POST'?await req.text():''});
@@ -77,6 +78,11 @@ try {
   r = await worker.fetch(req('/echo', { method: 'POST', headers: { ...forged, Cookie: 'app=kept', Origin: 'https://gym.test' }, body: 'request body preserved' }), globalThis.__releaseEnv, {});
   const echo = await r.json(); equal(Object.keys(echo.headers).some(x => x.startsWith('oai-authenticated-user-')), false, 'all identity headers removed'); equal(echo.headers.cookie, 'app=kept', 'Google cookies forwarded'); equal(echo.body, 'request body preserved', 'POST body preserved');
   equal(r.headers.get('Cross-Origin-Opener-Policy'), 'same-origin-allow-popups', 'Google popup policy');
+  const document = await worker.fetch(req('/'), globalThis.__releaseEnv, {});
+  equal(document.headers.get('X-Content-Type-Options'), 'nosniff', 'document MIME policy');
+  equal(document.headers.get('X-Frame-Options'), 'SAMEORIGIN', 'standalone document frame policy');
+  equal(document.headers.get('Content-Security-Policy').includes("frame-ancestors 'self'"), true, 'enforced frame policy');
+  equal(document.headers.get('Content-Security-Policy-Report-Only').includes('https://accounts.google.com/gsi/'), true, 'GSI resource policy');
   equal((await worker.fetch(req('/'), {}, {})).status, 503, 'mode misconfiguration rejected');
   equal((await worker.fetch(req('/signin-with-chatgpt'), globalThis.__releaseEnv, {})).status, 404, 'unsupported native sign-in hidden');
   equal((await worker.fetch(req('/signout-with-chatgpt'), globalThis.__releaseEnv, {})).headers.get('location'), '/', 'standalone logout returns home');

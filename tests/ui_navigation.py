@@ -38,3 +38,52 @@ def check_navigation_and_notes(page, title):
     page.evaluate("history.forward()")
     expect(workout).to_be_visible()
     expect(notes).to_have_value(original_note)
+
+
+def check_admin_mobile(page):
+    manage = page.get_by_role("button", name="Gestione palestra", exact=True)
+    expect(manage).to_be_visible()
+    expect(page.locator(".stat-card").filter(has_text="RECORD DI CARICO").locator("strong")).to_have_text("01")
+    expect(page.locator(".stat-card").filter(has_text="GIORNI DI ALLENAMENTO").locator("strong")).to_have_text("02")
+    for width in (320, 390, 430):
+        page.set_viewport_size({"width": width, "height": 844})
+        assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+    manage.tap()
+    expect(page.get_by_role("heading", name="La tua palestra")).to_be_visible()
+
+    def open_admin_view(name):
+        page.get_by_role("button", name="Menu", exact=True).tap()
+        page.get_by_role("dialog", name="Menu di navigazione").get_by_role("button", name=name, exact=True).tap()
+
+    open_admin_view("Iscritti")
+    expect(page.get_by_role("heading", name="Iscritti", exact=True)).to_be_visible()
+    member = page.get_by_role("row").filter(has_text="Secondo atleta")
+    expect(member).to_contain_text("In attesa di attivazione")
+    invitation = member.get_by_role("button", name="Gestisci invito e accesso di Secondo atleta")
+    for width in (320, 390):
+        page.set_viewport_size({"width": width, "height": 844})
+        invitation.scroll_into_view_if_needed()
+        box = invitation.bounding_box()
+        assert box and 0 <= box["x"] and box["x"] + box["width"] <= width
+        assert member.evaluate("row => row.closest('[data-slot=table-container]').scrollLeft === 0")
+    invitation.tap()
+    dialog = page.get_by_role("dialog", name="Invito e accesso")
+    expect(dialog).to_be_visible()
+    dialog.get_by_role("button", name="Chiudi", exact=True).first.tap()
+    expect(dialog).not_to_be_visible()
+
+    member.get_by_role("button", name="Apri profilo").tap()
+    page.get_by_role("button", name="Assegna scheda ufficiale").tap()
+    editor = page.get_by_role("dialog", name="Nuova scheda ufficiale")
+    expect(editor.get_by_label("Assegna a")).to_have_value("athlete-1")
+    editor.get_by_role("button", name="Annulla").tap()
+    expect(editor).not_to_be_visible()
+
+    open_admin_view("Schede ufficiali")
+    page.get_by_role("button", name="Nuova scheda ufficiale", exact=True).tap()
+    editor = page.get_by_role("dialog", name="Nuova scheda ufficiale")
+    recipient = editor.get_by_label("Assegna a")
+    expect(recipient).to_have_value("")
+    expect(editor.get_by_role("button", name="Salva scheda")).to_be_disabled()
+    recipient.select_option("athlete-0")
+    expect(recipient).to_have_value("athlete-0")

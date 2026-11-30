@@ -59,7 +59,14 @@ export async function GET(req:Request){try{
  const ms=m.role==='admin'?await rows(db,`SELECT m.id,m.name,m.email,m.role,m.status,m.created_at,
   (SELECT COUNT(*) FROM workouts w WHERE w.member_id=m.id AND w.official=1 AND w.archived=0) workout_count,
   (SELECT COUNT(*) FROM entries e WHERE e.member_id=m.id) entry_count,
-  (SELECT MAX(performed_at) FROM entries e WHERE e.member_id=m.id) last_entry FROM members m ORDER BY m.created_at DESC`):[];
+  (SELECT MAX(performed_at) FROM entries e WHERE e.member_id=m.id) last_entry,
+  (SELECT CASE WHEN i.accepted_at IS NOT NULL THEN 'accepted'
+               WHEN i.revoked_at IS NOT NULL THEN 'revoked'
+               WHEN i.expires_at <= unixepoch() THEN 'expired'
+               ELSE 'pending' END
+   FROM member_invitations i WHERE i.member_id=m.id
+   ORDER BY i.created_at DESC,i.rowid DESC LIMIT 1) last_invitation_status
+  FROM members m ORDER BY m.created_at DESC`):[];
  const all=m.role==='admin'?await rows(db,'SELECT w.*,m.name member_name FROM workouts w JOIN members m ON m.id=w.member_id WHERE w.official=1 ORDER BY w.archived,w.updated_at DESC'):[];
  return reply({...base,member:m,selectedMember:target,members:ms,machines:(await rows<MachineRow>(db,'SELECT * FROM machines ORDER BY name')).map(machineFromRow),exercises:results[0].results,workouts:results[1].results,items:results[2].results,annotations:results[3].results,entries:results[4].results,machineSettings:(results[5].results as (Omit<MachineSettings,'fields'>&{fields_json:string})[]).map(s=>({...s,fields:JSON.parse(s.fields_json)})),adminWorkouts:all});
 }catch(e){return failure(e);}}
@@ -67,7 +74,7 @@ export async function POST(req:Request){try{
  const origin=req.headers.get('origin');if(origin&&origin!==new URL(req.url).origin)throw new Problem(403,'Origine della richiesta non consentita.');
  if(Number(req.headers.get('content-length')||0)>150000)throw new Problem(413,'La richiesta è troppo grande.');
  const who=await requireGymIdentity(req.headers);if(who.provider!=='chatgpt')requireSameOrigin(req);
- const db=database(),body=z.record(z.unknown()).parse(await readLimitedJson(req,150000)),action=z.string().parse(body.action);
+ const db=database(),body=z.record(z.string(),z.unknown()).parse(await readLimitedJson(req,150000)),action=z.string().parse(body.action);
  if(action==='setup'){
   if(who.provider!=='chatgpt')throw new Problem(403,'La configurazione iniziale richiede l’account del proprietario.');
   const p=z.object({name:clean.min(2).max(100),examples:z.boolean().default(true)}).parse(body);

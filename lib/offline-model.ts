@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import type { GymData, Workout, WorkoutItem } from './gym-types';
+import type { Entry, GymData, Workout, WorkoutItem } from './gym-types';
 
 const title = z.string().trim().min(2).max(100);
 const description = z.string().trim().max(3000).default('');
@@ -28,26 +28,40 @@ export type Operation = {
   operationId: string; createdAt: string; body: Mutation;
   error?: { message: string; status: number };
 };
-export type Account = { ownerId: string; snapshot: GymData; queue: Operation[] };
+export type Account = { ownerId: string; savedAt?: string; snapshot: GymData; queue: Operation[] };
+
+export const OFFLINE_HISTORY_LIMIT = 100;
+
+function recentEntries(entries: Entry[]) {
+  return entries.sort((a, b) =>
+    b.performed_at.localeCompare(a.performed_at) || b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)
+  ).slice(0, OFFLINE_HISTORY_LIMIT);
+}
 
 export function personalSnapshot(data: GymData): GymData | null {
   const member = data.member;
   if (!member || member.role !== 'user' || member.status !== 'active' || data.selectedMember?.id !== member.id) return null;
   const self = { id: member.id, name: member.name, email: '', role: member.role, status: member.status, created_at: '' };
-  const workouts = data.workouts.filter(w => !w.official && w.member_id === self.id).map(
+  const workouts = data.workouts.filter(w => w.member_id === self.id && (!w.official || !w.archived)).map(
     ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at }) =>
       ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at }),
   );
   const ids = new Set(workouts.map(w => w.id));
+  const items = data.items.filter(i => ids.has(i.workout_id));
+  const savedItems = new Set(items.map(i => i.id));
+  const machines = new Set(data.machines.map(m => m.id));
+  const entries = recentEntries(data.entries.filter(e => e.member_id === self.id));
   return {
     initialized: true, identity: { name: self.name, email: '' }, member: self, selectedMember: self,
-    members: [], adminWorkouts: [], entries: [], annotations: [], machineSettings: [], workouts,
-    items: data.items.filter(i => ids.has(i.workout_id)),
+    members: [], adminWorkouts: [], workouts, items, entries,
+    annotations: data.annotations.filter(a => a.member_id === self.id && savedItems.has(a.item_id)),
+    machineSettings: data.machineSettings.filter(s => s.member_id === self.id && machines.has(s.machine_id))
+      .map(({ member_id, machine_id, fields, version, updated_at }) => ({ member_id, machine_id, fields, version, updated_at })),
     exercises: data.exercises.filter(e => !e.owner_id || e.owner_id === self.id).map(
       ({ id, owner_id, name, muscle, description, archived, equipment }) => ({ id, owner_id, name, muscle, description, archived, equipment }),
     ),
-    machines: data.machines.map(({ id, exercise_id, name, muscle, description, status }) =>
-      ({ id, exercise_id, name, muscle, description, status, settings: [] })),
+    machines: data.machines.map(({ id, exercise_id, name, muscle, description, status, settings }) =>
+      ({ id, exercise_id, name, muscle, description, status, settings })),
   };
 }
 
@@ -68,6 +82,17 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
       weight: body.weight, reps: body.reps, sets: body.sets, note: body.note, performed_at: body.date,
       created_at: op.createdAt, kind: body.kind, duration: body.duration, distance: body.distance, speed: body.speed,
     }, ...data.entries.filter(e => e.id !== id)];
+    // A replayed receipt can refer to an entry outside the cached history.
+    // Keep an authoritative annotation saved after this local operation.
+    const savedAnnotation = data.annotations.find(a => a.item_id === body.itemId);
+    const hasNewerAnnotation = savedAnnotation && Date.parse(savedAnnotation.updated_at) > Date.parse(op.createdAt);
+    if (body.kind === 'weight' && body.itemId && !hasNewerAnnotation && data.items.some(i =>
+      i.id === body.itemId && i.workout_id === body.workoutId && i.exercise_id === body.exerciseId)) {
+      data.annotations = [
+        { member_id: data.member!.id, item_id: body.itemId, weight: body.weight, note: body.note, updated_at: op.createdAt },
+        ...data.annotations.filter(a => a.item_id !== body.itemId),
+      ];
+    }
     return;
   }
   const id = receipt?.id ?? workoutId(op)!;
@@ -84,6 +109,10 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
     machine_name: data.machines.find(m => m.id === i.machineId)?.name ?? '', position, sets: i.sets,
     reps: i.reps, target_weight: i.weight, notes: i.notes, description: i.description,
   }));
+  const updatedExercises = new Map(items.map(i => [i.id, i.exercise_id]));
+  const removedItems = new Set(data.items.filter(i =>
+    i.workout_id === id && updatedExercises.get(i.id) !== i.exercise_id).map(i => i.id));
+  data.annotations = data.annotations.filter(a => !removedItems.has(a.item_id));
   data.items = [...data.items.filter(i => i.workout_id !== id), ...items];
 }
 
@@ -123,17 +152,18 @@ export function deviceState(account: Account) {
       canReapply: op.body.action === 'workout' && op.error!.status === 409 && !!current && !current.archived,
     };
   });
-  return { ownerId: account.ownerId, data, pending: account.queue.length, issues };
+  return { ownerId: account.ownerId, savedAt: account.savedAt, data, pending: account.queue.length, issues };
 }
 export type OfflineState = ReturnType<typeof deviceState>;
 
 export function validateOwnership(data: GymData, body: Mutation) {
   const id = body.action === 'workout' ? body.id : body.workoutId;
   const w = data.workouts.find(w => w.id === id);
-  if (id && (!w || w.archived || w.official || w.member_id !== data.member?.id)) {
-    throw new Error('Seleziona una tua scheda personale attiva.');
+  if (id && (!w || w.archived || w.member_id !== data.member?.id)) {
+    throw new Error('Seleziona una tua scheda attiva.');
   }
   if (body.action === 'workout') {
+    if (w?.official) throw new Error('Il programma della scheda ufficiale è gestito dal trainer.');
     if (body.memberId !== data.member?.id || (id && w?.version !== body.version)) {
       throw new Error('La scheda è cambiata. Riaprila prima di salvare.');
     }
@@ -141,7 +171,8 @@ export function validateOwnership(data: GymData, body: Mutation) {
       throw new Error('Seleziona gli esercizi dal catalogo disponibile sul dispositivo.');
     }
   } else if (!data.exercises.some(e => e.id === body.exerciseId)
-    || (id && !data.items.some(i => i.workout_id === id && i.exercise_id === body.exerciseId))) {
+    || ((id || body.itemId) && !data.items.some(i =>
+      i.workout_id === id && i.exercise_id === body.exerciseId && (!body.itemId || i.id === body.itemId)))) {
     throw new Error('L’esercizio non è disponibile in questa scheda.');
   }
 }
@@ -242,5 +273,11 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
       applyOperation(account.snapshot, op, result);
     }
     remapItems(account.queue, itemIds(op), result.itemIds!);
+  } else if (!account.snapshot.entries.some(e => e.id === result.id)) {
+    // Keep confirmed entries available when the offline shell syncs and the
+    // network drops before another snapshot. A repeated receipt already in
+    // the snapshot must preserve any newer annotation on that item.
+    applyOperation(account.snapshot, op, result);
+    account.snapshot.entries = recentEntries(account.snapshot.entries);
   }
 }

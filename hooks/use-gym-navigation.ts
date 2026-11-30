@@ -8,11 +8,11 @@ const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
 const adminViews = ['members','machines','official'];
 const sharedViews = ['home','workouts','catalog','exercises','workout','exercise'];
 
-function hasUnsavedNotes(){
- return !!document.querySelector('[data-unsaved-notes="true"]');
+function hasUnsavedWork(){
+ return !!document.querySelector('[data-unsaved-notes="true"], [data-unsaved-workout="true"]');
 }
 export function mayLeaveGymView(){
- return !hasUnsavedNotes() || window.confirm('Hai appunti non salvati. Vuoi uscire e scartare le modifiche?');
+ return !hasUnsavedWork() || window.confirm('Hai appunti o modifiche alla scheda non salvati. Vuoi scartarli?');
 }
 function sameRoute(a:Route,b:Route){
  return a.mode===b.mode && a.view===b.view && a.memberId===b.memberId && a.detailId===b.detailId;
@@ -88,7 +88,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
    if(destination)void visit(destination,'pop');
   };
   function beforeUnload(event:BeforeUnloadEvent){
-   if(hasUnsavedNotes()){event.preventDefault();event.returnValue='';}
+   if(hasUnsavedWork()){event.preventDefault();event.returnValue='';}
   }
   window.addEventListener('popstate',onPop);
   window.addEventListener('beforeunload',beforeUnload);

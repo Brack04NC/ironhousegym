@@ -18,8 +18,11 @@ let queue=Promise.resolve();
 const testEnv=globalThis.__invitationEnv={DB:{prepare:sql=>new Statement(sql),batch:statements=>{const op=queue.then(async()=>{db.exec('BEGIN');try{const out=[];for(const s of statements)out.push(await s.all());db.exec('COMMIT');return out;}catch(e){db.exec('ROLLBACK');throw e;}});queue=op.catch(()=>{});return op;}}};
 await mkdir('.sites-runtime',{recursive:true});
 const compiled=resolve('.sites-runtime/member-invitations-tests.mjs');
-await build({stdin:{contents:`export * as invitations from './app/api/admin/invitations/route.ts';export * as password from './app/api/auth/password/route.ts';export * as gym from './app/api/gym/route.ts';`,resolveDir:process.cwd(),loader:'ts'},outfile:compiled,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:[{name:'test-invitation-env',setup(b){b.onResolve({filter:/^cloudflare:workers$/},()=>({path:'env',namespace:'test-env'}));b.onLoad({filter:/.*/,namespace:'test-env'},()=>({contents:'export const env=globalThis.__invitationEnv;',loader:'js'}));}}]});
-const {invitations,password,gym}=await import(pathToFileURL(compiled).href);
+await build({stdin:{contents:`export * as invitations from './app/api/admin/invitations/route.ts';
+export * as adoption from './app/api/admin/adoption/route.ts';
+export * as password from './app/api/auth/password/route.ts';
+export * as gym from './app/api/gym/route.ts';`,resolveDir:process.cwd(),loader:'ts'},outfile:compiled,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:[{name:'test-invitation-env',setup(b){b.onResolve({filter:/^cloudflare:workers$/},()=>({path:'env',namespace:'test-env'}));b.onLoad({filter:/.*/,namespace:'test-env'},()=>({contents:'export const env=globalThis.__invitationEnv;',loader:'js'}));}}]});
+const {invitations,adoption,password,gym}=await import(pathToFileURL(compiled).href);
 const origin='https://gym.test',admin={'oai-authenticated-user-id':'admin','oai-authenticated-user-email':'admin@gmail.com'},user={'oai-authenticated-user-id':'user','oai-authenticated-user-email':'user@example.test'};
 let checks=0;const equal=(a,b,label)=>{assert.deepEqual(a,b,label);checks++;},ok=(v,label)=>{assert.ok(v,label);checks++;};
 function req(path,body,headers=admin){return new Request(origin+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,...headers},body:JSON.stringify(body)});}
@@ -65,5 +68,53 @@ try{
  testEnv.PUBLIC_APP_URL='https://canonical.example.test';const canonical=await post(base);ok(canonical.url.startsWith('https://canonical.example.test/#attiva='),'canonical public origin');
  db.prepare('UPDATE member_invitations SET expires_at=0 WHERE id=?').run(canonical.invitationId);equal((await history(mid)).history.find(x=>x.id===canonical.invitationId).status,'expired','expired status');
  response=await invitations.POST(req('/api/admin/invitations',{...base,currentPassword:'x'.repeat(5000)}));equal(response.status,413,'bounded request body');
- console.log(JSON.stringify({passed:checks,verified:['admin-only invitations','canonical recipient','email draft and mailto','HTML escaping','automatic sender readiness','provider acceptance vs delivery','email failure fallback','activation tracking','revocation','replacement','changed email','suspension','expiry','request limits']}));
+
+ const adoptionRequest = headers => adoption.GET(new Request(origin+'/api/admin/adoption', {headers}));
+ equal((await adoptionRequest({})).status,401,'adoption requires authentication');
+ equal((await adoptionRequest(user)).status,403,'adoption requires admin role');
+ equal((await adoptionRequest({...admin,'sec-fetch-site':'cross-site'})).status,403,'adoption rejects cross-site requests');
+ equal(await (await adoptionRequest(admin)).json(), {
+   invitations:{count:0,total:0},firstWorkout:{count:0,total:0},repeatWorkouts:{count:0,total:0},
+ },'current profiles and invitations have not completed their measurement windows');
+
+ const now = Date.now(), day = 86400000;
+ const ago = days => new Date(now - days * day).toISOString();
+ const members = [
+   ['first',12,'user'],['late',14,'user'],['recent',4,'user'],['both',34,'user'],['repeat',40,'user'],
+   ['same-day',44,'user'],['late-repeat',45,'user'],['old',75,'user'],['old-admin',15,'admin'],
+ ];
+ const addMember = db.prepare('INSERT INTO members(id,name,email,role,created_at) VALUES (?,?,?,?,?)');
+ for (const [id,age,role] of members) addMember.run(id,id,id+'@example.test',role,ago(age));
+ const addEntry = db.prepare(`INSERT INTO entries
+   (id,member_id,exercise_id,weight,reps,sets,performed_at,created_at)
+   VALUES (?,?,'adoption-exercise',1,1,1,?,?)`);
+ db.exec("INSERT INTO exercises(id,name,muscle) VALUES('adoption-exercise','Exercise','Other')");
+ const entries = [
+   ['first',10,10],['late',5,5],['recent',2,2],['both',32,32],['both',25,25],
+   ['repeat',30,30],['repeat',25,25],['same-day',40,42],['same-day',39,42],
+   ['late-repeat',42,42],['late-repeat',13,13],['old',73,73],['old-admin',13,13],
+ ];
+ entries.forEach(([id,created,performed],index) => addEntry.run('adoption-'+index,id,ago(performed).slice(0,10),ago(created)));
+
+ const addInvite = db.prepare(`INSERT INTO member_invitations
+   (id,member_id,created_by,token_hash,email,purpose,created_at,expires_at,accepted_at,revoked_at)
+   VALUES (?,?,'admin',?,?,?,?,?,?,?)`);
+ const invitationsByAge = [
+   ['first','invite',8,null,7.5],['first','invite',7.5,7,null],['late','invite',8,null,null],
+   ['both','invite',10,8,null],['repeat','reset',3,2.5,null],['same-day','invite',0.1,null,null],
+   ['late-repeat','invite',32,31.5,null],['old-admin','invite',13,12.5,null],
+ ];
+ invitationsByAge.forEach(([id,purpose,created,accepted,revoked],index) => {
+   const key = 'adoption-invite-'+index;
+   addInvite.run(key,id,key,id+'@example.test',purpose,ago(created),
+     Math.floor((now-(created-1)*day)/1000),accepted===null?null:ago(accepted),revoked===null?null:ago(revoked));
+ });
+
+ const adoptionResponse = await adoptionRequest(admin);
+ equal(adoptionResponse.status,200,'admin adoption report loads');
+ equal(adoptionResponse.headers.get('cache-control'),'private, no-store','adoption is never publicly cacheable');
+ equal(await adoptionResponse.json(), {
+   invitations:{count:1,total:3},firstWorkout:{count:2,total:3},repeatWorkouts:{count:2,total:4},
+ },'aggregate windows handle replaced invites, duplicate workout dates, admins, and late events');
+ console.log(JSON.stringify({passed:checks,verified:['admin-only invitations','canonical recipient','email draft and mailto','HTML escaping','automatic sender readiness','provider acceptance vs delivery','email failure fallback','activation tracking','revocation','replacement','changed email','suspension','expiry','request limits','private aggregate adoption cohorts']}));
 }finally{db.close();await rm(compiled,{force:true});}

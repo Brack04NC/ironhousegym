@@ -3,8 +3,8 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import type {GymData} from '@/lib/gym-types';
 import {
-  forgetOffline, lockOffline, queueOffline, readOffline, resolveOffline,
-  saveOfflineSnapshot, syncOffline, type OfflineState,
+  forgetOffline, lockOffline, offlineCopyEnabled, queueOffline, readOffline,
+  resolveOffline, saveOfflineSnapshot, setOfflineCopyEnabled, syncOffline, type OfflineState,
 } from '@/lib/offline-store';
 
 export function useOfflineGym(offlineShell: boolean) {
@@ -13,6 +13,7 @@ export function useOfflineGym(offlineShell: boolean) {
   const [ready, setReady] = useState(false);
   const [error, setError] = useState('');
   const [syncing, setSyncing] = useState(false);
+  const [copyEnabled, setCopyEnabled] = useState(true);
   const activeSync = useRef<Promise<OfflineState | null> | null>(null);
 
   useEffect(() => {
@@ -37,12 +38,27 @@ export function useOfflineGym(offlineShell: boolean) {
   const snapshot = useCallback(async (data: GymData) => {
     if (!data.member || data.member.id !== data.selectedMember?.id) return;
     try {
-      setState(await saveOfflineSnapshot(data));
+      const saved = await saveOfflineSnapshot(data);
+      setState(saved);
+      setCopyEnabled(!!saved || await offlineCopyEnabled(data.member.id));
       setError('');
     } catch {
       setError('Il browser non ha potuto salvare i dati per l’uso offline.');
     }
   }, []);
+
+  const recover = useCallback(async (ownerId: string, signal: AbortSignal) => {
+    const saved = await readOffline(ownerId).catch(() => null);
+    if (!signal.aborted) setState(saved);
+  }, []);
+
+  async function changeCopy(data: GymData, enabled: boolean) {
+    if (!data.member || data.member.id !== data.selectedMember?.id) return;
+    await setOfflineCopyEnabled(data.member.id, enabled);
+    setCopyEnabled(enabled);
+    if (enabled) await snapshot(data);
+    else { setState(null); setError(''); }
+  }
 
   const sync = useCallback((ownerId: string) => {
     if (activeSync.current) return activeSync.current;
@@ -53,7 +69,7 @@ export function useOfflineGym(offlineShell: boolean) {
       return result;
     }).catch(async () => {
       // A revoked or expired session may have locked the local profile.
-      const result = await readOffline().catch(() => null);
+      const result = await readOffline(ownerId).catch(() => null);
       if (!result || result.ownerId === ownerId) setState(result);
       setError('Sincronizzazione sospesa. Controlla la connessione o accedi di nuovo con lo stesso account.');
       return result;
@@ -90,5 +106,5 @@ export function useOfflineGym(offlineShell: boolean) {
     setState(null);
   }
 
-  return {state, online, ready, error, syncing, snapshot, sync, enqueue, resolve, close, suspend};
+  return {state, online, ready, error, syncing, copyEnabled, changeCopy, recover, snapshot, sync, enqueue, resolve, close, suspend};
 }

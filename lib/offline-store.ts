@@ -7,6 +7,7 @@ export type { OfflineState } from './offline-model';
 const storeName = 'athlete';
 const activeKey = 'active';
 const accountKey = (owner: string) => 'member:' + owner;
+const disabledKey = (owner: string) => 'offline-disabled:' + owner;
 let connection: Promise<IDBDatabase> | undefined;
 
 function openStore(): Promise<IDBDatabase> {
@@ -68,10 +69,29 @@ async function update<T>(owner: string, change: (account: Account) => T): Promis
   });
 }
 
-export function readOffline(): Promise<OfflineState | null> {
+export function readOffline(expectedOwner?: string): Promise<OfflineState | null> {
   return transaction('readonly', async store => {
     const account = await current(store);
+    if (expectedOwner && account?.ownerId !== expectedOwner) return null;
     return account ? deviceState(account) : null;
+  });
+}
+
+export function offlineCopyEnabled(owner: string): Promise<boolean> {
+  return transaction('readonly', async store => !await request(store.get(disabledKey(owner))));
+}
+
+export function setOfflineCopyEnabled(owner: string, enabled: boolean): Promise<void> {
+  return transaction('readwrite', async store => {
+    if (enabled) {
+      store.delete(disabledKey(owner));
+      return;
+    }
+    const account: Account | undefined = await request(store.get(accountKey(owner)));
+    if (account?.queue.length) throw new Error('Sincronizza o risolvi le modifiche in attesa prima di rimuovere la copia.');
+    if (await request(store.get(activeKey)) === owner) store.delete(activeKey);
+    store.delete(accountKey(owner));
+    store.put(true, disabledKey(owner));
   });
 }
 export function lockOffline(expectedOwner?: string): Promise<void> {
@@ -93,8 +113,12 @@ export async function saveOfflineSnapshot(data: GymData): Promise<OfflineState |
   if (!snapshot) { await lockOffline(); return null; }
   const owner = snapshot.member!.id;
   return transaction('readwrite', async store => {
+    if (await request(store.get(disabledKey(owner)))) {
+      store.delete(activeKey);
+      return null;
+    }
     const saved: Account | undefined = await request(store.get(accountKey(owner)));
-    const account: Account = { ownerId: owner, snapshot, queue: saved?.queue ?? [] };
+    const account: Account = { ownerId: owner, snapshot, queue: saved?.queue ?? [], savedAt: new Date().toISOString() };
     store.put(account, accountKey(owner));
     store.put(owner, activeKey);
     return deviceState(account);
@@ -142,7 +166,10 @@ function nextOperation(account: Account): Operation | undefined {
 
 async function drain(owner: string): Promise<OfflineState | null> {
   const snapshot = await serverSnapshot(owner);
-  await update(owner, account => { account.snapshot = snapshot; });
+  await update(owner, account => {
+    account.snapshot = snapshot;
+    account.savedAt = new Date().toISOString();
+  });
   for (;;) {
     const op = await transaction('readonly', async store => {
       const account = await current(store, owner);

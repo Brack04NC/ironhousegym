@@ -12,5 +12,5 @@ export const metadata: Metadata = {
   appleWebApp: { capable: true, title: 'Iron House Gym' },
 };
 export default function RootLayout({ children }: { children: React.ReactNode }) {
-  return <html lang="it" className="dark"><body><RegisterServiceWorker />{children}</body></html>;
+  return <html lang="it" className="dark"><body><RegisterServiceWorker>{children}</RegisterServiceWorker></body></html>;
 }

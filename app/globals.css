@@ -46,3 +46,134 @@
 .offline-status p { margin: 0; }
 .offline-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
 .offline-issue { display: grid; gap: .5rem; padding-block-start: .75rem; border-top: 1px solid var(--border); }
+
+.members-panel {
+  container: members / inline-size;
+}
+
+.mobile-member-label {
+  display: none;
+}
+
+@container members (max-width: 68rem) {
+  .members-panel table, .members-panel tbody {
+    display: block;
+  }
+
+  .members-panel thead {
+    position: absolute;
+    width: 1px;
+    height: 1px;
+    overflow: hidden;
+    clip-path: inset(50%);
+  }
+
+  .members-panel tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.25rem), 1fr));
+    gap: 12px 18px;
+    padding: 16px;
+  }
+
+  .members-panel td {
+    min-width: 0;
+    padding: 0;
+    white-space: normal;
+    overflow-wrap: anywhere;
+  }
+
+  .members-panel td:first-child,
+  .members-panel td:last-child {
+    grid-column: 1 / -1;
+  }
+
+  .members-panel .member-cell {
+    min-width: 0;
+    max-width: 100%;
+  }
+
+  .members-panel .member-cell .avatar {
+    flex-shrink: 0;
+  }
+
+  .members-panel .mobile-member-label {
+    display: block;
+    margin-bottom: 3px;
+    font-size: 13px;
+    color: #a6a9b5;
+  }
+
+  .members-panel .table-actions {
+    justify-content: flex-start;
+    flex-wrap: wrap;
+  }
+
+  .members-panel .table-actions button {
+    min-height: 44px;
+  }
+}
+
+.workout-dialog .field select {
+  max-width: 100%;
+  min-width: 0;
+  min-height: 44px;
+  border: 1px solid #3b3e49;
+  border-radius: 6px;
+  background: #14151a;
+  color: #eeeef4;
+  padding: 8px 12px;
+  font: inherit;
+}
+
+@media (max-width: 767px) {
+  .stat-grid {
+    grid-template-columns: repeat(3, minmax(0, 1fr));
+  }
+
+  .stat-top {
+    flex-wrap: wrap;
+  }
+
+  .stat-card {
+    overflow-wrap: anywhere;
+  }
+}
+
+@media (max-width: 430px) {
+  .stat-grid {
+    grid-template-columns: 1fr;
+    gap: 8px;
+  }
+
+  .stat-grid > .stat-card {
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) auto;
+    align-items: center;
+    gap: 2px 12px;
+    padding: 10px 14px;
+  }
+
+  .stat-grid .stat-top svg {
+    display: none;
+  }
+
+  .stat-grid .stat-card > strong {
+    grid-column: 2;
+    grid-row: 1 / 3;
+    margin: 0;
+  }
+
+  .stat-grid .stat-card p {
+    margin: 0;
+  }
+}
+
+.privacy-panel {
+  width: min(100% - 2rem, 44rem);
+  margin: 2rem auto;
+  padding: clamp(1.25rem, 4vw, 2.5rem);
+}
+.privacy-panel h1 { font-size: clamp(1.65rem, 5vw, 2.4rem); line-height: 1.15; }
+.privacy-panel h2 { margin-top: 1.5rem; font-size: 1.2rem; }
+.privacy-panel p { margin: .65rem 0; line-height: 1.65; }
+.privacy-panel a { margin-top: 1rem; }

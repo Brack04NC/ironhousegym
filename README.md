@@ -25,11 +25,11 @@ Accedi con Google e configura l’accesso con password nell’area personale. Il
 
 ## Usare le schede senza connessione
 
-Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva e apri l’area allenamento sul browser che userai in palestra. Per installare l’app, usa il comando di installazione del browser o **Aggiungi alla schermata Home** su iPhone.
+Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva e aspetta **App pronta offline** sul browser che userai in palestra. Se la preparazione si interrompe, usa **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.
 
-La modalità offline permette di creare e modificare le schede personali e registrare gli allenamenti. Il browser mostra quante operazioni restano da sincronizzare. Riapri l’app quando torna la rete e usa **Sincronizza** se necessario. In caso di conflitto puoi confrontare il contenuto delle due schede e scegliere la versione da usare. Se la sessione è scaduta, accedi di nuovo con lo stesso account.
+La copia comprende le schede personali, le schede ufficiali attive assegnate, i settaggi dei macchinari e fino a 100 registrazioni confermate. Puoi registrare allenamenti su entrambe le tipologie di scheda. Puoi modificare offline le schede personali. Se l’API è temporaneamente indisponibile dopo un accesso valido, **Apri le schede salvate** recupera la copia del tuo account. Quando torna la rete, usa **Sincronizza** se ci sono operazioni in attesa. Se la sessione è scaduta, accedi di nuovo con lo stesso account.
 
-Le modifiche in attesa sono legate a quel browser e a quell’indirizzo del sito. Sincronizzale prima di cancellare i dati del browser, cambiare dispositivo o passare a un nuovo dominio. Quando sei senza rete, **Chiudi accesso offline** rimuove i dati locali. Per chiudere anche la sessione sul server serve una connessione.
+Le modifiche in attesa sono legate al browser e all’indirizzo del sito. Sincronizzale prima di cancellare i dati del browser o cambiare dispositivo. Su un dispositivo condiviso, usa **Rimuovi la copia offline** dopo aver sincronizzato. Quando è disponibile una nuova versione, salva il lavoro e chiudi tutte le finestre prima di riaprire l’app.
 
 ## Verifiche
 
@@ -43,6 +43,10 @@ pnpm run build
 `pnpm test` esegue le suite JavaScript con SQLite in memoria, utenti sintetici e servizi Google/email simulati. La prova browser usa il Worker compilato, un D1 locale temporaneo, Playwright Python e Chromium. Una volta disponibili Playwright e il relativo browser, si esegue con `python tests/offline-browser.py`. Il workflow GitHub Actions `Verifiche` include questi controlli, le migrazioni locali e una prova HTTP del Worker. I permessi di quel workflow sono di lettura del repository.
 
 Per aggiornare lo schema, modifica `db/schema.ts` e genera una migrazione successiva con `pnpm run db:generate`. Conserva i file SQL e i metadati Drizzle delle migrazioni precedenti.
+
+### Scaricare la versione verificata
+
+Dopo un push che supera tutti i controlli, apri **Actions → Verifiche → Artifacts** e scarica `ironhousegym-source-<SHA>`. Estrai il contenitore di GitHub e, nella cartella che contiene `ironhousegym-<SHA>.zip` e il file `.sha256`, esegui `sha256sum --check ironhousegym-*.zip.sha256`. Lo ZIP interno contiene i file Git di quell’esatto commit sotto `ironhousegym/`. Dipendenze e build si ricreano con la procedura di sviluppo locale. I dati D1 seguono la procedura di backup qui sotto.
 
 ## Preparare Cloudflare
 
@@ -72,6 +76,8 @@ pnpm run deploy --target staging
 
 Il primo comando elenca le migrazioni pendenti. Il secondo le applica al D1 del target. Il terzo controlla il Worker, l’ID D1, l’origine HTTPS, il Client ID e lo storico remoto delle migrazioni. Seleziona poi l’ambiente Vite con `CLOUDFLARE_ENV`, compila e ricontrolla il target nell’artefatto `dist/server/wrangler.json` prima del caricamento. L’URL e il nome D1 attesi sono visibili nell’output. Le modifiche successive al Worker e ai binding vanno riportate nel blocco Wrangler del target.
 
+Nel dashboard **Workers & Pages → Deployments** la versione caricata riporta il commit Git nel messaggio. Il tag `git-…` indica sorgenti puliti, esclusa la configurazione del target in `wrangler.json`. Il tag `base-…` indica il commit di partenza di una copia di lavoro modificata o non verificabile. Se rilasci dallo ZIP della CI, controlla il checksum e aggiungi al comando deploy `--source-commit <SHA completo dello ZIP>`. Il tag `zip-…` identifica la provenienza dichiarata. Registra il **Version ID** restituito da Wrangler insieme a commit, checksum dello ZIP e UUID D1 nel registro del rilascio.
+
 Su un **D1 nuovo e migrato** puoi applicare al solo ambiente scelto il seed già descritto, sostituendo nel comando di esecuzione `--local --persist-to .wrangler/state` con `--remote --env staging`. Un D1 esistente conserva il suo amministratore. Verifica l’accesso con un amministratore e un atleta sintetici, la persistenza di una scheda, l’attivazione di un invito e il rifiuto di una richiesta anonima a `/api/gym`. Su staging verifica anche l’accesso interattivo Google per l’origine scelta. `/api/health` risponde 200 con `schema: ready` quando D1 riconosce tutte le tabelle e le colonne del modello. L’indicazione `authentication: ready` rileva la presenza del Client ID. La prova nel browser verifica l’identità end-to-end.
 
 Prima della produzione, individua quale database contiene gli iscritti, le schede e lo storico da conservare. Per un D1 Worker già in uso esporta il database e applica solo le migrazioni pendenti. Se i dati sono ancora in ChatGPT Sites, prova l’importazione su un D1 separato e confronta conteggi e collegamenti fra iscritti, schede e allenamenti. Se entrambe le origini contengono dati da conservare, concorda come risolvere i record sovrapposti prima di importarli.
@@ -86,14 +92,35 @@ Il deploy iniziale via Wrangler funziona anche senza collegamento GitHub. Per au
 
 ## Backup e ripristino
 
-Prima di una migrazione registra nome/UUID del database, migrazioni pendenti, versione del Worker attiva in **Deployments** e punto di recupero D1 disponibile con Time Travel. Un export SQL deve stare fuori dal repository, in una posizione privata con spazio e accessi adeguati. Esempio per il target production, dopo avere creato la directory privata indicata.
+Prima di una migrazione registra nome/UUID del database, migrazioni pendenti, versione del Worker attiva in **Deployments** e punto di recupero D1 disponibile con Time Travel. L’export SQL contiene anche dati degli iscritti e materiale di autenticazione. Usa un volume privato cifrato, accessibile solo a chi gestisce i backup. Nell’esempio seguente `../backup-privati` è una directory già predisposta su quel volume. Per confrontare i conteggi della stessa versione dei dati, scegli una finestra senza scritture.
 
-```sh
+```bash
+set -euo pipefail
+umask 077
+backup_dir="$(mktemp -d ../backup-privati/ironhouse-XXXXXXXX)"
+totali="SELECT (SELECT count(*) FROM d1_migrations) AS migrazioni, (SELECT count(*) FROM members) AS iscritti, (SELECT count(*) FROM workouts) AS schede, (SELECT count(*) FROM entries) AS allenamenti;"
 pnpm exec wrangler d1 time-travel info DB --env production --config wrangler.json
-pnpm exec wrangler d1 export DB --remote --env production --config wrangler.json --output ../backup-privati/iron-house-gym-prima-migrazione.sql
+pnpm exec wrangler d1 execute DB --remote --env production --config wrangler.json --json --command "$totali" |
+  jq -e '.[0] | select(.success) | .results[0]' > "$backup_dir/conteggi.json"
+pnpm exec wrangler d1 export DB --remote --env production --config wrangler.json --output "$backup_dir/backup.sql"
+(cd "$backup_dir" && sha256sum backup.sql > backup.sql.sha256)
 ```
 
-Verifica la leggibilità del backup e prova il recupero in un ambiente isolato prima di affidarti alla copia. Se fallisce il rilascio, controlla lo stato del D1 e i log del Worker. Una versione precedente del Worker può essere riattivata da **Deployments** quando resta compatibile con lo schema corrente. Per un problema ai dati valuta riparazione mirata, export o Time Travel e identifica le scritture successive al punto di recupero. Il ripristino del Worker riguarda il codice, mentre il ripristino D1 riguarda i dati. Una regressione in produzione richiede di verificare entrambi.
+Nella stessa sessione crea un D1 locale vuoto su quel volume. Verifica checksum, conteggi e vincoli relazionali. Conserva nel registro l’esito e il tempo di ripristino. Gestisci la copia di prova con gli stessi controlli di accesso e conservazione dell’export.
+
+```bash
+(cd "$backup_dir" && sha256sum --check backup.sql.sha256)
+restore_dir="$(mktemp -d "$backup_dir/prova-XXXXXXXX")"
+pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json \
+  --file "$backup_dir/backup.sql" > "$backup_dir/importazione.log" 2>&1
+pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json --json --command "$totali" |
+  jq -e '.[0] | select(.success) | .results[0]' > "$backup_dir/conteggi-ripristinati.json"
+diff "$backup_dir/conteggi.json" "$backup_dir/conteggi-ripristinati.json"
+pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json --json --command 'PRAGMA foreign_key_check;' |
+  jq -e '.[0].success and (.[0].results == [])'
+```
+
+Se fallisce il rilascio, controlla lo stato del D1 e i log del Worker. Una versione precedente del Worker può essere riattivata da **Deployments** quando resta compatibile con lo schema corrente. Per un problema ai dati valuta riparazione mirata, export o Time Travel e identifica le scritture successive al punto di recupero.
 
 [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) · [Esportazione e importazione D1](https://developers.cloudflare.com/d1/best-practices/import-export-data/) · [Rollback Worker](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/)
 

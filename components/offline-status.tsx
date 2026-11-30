@@ -1,25 +1,57 @@
 import type {OfflineState} from '@/lib/offline-store';
+import {OFFLINE_HISTORY_LIMIT} from '@/lib/offline-model';
+import {usePwaStatus} from '@/components/register-service-worker';
 
-export function OfflineStatus({state, disconnected, shell, syncing, error, onSync, onResolve}: {
+export function OfflineStatus({state, disconnected, shell, syncing, error, copyEnabled, onChangeCopy, onRetrySnapshot, onSync, onResolve}: {
   state: OfflineState | null;
   disconnected: boolean;
   shell: boolean;
   syncing: boolean;
   error: string;
+  copyEnabled: boolean;
+  onChangeCopy?: (enabled: boolean) => void;
+  onRetrySnapshot?: () => void;
   onSync: () => void;
   onResolve: (operationId: string, choice: 'server' | 'copy' | 'local' | 'detach') => void;
 }) {
-  if (!state && !error) return null;
+  const pwa = usePwaStatus();
   const count = state?.pending ?? 0;
+  const ready = pwa.readiness === 'ready' && !!state;
+  const availability = !copyEnabled ? 'Copia offline disattivata'
+    : ready ? 'App pronta offline'
+    : pwa.readiness === 'preparing' ? 'Preparazione offline in corso'
+    : pwa.readiness === 'unsupported' ? 'Offline non disponibile in questo browser'
+    : 'Preparazione offline incompleta';
   const label = syncing ? 'Sincronizzazione in corso'
     : count ? count === 1 ? '1 modifica in attesa di sincronizzazione' : `${count} modifiche in attesa di sincronizzazione`
     : disconnected ? 'Salvato sul dispositivo' : 'Sincronizzato';
   return <section className="offline-status" aria-label="Disponibilità offline">
+    <div className="offline-status-row">
+      <p><strong>{availability}</strong></p>
+      {copyEnabled && pwa.readiness !== 'unsupported' && !ready && !disconnected &&
+        <button className="btn btn-outline" onClick={() => {pwa.retry(); if (!state) onRetrySnapshot?.();}}>Riprova preparazione</button>}
+    </div>
     {state && <div className="offline-status-row">
       <p role="status"><strong>{label}</strong>{disconnected && ' · Modalità offline'}</p>
       {!disconnected && count > 0 && <button className="btn btn-outline" disabled={syncing} onClick={onSync}>Sincronizza</button>}
       {shell && !disconnected && <button className="btn btn-outline" onClick={() => window.location.assign(window.location.origin)}>Torna all’app online</button>}
     </div>}
+    {state?.savedAt && (disconnected || shell) && <p>
+      Ultima copia online {new Date(state.savedAt).toLocaleString('it-IT')}. Include fino a {OFFLINE_HISTORY_LIMIT} registrazioni già sincronizzate.
+    </p>}
+    {pwa.updateAvailable && <p role="status">Aggiornamento disponibile. Salva il lavoro, poi chiudi e riapri tutte le finestre dell’app.</p>}
+    {pwa.install && !pwa.installed && ready && !disconnected &&
+      <button className="btn btn-outline" onClick={pwa.install}>Installa l’app</button>}
+    {(!pwa.installed || onChangeCopy) && !disconnected && <details>
+      <summary>Installazione e dati sul dispositivo</summary>
+      {!pwa.installed && <p>Su iPhone, apri il sito in Safari e scegli Condividi → Aggiungi alla schermata Home. Su Android usa il menu di Chrome → Installa app o Aggiungi alla schermata Home.</p>}
+      {onChangeCopy && <>
+        <p>La copia offline resta su questo browser. Se il telefono è condiviso puoi rimuoverla qui.</p>
+        <button className="btn btn-outline" disabled={syncing || count > 0} onClick={() => onChangeCopy(!copyEnabled)}>
+          {copyEnabled ? 'Rimuovi la copia offline' : 'Attiva la copia offline'}
+        </button>
+      </>}
+    </details>}
     {error && <p role="alert">{error}</p>}
     {state?.issues.map(issue => <div key={issue.operationId} className="offline-issue">
       <p role="alert">{issue.message}</p>

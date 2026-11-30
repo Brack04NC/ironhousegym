@@ -7,24 +7,38 @@ const packages = await readdir('node_modules/.pnpm');
 const folder = packages.find(name => name.startsWith('esbuild@'));
 const {build} = await import(pathToFileURL(resolve('node_modules/.pnpm', folder, 'node_modules/esbuild/lib/main.js')).href);
 const compiled = await build({entryPoints: ['lib/offline-model.ts'], bundle: true, write: false, format: 'esm', platform: 'node'});
-const {acknowledge, deviceState, personalSnapshot, resolveIssue, validateOwnership} =
+const {acknowledge, deviceState, personalSnapshot, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
   await import('data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].text).toString('base64'));
 
 const owner = 'athlete';
 const athlete = {id: owner, role: 'user', status: 'active', name: 'Atleta', email: 'privata@example.test'};
 const item = {exerciseId: 'bench', sets: 3, reps: '8', weight: 20, notes: '', description: ''};
 const saved = {id:'w', member_id:owner, official:0, archived:0, version:7, title:'Server'};
+const official = {...saved, id:'official', creator_id:'trainer', official:1, title:'Scheda assegnata'};
+const seat = {id:'seat',label:'Sedile',type:'number',value:'3'};
+const annotation = {member_id:owner,item_id:'official-item',note:'Nota personale',weight:18,updated_at:'2026-01-01'};
+const settings = {member_id:owner,machine_id:'machine',version:2,updated_at:'2026-01-01',fields:[{...seat,value:'5'}]};
+const history = Array.from({length:OFFLINE_HISTORY_LIMIT+7}, (_, i) => ({
+  id:'entry-'+i,member_id:owner,workout_id:'official',exercise_id:'bench',performed_at:'2025-12-01',
+  created_at:new Date(Date.UTC(2025,11,1,0,i)).toISOString(),note:'Storico personale',
+}));
 const snapshot = personalSnapshot({
-  member: athlete, selectedMember: athlete, workouts:[saved,{...saved,id:'official',official:1},{...saved,id:'other',member_id:'another'}],
-  items:[{workout_id:'w', id:'server-item', exercise_id:'bench'},{workout_id:'other'}],
-  exercises:[{id:'bench',owner_id:null},{id:'private',owner_id:'another'}], machines:[],
-  entries:[{note:'storico'}], annotations:[{}], members:[{}], adminWorkouts:[{}],
+  member: athlete, selectedMember: athlete, workouts:[saved,official,{...official,id:'archived',archived:1},{...official,id:'other',member_id:'another'}],
+  items:[{workout_id:'w',id:'server-item',exercise_id:'bench'},{workout_id:'official',id:'official-item',exercise_id:'bench'},{workout_id:'other',id:'other-item'}],
+  exercises:[{id:'bench',owner_id:null},{id:'private',owner_id:'another'}], machines:[{id:'machine',settings:[seat]}],
+  entries:[...history,{...history[0],member_id:'another',performed_at:'2099-12-01'}],
+  annotations:[annotation,{...annotation,member_id:'another'},{...annotation,item_id:'other-item'}],
+  machineSettings:[{...settings,fields_json:'duplicate DB column'},{...settings,member_id:'another'},{...settings,machine_id:'removed'}],
+  members:[{}],adminWorkouts:[{}],
 });
 assert.equal(snapshot.member.email,'');
-assert.deepEqual(snapshot.workouts.map(w=>w.id),['w']);
-assert.deepEqual(snapshot.items.map(i=>i.id),['server-item']);
+assert.deepEqual(snapshot.workouts.map(w=>w.id),['w','official']);
+assert.deepEqual(snapshot.items.map(i=>i.id),['server-item','official-item']);
 assert.deepEqual(snapshot.exercises.map(e=>e.id),['bench']);
-assert.deepEqual(snapshot.entries,[]);
+assert.deepEqual(snapshot.entries,history.slice(7).reverse());
+assert.deepEqual(snapshot.annotations,[annotation]);
+assert.deepEqual(snapshot.machineSettings,[settings]);
+assert.deepEqual(snapshot.machines[0].settings,[seat]);
 assert.deepEqual(snapshot.members,[]);
 assert.equal(personalSnapshot({...snapshot,member:{...athlete,role:'admin'}}),null);
 
@@ -42,6 +56,72 @@ later.body.items[0].id = 'device-first-0';
 const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later,log]});
 
 {
+  const assignedLog=structuredClone(log);
+  assignedLog.body.workoutId='official';
+  assignedLog.body.itemId='official-item';
+  const a=structuredClone({ownerId:owner,snapshot,queue:[assignedLog]});
+  assert.equal(deviceState(a).savedAt,undefined,'old snapshots have no known refresh time');
+  a.savedAt='2026-01-03T10:00:00.000Z';
+  assert.equal(deviceState(a).savedAt,a.savedAt);
+  validateOwnership(snapshot,assignedLog.body);
+  assert.throws(()=>validateOwnership(snapshot,{...assignedLog.body,itemId:'server-item'}));
+  assert.throws(()=>validateOwnership(snapshot,{...assignedLog.body,workoutId:'other'}));
+  assert.throws(()=>validateOwnership(snapshot,{...first.body,id:'official',version:official.version}));
+  assert.throws(()=>validateOwnership({...snapshot,workouts:[{...official,archived:1}]},assignedLog.body));
+  const view=deviceState(a).data;
+  assert.equal(view.workouts[1].official,1);
+  assert.equal(view.entries.length,OFFLINE_HISTORY_LIMIT+1,'pending entries remain visible beyond history limit');
+  assert.equal(view.annotations.find(i=>i.item_id==='official-item').weight,21);
+  const receipt={id:'server-log'};
+  acknowledge(a,assignedLog,receipt);
+  assert.equal(a.queue.length,0);
+  assert.equal(a.snapshot.entries.length,OFFLINE_HISTORY_LIMIT);
+  assert.equal(a.snapshot.entries[0].id,'server-log');
+  assert.equal(a.snapshot.annotations[0].weight,21);
+  a.snapshot.annotations[0].note='Più recente';
+  a.queue.push(assignedLog);
+  acknowledge(a,assignedLog,receipt);
+  assert.equal(a.snapshot.annotations[0].note,'Più recente','late receipt does not overwrite the latest annotation');
+  assert.equal(a.snapshot.entries.filter(e=>e.id===receipt.id).length,1);
+}
+{
+  const januaryLog = {
+    ...structuredClone(log), createdAt:'2026-01-02T10:00:00.000Z',
+    body:{...log.body,workoutId:'official',itemId:'official-item',weight:50},
+  };
+  const a = structuredClone({ownerId:owner,snapshot,queue:[januaryLog]});
+  const marchAnnotation = {...annotation,weight:60,note:'Nota di marzo',updated_at:'2026-03-01T10:00:00.000Z'};
+  a.snapshot.annotations = [marchAnnotation];
+  a.snapshot.entries = a.snapshot.entries.map(e => ({...e,performed_at:'2026-03-01'}));
+  assert.deepEqual(deviceState(a).data.annotations,[marchAnnotation]);
+  acknowledge(a,januaryLog,{id:'confirmed-old'});
+  assert.equal(a.queue.length,0);
+  assert.equal(a.snapshot.entries.length,OFFLINE_HISTORY_LIMIT);
+  assert.equal(a.snapshot.entries.some(e=>e.id==='confirmed-old'),false);
+  assert.deepEqual(a.snapshot.annotations,[marchAnnotation],'old receipt outside recent history preserves newer annotation');
+
+  const newLog = {...januaryLog,operationId:'new-backdated',createdAt:'2026-04-01T10:00:00.000Z'};
+  a.queue.push(newLog);
+  acknowledge(a,newLog,{id:'new-entry'});
+  assert.equal(a.snapshot.annotations[0].weight,50,'new recording updates the annotation even for an old workout date');
+  assert.equal(a.snapshot.annotations[0].note,newLog.body.note);
+}
+{
+  const staleLog={...structuredClone(log),error:{status:403,message:'Scheda archiviata'}};
+  staleLog.body.workoutId='official';
+  staleLog.body.itemId='official-item';
+  const a=structuredClone({ownerId:owner,snapshot,queue:[staleLog]});
+  a.snapshot.workouts.find(w=>w.id==='official').archived=1;
+  const [issue]=deviceState(a).issues;
+  assert.equal(issue.canDetach,true);
+  assert.equal(issue.canReapply,false);
+  resolveIssue(a,staleLog.operationId,'detach');
+  assert.equal(a.queue[0].body.workoutId,null);
+  assert.equal(a.queue[0].body.itemId,undefined);
+  assert.equal(a.queue[0].body.note,log.body.note);
+  assert.deepEqual(deviceState(a).data.annotations,[annotation]);
+}
+{
   const a = account();
   assert.equal(deviceState(a).data.workouts[0].title,'Modifica successiva');
   assert.equal(a.snapshot.workouts[0].title,'Server');
@@ -57,6 +137,13 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(a.queue[0].body.items[0].id,'new-item');
   assert.equal(a.queue[1].body.itemId,'new-item');
   assert.equal(a.snapshot.workouts.find(w=>w.id==='w').title,'Server');
+}
+{
+  const a=account();
+  a.snapshot.annotations.push({...annotation,item_id:'server-item'});
+  const edited=deviceState(a).data;
+  assert.equal(edited.annotations.some(a=>a.item_id==='server-item'),false,'a removed personal item loses its annotation');
+  assert.deepEqual(edited.annotations.find(a=>a.item_id==='official-item'),annotation);
 }
 {
   const a = account();
