@@ -215,9 +215,16 @@ def check_release_update(playwright, origin, directory, password, start_server, 
     ) as context:
         page = context.pages[0]
         page.goto(origin)
+        # Model an already installed N-1 application. Login replaces this document;
+        # wait for its real worker and shell before starting that navigation.
+        page.wait_for_function(
+            """async () => (await navigator.serviceWorker.getRegistration())?.active?.state === 'activated'
+               && !!(await caches.match('/offline'))""",
+            polling=200, timeout=60000,
+        )
         login(page, 1, password)
         expect(page.get_by_text("Secondo atleta", exact=True).first).to_be_visible()
-        page.wait_for_function("!!navigator.serviceWorker.controller")
+        page.wait_for_function("!!navigator.serviceWorker.controller", polling=200)
         cache_before = page.evaluate("caches.keys()")
 
         context.set_offline(True)

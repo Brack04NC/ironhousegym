@@ -74,5 +74,6 @@ if (operation !== 'deploy') {
       artifact.vars?.GOOGLE_CLIENT_ID !== target.vars.GOOGLE_CLIENT_ID || (account && artifact.account_id !== account)) {
     throw new Error('Il Worker compilato non corrisponde al target richiesto.');
   }
-  run(wrangler, ['deploy', '--config', 'dist/server/wrangler.json', ...annotations]);
+  const uploadOptions = values.target === 'staging' ? ['--upload-source-maps=false'] : [];
+  run(wrangler, ['deploy', '--config', 'dist/server/wrangler.json', ...uploadOptions, ...annotations]);
 }
