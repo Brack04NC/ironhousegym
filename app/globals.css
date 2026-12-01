@@ -243,6 +243,9 @@
 
 .workout-launch { min-height: 48px; margin-bottom: 16px; }
 .workout-time-history { margin-top: 24px; }
+.workout-time-history li > div:first-child { min-width: 0; overflow-wrap: anywhere; }
+.workout-time-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
+.workout-time-actions .icon-button { min-width: 44px; min-height: 44px; }
 .workout-time-history ul,
 .training-summary ul { list-style: none; margin: 0; padding: 0; }
 .workout-time-history li,

@@ -707,6 +707,43 @@ def check_workout_timer(playwright, origin, password):
         assert len(times) == 1, "Il parziale salvato offline deve raggiungere il Worker una sola volta"
         assert times[0]["series_number"] == 2 and times[0]["exercise_id"] == "bike"
         assert times[0]["duration"] > 0 and times[0]["note"] == time_name
+
+        selected_time = times[0]
+        second_time = context.request.post(origin + "/api/gym", headers=api_headers(context, origin), data={
+            "action": "entry", "kind": "timed_set", "workoutId": workout_id, "exerciseId": selected_time["exercise_id"],
+            "itemId": selected_time["workout_item_id"], "seriesNumber": 1, "duration": 2.3, "weight": 0,
+            "reps": 1, "sets": 1, "date": selected_time["performed_at"], "operationId": page.evaluate("crypto.randomUUID()"),
+            "expectedMemberId": selected_time["member_id"],
+        })
+        assert second_time.status == 201
+        kept_id = second_time.json()["id"]
+
+        page.goto(origin)
+        page.get_by_role("button", name="Menu", exact=True).click()
+        page.get_by_role("button", name="Le mie schede", exact=True).click()
+        page.get_by_role("button", name=re.compile("Cronometro di prova")).click()
+        history = page.locator(".workout-time-history")
+        selected_row = history.get_by_role("listitem").filter(has_text=time_name)
+        kept_row = history.get_by_role("listitem").filter(
+            has=page.get_by_role("button", name=re.compile(r"^Elimina tempo Spinning di prova, serie 1,"))
+        )
+        expect(kept_row).to_contain_text("Spinning di prova")
+        delete = selected_row.get_by_role("button", name=re.compile(r"^Elimina tempo\b"))
+        deletion_dialog = page.get_by_role("alertdialog", name="Eliminare questo tempo?")
+        delete.click()
+        deletion_dialog.get_by_role("button", name="Annulla", exact=True).click()
+        expect(deletion_dialog).to_be_hidden()
+        expect(selected_row).to_be_visible()
+        assert any(entry["id"] == selected_time["id"] for entry in server_data(context, origin)["entries"])
+
+        delete.click()
+        deletion_dialog.get_by_role("button", name="Conferma", exact=True).click()
+        expect(deletion_dialog).to_be_hidden()
+        expect(selected_row).to_have_count(0)
+        expect(kept_row).to_be_visible()
+        remaining_ids = {entry["id"] for entry in server_data(context, origin)["entries"]
+                         if entry.get("kind") == "timed_set" and entry.get("workout_id") == workout_id}
+        assert remaining_ids == {kept_id}
         context.close()
 
 
