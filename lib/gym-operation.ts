@@ -1,5 +1,5 @@
 type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]};
-type GuardedWrite = {workoutId: string; mutationId: string} | {entryId: string};
+type GuardedWrite = {workoutId: string; mutationId: string} | {entryId: string; rename?: true};
 type Commit = (
   statements: D1PreparedStatement[],
   result: SavedResult,
@@ -15,7 +15,7 @@ function response(body: unknown, status: number) {
 // even when the client serializes the original JSON with a different key order.
 export async function saveGymOperation(
   db: D1Database, memberId: string, operationId: string | undefined,
-  action: 'entry' | 'workout', payload: unknown, save: (commit: Commit) => Promise<Response>
+  action: 'entry' | 'workout' | 'rename-time', payload: unknown, save: (commit: Commit) => Promise<Response>
 ) {
   let hash = '';
   if (operationId) {
@@ -43,7 +43,7 @@ export async function saveGymOperation(
         let guard = '';
         let params: string[] = [];
         if (write && 'entryId' in write) {
-          guard = ' WHERE EXISTS (SELECT 1 FROM entries WHERE id=? AND member_id=?)';
+          guard = ' WHERE EXISTS (SELECT 1 FROM entries WHERE id=? AND member_id=?' + (write.rename ? " AND kind='timed_set'" : '') + ')';
           params = [write.entryId, memberId];
         } else if (write) {
           guard = ' WHERE EXISTS (SELECT 1 FROM workouts WHERE id=? AND mutation_id=?)';
@@ -57,7 +57,7 @@ export async function saveGymOperation(
       if (write && !results[0].meta.changes) {
         const concurrent = await replay();
         const error = 'entryId' in write
-          ? 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
+          ? write.rename ? 'Il tempo non è più disponibile.' : 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
           : 'La scheda è stata aggiornata. Ricarica prima di modificarla.';
         return concurrent || response({error}, 409);
       }

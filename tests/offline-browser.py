@@ -546,7 +546,7 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
 def check_workout_timer(playwright, origin, password):
     executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
     with playwright.chromium.launch(executable_path=executable) as browser:
-        context = browser.new_context(viewport={"width": 390, "height": 700}, reduced_motion="reduce")
+        context = browser.new_context(viewport={"width": 390, "height": 700}, has_touch=True, reduced_motion="reduce")
         context.grant_permissions(["notifications"], origin=origin)
         page = context.new_page()
         page.goto(origin)
@@ -570,18 +570,69 @@ def check_workout_timer(playwright, origin, password):
         expect(digit).to_have_text("5")
         assert digit.evaluate("(el) => getComputedStyle(el).animationName") == "none"
         expect(page.get_by_role("timer")).to_be_visible(timeout=7000)
-        page.set_viewport_size({"width": 568, "height": 320})
-        for control in ("Stop", "Pausa", "Tempo"):
-            box = page.get_by_role("button", name=control, exact=True).bounding_box()
-            assert box and box["y"] + box["height"] <= 320 and box["height"] >= 44, (control, box)
+        edge_buttons = {
+            "left": page.get_by_role("button", name="Esercizio precedente", exact=True),
+            "up": page.get_by_role("button", name="Serie precedente", exact=True),
+            "down": page.get_by_role("button", name="Serie successiva", exact=True),
+            "right": page.get_by_role("button", name="Esercizio successivo", exact=True),
+        }
+        for width, height in ((390, 700), (568, 320)):
+            page.set_viewport_size({"width": width, "height": height})
+            for edge, button in edge_buttons.items():
+                box = button.bounding_box()
+                assert box and min(box["width"], box["height"]) >= 44, (edge, box)
+                if edge in ("left", "right"):
+                    assert abs(box["y"] + box["height"] / 2 - height / 2) <= 1, (edge, box)
+                    assert abs(box["x"] if edge == "left" else width - box["x"] - box["width"]) <= 1, (edge, box)
+                else:
+                    assert abs(box["x"] + box["width"] / 2 - width / 2) <= 1, (edge, box)
+                    assert abs(box["y"] if edge == "up" else height - box["y"] - box["height"]) <= 1, (edge, box)
+            controls = {}
+            for control in ("Stop", "Pausa", "Reset", "Tempo"):
+                box = page.get_by_role("button", name=control, exact=True).bounding_box()
+                assert box and box["y"] + box["height"] <= height and box["height"] >= 44, (control, box)
+                controls[control] = box
+            primary = controls["Pausa"]
+            for control in ("Stop", "Reset", "Tempo"):
+                assert controls[control]["y"] >= primary["y"] + primary["height"]
+                assert primary["width"] > controls[control]["width"]
         page.set_viewport_size({"width": 390, "height": 700})
-        expect(page.get_by_role("button", name="Serie precedente")).to_be_disabled()
-        page.get_by_role("button", name="Esercizio successivo").click()
+        touch = context.new_cdp_session(page)
+
+        def swipe(dx, dy):
+            clock = page.get_by_role("timer").bounding_box()
+            x = clock["x"] + clock["width"] / 2
+            y = clock["y"] + clock["height"] / 2
+            touch.send("Input.dispatchTouchEvent", {"type": "touchStart", "touchPoints": [{"x": x, "y": y}]})
+            for distance in (0.5, 1):
+                touch.send("Input.dispatchTouchEvent", {
+                    "type": "touchMove", "touchPoints": [{"x": x + dx * distance, "y": y + dy * distance}],
+                })
+            touch.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+
+        expect(edge_buttons["up"]).to_be_disabled()
+        swipe(-85, -80)
+        expect(page.get_by_text("Serie 1/3")).to_be_visible()
+        swipe(0, -80)
+        expect(page.get_by_text("Serie 2/3")).to_be_visible()
+        swipe(-90, 0)
         expect(page.get_by_role("heading", name="Spinning di prova")).to_be_visible()
-        expect(page.get_by_role("button", name="Esercizio successivo")).to_be_disabled()
-        page.get_by_role("button", name="Serie successiva").click()
+        expect(edge_buttons["right"]).to_be_disabled()
+        swipe(90, 0)
+        expect(page.get_by_text("Serie 1/3")).to_be_visible()
+        edge_buttons["right"].click()
+        swipe(0, 80)
+        expect(page.get_by_text("Serie 3/3")).to_be_visible()
+        swipe(0, -80)
+        expect(page.get_by_role("heading", name="Spinning di prova")).to_be_visible()
+        expect(page.get_by_text("Serie 1/2")).to_be_visible()
+        edge_buttons["down"].click()
         expect(page.get_by_text("Serie 2/2")).to_be_visible()
-        expect(page.get_by_role("button", name="Serie successiva")).to_be_disabled()
+        expect(edge_buttons["down"]).to_be_disabled()
+        swipe(0, -80)
+        expect(page.get_by_text("Serie 2/2")).to_be_visible()
+        # Release the touch emulation session before changing the network state.
+        touch.detach()
         page.wait_for_function("""async () => {
           const reg = await navigator.serviceWorker.getRegistration();
           return (await reg.getNotifications({tag: 'iron-house-training'})).length === 1;
@@ -606,33 +657,56 @@ def check_workout_timer(playwright, origin, password):
         page.get_by_role("button", name="Tempo", exact=True).click()
         expect(page.get_by_role("status").filter(has_text="salvato sul dispositivo")).to_be_visible()
         expect(page.get_by_role("button", name="Tempo", exact=True)).to_be_disabled()
+        time_name = "Intervallo in bici"
+        notice = page.get_by_role("button", name=re.compile("Dai un nome al tempo"))
+        notice.click()
+        naming = page.get_by_role("dialog", name="Dai un nome al tempo")
+        expect(naming.get_by_role("button", name="Salva nome")).to_be_disabled()
+        naming.get_by_role("textbox", name="Nome del tempo").fill(time_name)
+        naming.get_by_role("button", name="Salva nome").click()
+        expect(naming).to_be_hidden()
+        expect(notice).to_contain_text(time_name)
+        page.get_by_role("button", name="Avvia", exact=True).click()
+        expect(page.get_by_role("button", name="Pausa", exact=True)).to_be_visible()
+        expect(page.get_by_role("timer")).not_to_have_text("00:00")
+        page.get_by_role("button", name="Reset", exact=True).click()
+        expect(page.get_by_role("timer")).to_have_text("00:00")
+        expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Tempo", exact=True)).to_be_disabled()
+        page.wait_for_function("""async () => {
+          const reg = await navigator.serviceWorker.getRegistration();
+          const [notification] = await reg.getNotifications({tag: 'iron-house-training'});
+          return notification?.body === 'In pausa · 00:00';
+        }""")
         page.reload()
         page.get_by_role("button", name="Riprendi allenamento", exact=True).click()
         page.get_by_role("button", name="Apri sessione in pausa", exact=True).click()
         expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
+        expect(page.get_by_role("timer")).to_have_text("00:00")
         expect(page.get_by_text("Serie 2/2")).to_be_visible()
         page.get_by_role("button", name="Stop", exact=True).click()
         page.get_by_role("button", name="Termina", exact=True).click()
         expect(page.get_by_role("heading", name="Allenamento concluso")).to_be_visible()
-        expect(page.get_by_text("Serie 2", exact=True)).to_be_visible()
+        expect(page.get_by_role("listitem").filter(has_text=time_name)).to_contain_text("Spinning di prova · Serie 2")
         page.wait_for_function("""async () => {
           const reg = await navigator.serviceWorker.getRegistration();
           return (await reg.getNotifications({tag: 'iron-house-training'})).length === 0;
         }""")
         page.get_by_role("button", name="Torna alla scheda").click()
         expect(page.get_by_role("heading", name="Tempi registrati")).to_be_visible()
+        expect(page.get_by_text(time_name, exact=True)).to_be_visible()
         expect(page.get_by_role("button", name="Avvia scheda", exact=True)).to_be_focused()
         context.set_offline(False)
         deadline = time.monotonic() + 15
         while time.monotonic() < deadline:
-            entries = page.evaluate("fetch('/api/gym', {cache:'no-store'}).then(response => response.json())")["entries"]
+            entries = server_data(context, origin)["entries"]
             times = [entry for entry in entries if entry.get("kind") == "timed_set" and entry.get("workout_id") == workout_id]
-            if times:
+            if times and times[0]["note"] == time_name:
                 break
             page.wait_for_timeout(250)
-        assert len(times) == 1
+        assert len(times) == 1, "Il parziale salvato offline deve raggiungere il Worker una sola volta"
         assert times[0]["series_number"] == 2 and times[0]["exercise_id"] == "bike"
-        assert times[0]["duration"] > 0
+        assert times[0]["duration"] > 0 and times[0]["note"] == time_name
         context.close()
 
 

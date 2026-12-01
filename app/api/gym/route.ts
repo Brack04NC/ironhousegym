@@ -8,7 +8,7 @@ import {defaultMachineFields,validFieldValue} from '@/lib/machine-settings';
 import {AuthError,requireGymIdentity,requireSameOrigin,type GymIdentity} from '@/lib/gym-auth';
 import {readLimitedJson} from '@/lib/auth-request';
 import {saveGymOperation} from '@/lib/gym-operation';
-import {workoutLapEntryId} from '@/lib/workout-session';
+import {workoutLapEntryId,workoutTimeNameLimit} from '@/lib/workout-session';
 export const dynamic='force-dynamic';
 class Problem extends Error{constructor(public status:number,message:string){super(message);}}
 const now=()=>new Date().toISOString(),id=()=>crypto.randomUUID();
@@ -90,7 +90,7 @@ export async function POST(req:Request){try{
   await db.batch(statements);await ensureMachineCatalog(db);return reply({ok:true,id:mid},201);
  }
  const m=await current(db,who);
- const offlineAction=action==='workout'||action==='entry';
+ const offlineAction=action==='workout'||action==='entry'||action==='rename-time';
  if(offlineAction&&body.operationId!==undefined&&body.expectedMemberId===undefined)throw new Problem(400,'Per sincronizzare occorre identificare l’iscritto attivo.');
  if(offlineAction&&body.expectedMemberId!==undefined&&body.expectedMemberId!==m.id)return reply({error:'L’account attivo è cambiato. Riapri la sessione corretta per sincronizzare.',code:'account_changed'},403);
  const operationId=offlineAction?z.string().uuid().optional().parse(body.operationId)?.toLowerCase():undefined;
@@ -260,6 +260,15 @@ export async function POST(req:Request){try{
    const statements=[db.prepare('INSERT INTO entries (id,member_id,exercise_id,workout_id,weight,reps,sets,note,performed_at,created_at,kind,duration,distance,speed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(entryId,m.id,p.exerciseId,p.workoutId,p.weight,p.reps,p.sets,p.note,p.date,now(),p.kind,p.kind==='weight'?null:p.duration!,p.kind==='cardio'?p.distance??null:null,p.kind==='cardio'?p.speed??null:null)];
    if(p.itemId&&p.kind==='weight'){if(!await first(db,'SELECT i.id FROM workout_items i JOIN workouts w ON w.id=i.workout_id WHERE i.id=? AND i.exercise_id=? AND w.id=? AND w.member_id=?',p.itemId,p.exerciseId,p.workoutId,m.id))throw new Problem(400,'Esercizio della scheda non valido.');statements.push(db.prepare('INSERT INTO annotations (member_id,item_id,weight,note,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(member_id,item_id) DO UPDATE SET weight=excluded.weight,note=excluded.note,updated_at=excluded.updated_at').bind(m.id,p.itemId,p.weight,p.note,now()));}
    return commit(statements,{ok:true,id:entryId},201);
+  });
+ }
+ if(action==='rename-time'){
+  const p=z.object({lapId:z.uuid().toLowerCase(),name:clean.min(1).max(workoutTimeNameLimit)}).parse(body);
+  if(!operationId)throw new Problem(400,'Identifica l’operazione del tempo.');
+  const entryId=workoutLapEntryId(m.id,p.lapId);
+  return saveGymOperation(db,m.id,operationId,'rename-time',p,commit=>{
+   const update=db.prepare("UPDATE entries SET note=? WHERE id=? AND member_id=? AND kind='timed_set'").bind(p.name,entryId,m.id);
+   return commit([update],{ok:true,id:entryId},200,{entryId,rename:true});
   });
  }
  if(action==='delete-entry'){

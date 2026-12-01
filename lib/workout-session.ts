@@ -6,6 +6,7 @@ export type WorkoutLap = {
   position: number;
   exerciseId: string;
   name: string;
+  label?: string;
   series: number;
   date: string;
 };
@@ -27,6 +28,8 @@ export type WorkoutSession = {
 export function workoutLapEntryId(owner: string, operationId: string) {
   return 'tempo:' + owner + ':' + operationId;
 }
+
+export const workoutTimeNameLimit = 100;
 
 // Keep duration timestamps on the document's monotonic clock. The wall clock is
 // still used separately to date a lap in the training history.

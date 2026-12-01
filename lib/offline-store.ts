@@ -209,6 +209,11 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     }
     const queued = account.queue.find(candidate => candidate.operationId === op.operationId);
     if (queued) {
+      if (queued.body.action === 'rename-time' && op.body.action === 'rename-time' &&
+          queued.body.lapId === op.body.lapId && queued.body.name === op.body.name) {
+        if (queued.error) throw new Error(queued.error.message);
+        return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
+      }
       if (queued.body.action !== 'entry' || queued.body.kind !== 'timed_set' || op.body.action !== 'entry' || op.body.kind !== 'timed_set' ||
           queued.body.workoutId !== op.body.workoutId || queued.body.itemId !== op.body.itemId ||
           queued.body.exerciseId !== op.body.exerciseId || queued.body.seriesNumber !== op.body.seriesNumber ||
@@ -220,6 +225,7 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     }
     validateOwnership(deviceState(account).data, op.body);
     account.queue.push(op);
+    if (op.body.action === 'rename-time') return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
     return { id: op.body.action === 'workout' ? workoutId(op)! : op.operationId, state: deviceState(account) };
   });
 }
@@ -243,9 +249,12 @@ function nextOperation(account: Account): Operation | undefined {
   // Keep dependent operations behind their rejected workout. Unrelated
   // workouts and standalone logs can still advance.
   const blocked = new Set<string>();
+  const pendingLaps = new Set(account.queue.filter(op => op.body.action === 'entry' && op.body.kind === 'timed_set')
+    .map(op => op.operationId));
   for (const op of account.queue) {
     const id = workoutId(op);
     if (op.error && op.body.action === 'workout' && id) blocked.add(id);
+    if (op.body.action === 'rename-time' && pendingLaps.has(op.body.lapId)) continue;
     if (!op.error && (!id || !blocked.has(id))) return op;
   }
 }

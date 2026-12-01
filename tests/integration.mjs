@@ -227,6 +227,17 @@ try{
  await request(alice,{...timed,operationId:crypto.randomUUID(),seriesNumber:undefined},400);
  await request(bob,{...timed,operationId:crypto.randomUUID(),expectedMemberId:bo.member.id},403);
  await request(alice,{...timed,duration:15},409);
+ const rename = {action:'rename-time',expectedMemberId:al.member.id,lapId:timed.operationId,
+   operationId:crypto.randomUUID(),name:' Parziale in bici '};
+ await request(alice,{...rename,name:'   '},400);
+ await request(bob,{...rename,expectedMemberId:bo.member.id},409);
+ const [named,replayedName] = await Promise.all([request(alice,rename),request(alice,rename)]);
+ assert.deepEqual(named,{ok:true,id:lap.id});
+ assert.deepEqual(replayedName,named);
+ await request(alice,{...rename,name:'Nome in conflitto'},409);
+ await request(alice,{...rename,operationId:crypto.randomUUID(),name:'Secondo nome'});
+ assert.deepEqual(await request(alice,rename),named);
+ assert.equal(db.prepare('SELECT note FROM entries WHERE id=?').get(lap.id).note,'Secondo nome');
  // A sheet may be archived, or its series reduced, while a device is offline.
  // Rejected writes leave no receipt and the same lap can be retried if restored.
  const pendingLap={...timed,operationId:crypto.randomUUID()};

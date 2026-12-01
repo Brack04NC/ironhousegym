@@ -212,4 +212,24 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(itemAliases['device-old-0'],undefined);
   assert.deepEqual(deviceState(account()).itemAliases,{},'the receipt is scoped to the cached account');
 }
+{
+  const lapId=crypto.randomUUID();
+  const timed={...structuredClone(log),operationId:lapId,body:{...log.body,kind:'timed_set',duration:12.4,seriesNumber:2,weight:0,reps:1,sets:1}};
+  const rename={operationId:crypto.randomUUID(),createdAt:'2026-01-02',body:{action:'rename-time',lapId,name:'Intervallo in bici'}};
+  const a=account();
+  a.queue=[timed];
+  assert.throws(()=>validateOwnership(a.snapshot,rename.body));
+  validateOwnership(deviceState(a).data,rename.body);
+  a.queue.push(rename);
+  const entryId=`tempo:${owner}:${lapId}`;
+  assert.equal(deviceState(a).data.entries.find(entry=>entry.id===entryId).note,rename.body.name);
+  const rejected=structuredClone(a);
+  rejected.queue[0].error={status:409,message:'Serie non disponibile'};
+  assert.equal(resolveIssue(rejected,lapId,'server').pending,0);
+  acknowledge(a,timed,{id:entryId});
+  assert.throws(()=>acknowledge(a,rename,{id:'wrong-entry'}));
+  acknowledge(a,rename,{id:entryId});
+  assert.equal(a.queue.length,0);
+  assert.equal(a.snapshot.entries.find(entry=>entry.id===entryId).note,rename.body.name);
+}
 console.log('OK: isolamento della copia locale, ID riconciliati, conflitti, recupero delle registrazioni e replay tardivo.');

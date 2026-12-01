@@ -281,6 +281,16 @@
   overflow-wrap: anywhere;
 }
 .training-stage button { touch-action: manipulation; }
+.training-screen[data-navigation] {
+  padding-inline: max(54px, calc(48px + env(safe-area-inset-left))) max(54px, calc(48px + env(safe-area-inset-right)));
+  padding-bottom: calc(52px + env(safe-area-inset-bottom));
+}
+.training-screen[data-navigation] .training-stage { touch-action: pinch-zoom; }
+@media (max-width: 45rem) {
+  .training-screen[data-navigation] .training-back {
+    margin-inline-start: calc(max(16px, env(safe-area-inset-left)) - max(54px, calc(48px + env(safe-area-inset-left))));
+  }
+}
 .training-back {
   display: inline-flex;
   width: fit-content;
@@ -362,16 +372,53 @@
 .training-clock-state { color: #c5bcc2; margin-top: 9px; }
 .training-feedback { min-height: 36px; margin-top: 8px; }
 .training-toast {
-  padding: 7px 12px;
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  min-height: 44px;
+  padding: 6px 12px;
   border-radius: 12px;
   background: #f4e3df;
   color: #2a1d21;
   font-size: .82rem;
+  overflow-wrap: anywhere;
 }
+.training-toast svg { flex: none; }
+.training-name-form { display: grid; gap: 10px; }
+.training-name-form input { width: 100%; padding: 9px 12px; border: 1px solid var(--input); border-radius: 8px; }
+.training-name-form p[role=alert] { color: #ffb0ac; }
 .training-controls { display: grid; gap: 10px; }
-.training-nav { display: grid; grid-template-columns: repeat(2, 1fr) minmax(82px, 1.35fr) repeat(2, 1fr); gap: 5px; }
-.training-buttons { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
-.training-nav button,
+.training-nav { position: absolute; }
+.training-edge {
+  position: fixed;
+  z-index: 1;
+  display: grid;
+  place-items: center;
+  min-width: 44px;
+  min-height: 44px;
+  border: 1px solid #ffffff24;
+  background: #29262d;
+}
+.training-edge:is(.training-edge-left, .training-edge-right) {
+  top: 50%;
+  min-height: 56px;
+  translate: 0 -50%;
+}
+.training-edge:is(.training-edge-up, .training-edge-down) {
+  left: 50%;
+  min-width: 56px;
+  translate: -50% 0;
+}
+.training-edge-left { left: env(safe-area-inset-left); border-radius: 0 14px 14px 0; }
+.training-edge-right { right: env(safe-area-inset-right); border-radius: 14px 0 0 14px; }
+.training-edge-up { top: env(safe-area-inset-top); border-radius: 0 0 14px 14px; }
+.training-edge-down { bottom: env(safe-area-inset-bottom); border-radius: 14px 14px 0 0; }
+.training-buttons, .training-secondary-buttons { display: grid; gap: 8px; }
+.training-secondary-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.training-secondary-buttons svg { flex: none; }
+@media (max-width: 23rem) {
+  .training-secondary-buttons svg { display: none; }
+}
 .training-buttons button {
   display: flex;
   align-items: center;
@@ -385,11 +432,11 @@
   background: #29262d;
   font-weight: 700;
 }
-.training-nav button:disabled,
+.training-edge:disabled,
 .training-buttons button:disabled { opacity: .42; }
-.training-buttons button { min-height: 66px; flex-wrap: wrap; }
+.training-buttons button[aria-disabled=true] { opacity: .42; cursor: default; }
 .training-buttons .training-stop { background: #ad2638; border-color: #e16870; }
-.training-buttons .training-play { background: #f8eae6; color: #211a1b; border-color: #fff1ec; }
+.training-buttons .training-play { min-height: 70px; font-size: 1.16rem; background: #f8eae6; color: #211a1b; border-color: #fff1ec; }
 .training-series { align-self: center; font-weight: 690; }
 .training-series small { display: block; color: #c1bbc1; font-weight: 500; }
 .training-summary ul { text-align: left; }
@@ -399,23 +446,25 @@
 @media (max-height: 580px) {
   .training-stage { gap: 10px; }
   .training-clock { min-height: 92px; }
-  .training-buttons button { min-height: 52px; }
+  .training-buttons button { min-height: 44px; }
+  .training-buttons .training-play { min-height: 54px; }
 }
 @media (max-height: 28rem) {
-  .training-screen[data-phase="training"] .training-stage {
+  .training-screen[data-navigation] .training-stage {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas:
       "back back"
       "exercise time"
       "exercise state"
+      "series series"
       "controls controls"
       "feedback feedback";
     align-content: start;
     align-items: center;
     gap: 6px 12px;
   }
-  .training-screen[data-phase="training"] .training-back { grid-area: back; }
+  .training-screen[data-navigation] .training-back { grid-area: back; }
   .training-error,
   .training-message { grid-column: 1 / -1; }
   .training-exercise { grid-area: exercise; }
@@ -423,9 +472,22 @@
   .training-clock { display: contents; }
   .training-time { grid-area: time; align-self: end; font-size: clamp(2.1rem, 9.5vw, 4rem); }
   .training-clock-state { grid-area: state; align-self: start; margin: 0; }
+  .training-series { grid-area: series; }
   .training-controls { grid-area: controls; gap: 5px; }
   .training-feedback { grid-area: feedback; min-height: 0; margin: 0; }
   .training-countdown span { font-size: min(54vw, 65svh); }
+}
+@media (max-height: 28rem) and (min-width: 32rem) {
+  .training-screen[data-navigation] .training-stage {
+    grid-template-columns: minmax(0, .9fr) minmax(0, 1.1fr);
+    grid-template-areas:
+      "back back"
+      "exercise controls"
+      "time controls"
+      "state controls"
+      "series controls"
+      "feedback feedback";
+  }
 }
 @media (prefers-reduced-motion: reduce) {
   .training-countdown span { animation: none; }

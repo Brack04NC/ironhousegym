@@ -1,18 +1,19 @@
 'use client';
 
-import {useEffect, useEffectEvent, useRef, useState} from 'react';
-import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Pause, Play, Square, Timer} from 'lucide-react';
+import {useEffect, useEffectEvent, useRef, useState, type PointerEvent} from 'react';
+import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Pause, Pencil, Play, RotateCcw, Square, Timer} from 'lucide-react';
 import {ChangedWorkoutSession, readWorkoutCheckpoint, writeWorkoutCheckpoint, type SessionVersion} from '@/lib/offline-store';
 import type {ItemAliases} from '@/lib/offline-model';
 import {closeWorkoutNotification, notificationAvailable, showWorkoutNotification} from '@/lib/workout-notification';
 import {
-  elapsedWorkout, formatWorkoutTime, pauseWorkout, workoutClockNow, workoutNotificationCommand,
+  elapsedWorkout, formatWorkoutTime, pauseWorkout, workoutClockNow, workoutNotificationCommand, workoutTimeNameLimit,
   type WorkoutLap, type WorkoutNotificationCommand, type WorkoutSession,
 } from '@/lib/workout-session';
 import {
   AlertDialog, AlertDialogAction, AlertDialogCancel, AlertDialogContent, AlertDialogDescription,
   AlertDialogFooter, AlertDialogHeader, AlertDialogTitle,
 } from '@/components/ui/alert-dialog';
+import {Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle} from '@/components/ui/dialog';
 
 export type TrainingExercise = {id: string; exerciseId: string; name: string; sets: number; reps: string; weight: number | null};
 
@@ -25,13 +26,14 @@ type Props = {
   command?: WorkoutNotificationCommand;
   onClose: () => void;
   onSave: (lap: WorkoutLap) => Promise<'device' | 'server'>;
+  onRename: (lapId: string, name: string, operationId: string) => Promise<void>;
 };
 
 const dateInRome = new Intl.DateTimeFormat('en-CA', {timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit'});
 const loadFormat = new Intl.NumberFormat('it-IT', {maximumFractionDigits: 2});
 type Phase = 'loading' | 'intro' | 'countdown' | 'training' | 'summary';
 
-export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliases, command, onClose, onSave}: Props) {
+export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliases, command, onClose, onSave, onRename}: Props) {
   const [phase, setPhase] = useState<Phase>('loading');
   const [session, setSession] = useState<WorkoutSession>();
   const [now, setNow] = useState(workoutClockNow);
@@ -39,7 +41,9 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
   const [notify, setNotify] = useState(false);
   const [notificationMessage, setNotificationMessage] = useState('');
   const [error, setError] = useState('');
-  const [status, setStatus] = useState('');
+  const [savedTime, setSavedTime] = useState<{lap: WorkoutLap; destination: 'device' | 'server'}>();
+  const [rename, setRename] = useState<{lapId: string; name: string}>();
+  const [renameError, setRenameError] = useState('');
   const [saving, setSaving] = useState(false);
   const [confirm, setConfirm] = useState(false);
   const [conflict, setConflict] = useState('');
@@ -52,10 +56,14 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
   const heading = useRef<HTMLHeadingElement>(null);
   const backButton = useRef<HTMLButtonElement>(null);
   const stopButton = useRef<HTMLButtonElement>(null);
+  const savedTimeButton = useRef<HTMLButtonElement>(null);
+  const timeNameInput = useRef<HTMLInputElement>(null);
+  const renameAttempt = useRef<{name: string; operationId: string}>(undefined);
   const version = useRef<SessionVersion>(undefined);
   const stale = useRef(false);
   const editing = useRef(false);
   const writes = useRef(Promise.resolve());
+  const swipeStart = useRef<{id: number; x: number; y: number} | null>(null);
 
   function checkpoint(state?: WorkoutSession) {
     const snapshot = state && pauseWorkout(state, workoutClockNow());
@@ -229,6 +237,15 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     void saveCheckpoint(next).then(saved => { if (saved && !completed.current) updateNotification(next); });
   }
 
+  function reset() {
+    const state = current.current;
+    if (!state || stale.current || busy.current || completed.current || state.pending) return;
+    const next = {...state, elapsed: 0, runningSince: null, previousLap: 0};
+    setError('');
+    setNow(workoutClockNow());
+    void saveCheckpoint(next).then(saved => { if (saved && !completed.current) updateNotification(next); });
+  }
+
   async function lap(operationId?: string) {
     const state = current.current;
     if (!state || stale.current || completed.current || busy.current) return;
@@ -250,7 +267,6 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     busy.current = true;
     setSaving(true);
     setError('');
-    setStatus('');
     let retryState: WorkoutSession | undefined;
     try {
       await store({...state, pending: measurement});
@@ -261,8 +277,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
       const next = {...latest, pending: undefined, previousLap: measurement.elapsed, laps: [...latest.laps, measurement]};
       await store(next);
       if (!mounted.current || completed.current) return;
-      setStatus('Serie ' + measurement.series + ' · ' + formatWorkoutTime(measurement.seconds * 1000, true) +
-        (result === 'device' ? ' salvato sul dispositivo' : ' salvato nello storico'));
+      setSavedTime({lap: measurement, destination: result});
       updateNotification(next);
     } catch (reason) {
       if (mounted.current && !stale.current) {
@@ -272,6 +287,33 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         }
         setError(reason instanceof Error && !(reason instanceof DOMException) ? reason.message : 'Salvataggio del parziale incompleto. Tocca Riprova.');
       }
+    } finally {
+      busy.current = false;
+      if (mounted.current) setSaving(false);
+    }
+  }
+
+  async function saveTimeName() {
+    const name = rename?.name.trim();
+    if (!rename || !name || !current.current || stale.current || completed.current || busy.current) return;
+    const {lapId} = rename;
+    const operationId = renameAttempt.current?.name === name ? renameAttempt.current.operationId : crypto.randomUUID();
+    renameAttempt.current = {name, operationId};
+    busy.current = true;
+    setSaving(true);
+    setRenameError('');
+    try {
+      await writes.current;
+      if (!mounted.current || stale.current) return;
+      await onRename(lapId, name, operationId);
+      const state = current.current;
+      if (!mounted.current || !state) return;
+      const laps = state.laps.map(lap => lap.id === lapId ? {...lap, label: name} : lap);
+      void saveCheckpoint({...state, laps});
+      setSavedTime(saved => saved?.lap.id === lapId ? {...saved, lap: {...saved.lap, label: name}} : saved);
+      setRename(undefined);
+    } catch (reason) {
+      if (mounted.current) setRenameError(reason instanceof Error ? reason.message : 'Nome del tempo non salvato. Riprova.');
     } finally {
       busy.current = false;
       if (mounted.current) setSaving(false);
@@ -324,12 +366,6 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     return () => navigator.serviceWorker.removeEventListener('message', receive);
   }, []);
 
-  useEffect(() => {
-    if (!status) return;
-    const timeout = window.setTimeout(() => setStatus(''), 4500);
-    return () => window.clearTimeout(timeout);
-  }, [status]);
-
   function select(index: number, series: number) {
     const state = current.current;
     const target = items[index];
@@ -339,6 +375,46 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     const next = {...state, itemId: target.id, position: index, exerciseId: target.exerciseId, series};
     if (resetLap) next.previousLap = elapsedWorkout(state, workoutClockNow());
     void saveCheckpoint(next);
+  }
+
+  function moveExercise(direction: -1 | 1) {
+    const state = current.current;
+    if (state) select(selectedIndex(state) + direction, 1);
+  }
+
+  function moveSeries(direction: -1 | 1) {
+    const state = current.current;
+    const index = selectedIndex(state);
+    const item = items[index];
+    if (!state || !item) return;
+    const series = state.series + direction;
+    if (series >= 1 && series <= item.sets) {
+      select(index, series);
+    } else {
+      const neighbor = items[index + direction];
+      if (neighbor) select(index + direction, direction === 1 ? 1 : neighbor.sets);
+    }
+  }
+
+  function startSwipe(event: PointerEvent<HTMLDivElement>) {
+    if (event.pointerType !== 'touch') return;
+    swipeStart.current = null;
+    if (!selected || phase !== 'training' || !event.isPrimary || !(event.target instanceof Element) ||
+        event.target.closest('button, a, input, select, textarea, [contenteditable="true"]')) return;
+    swipeStart.current = {id: event.pointerId, x: event.clientX, y: event.clientY};
+  }
+
+  function endSwipe(event: PointerEvent<HTMLDivElement>) {
+    const start = swipeStart.current;
+    if (!start || start.id !== event.pointerId) return;
+    swipeStart.current = null;
+    if (phase !== 'training' || !selected) return;
+    const dx = event.clientX - start.x;
+    const dy = event.clientY - start.y;
+    const horizontal = Math.abs(dx);
+    const vertical = Math.abs(dy);
+    if (horizontal >= 44 && horizontal > vertical * 1.25) moveExercise(dx < 0 ? 1 : -1);
+    if (vertical >= 44 && vertical > horizontal * 1.25) moveSeries(dy < 0 ? 1 : -1);
   }
 
   async function toggleNotifications() {
@@ -402,8 +478,8 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     <p className="training-error" role="alert">{conflict}</p>
     <button type="button" className="training-start" onClick={onClose}>Torna alla scheda</button>
   </div></main>;
-  return <main className="training-screen" data-phase={phase}>
-    <div className="training-stage">
+  return <main className="training-screen" data-phase={phase} data-navigation={phase === 'training' && selected ? true : undefined}>
+    <div className="training-stage" onPointerDown={startSwipe} onPointerUp={endSwipe} onPointerCancel={() => { swipeStart.current = null; }}>
       <button ref={backButton} type="button" className="training-back" onClick={back}><ArrowLeft size={20}/>
         {phase === 'countdown' ? 'Annulla' : 'Indietro'}
       </button>
@@ -452,26 +528,37 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         <div className="training-clock">
           <span className="training-time" role="timer" aria-label="Tempo trascorso">{formatWorkoutTime(elapsed)}</span>
           <span className="training-clock-state" role="status">{running ? 'In corso' : 'In pausa'}</span>
-          <div className="training-feedback">
-            {status && <p className="training-toast" role="status">{status}</p>}
+          <div className="training-feedback" role="status">
+            {savedTime && <button ref={savedTimeButton} type="button" className="training-toast" disabled={saving} onClick={() => {
+              renameAttempt.current = undefined;
+              setRenameError('');
+              setRename({lapId: savedTime.lap.id, name: savedTime.lap.label ?? ''});
+            }}>
+              <span>{savedTime.lap.label ?? `Serie ${savedTime.lap.series}`} · {formatWorkoutTime(savedTime.lap.seconds * 1000, true)}
+                {savedTime.destination === 'device' ? ' salvato sul dispositivo' : ' salvato nello storico'}</span>
+              <Pencil size={14} aria-hidden="true"/><span className="sr-only">Dai un nome al tempo</span>
+            </button>}
           </div>
         </div>
+        <div className="training-series" aria-live="polite">Serie {series}/{item.sets}<small>Esercizio {index + 1}/{items.length}</small></div>
+        <nav className="training-nav" aria-label="Navigazione allenamento">
+          <button className="training-edge training-edge-left" type="button" aria-label="Esercizio precedente" disabled={index === 0 || saving || !!session.pending} onClick={() => moveExercise(-1)}><ArrowLeft aria-hidden="true"/></button>
+          <button className="training-edge training-edge-up" type="button" aria-label="Serie precedente" disabled={(index === 0 && series === 1) || saving || !!session.pending} onClick={() => moveSeries(-1)}><ArrowUp aria-hidden="true"/></button>
+          <button className="training-edge training-edge-down" type="button" aria-label="Serie successiva" disabled={(index === items.length - 1 && series === item.sets) || saving || !!session.pending} onClick={() => moveSeries(1)}><ArrowDown aria-hidden="true"/></button>
+          <button className="training-edge training-edge-right" type="button" aria-label="Esercizio successivo" disabled={index === items.length - 1 || saving || !!session.pending} onClick={() => moveExercise(1)}><ArrowRight aria-hidden="true"/></button>
+        </nav>
         <div className="training-controls">
-          <div className="training-nav">
-            <button type="button" aria-label="Esercizio precedente" disabled={index === 0 || saving || !!session.pending} onClick={() => select(index - 1, 1)}><ArrowLeft/></button>
-            <button type="button" aria-label="Serie precedente" disabled={series === 1 || saving || !!session.pending} onClick={() => select(index, series - 1)}><ArrowUp/></button>
-            <div className="training-series" aria-live="polite">Serie {series}/{item.sets}<small>Esercizio {index + 1}/{items.length}</small></div>
-            <button type="button" aria-label="Serie successiva" disabled={series === item.sets || saving || !!session.pending} onClick={() => select(index, series + 1)}><ArrowDown/></button>
-            <button type="button" aria-label="Esercizio successivo" disabled={index === items.length - 1 || saving || !!session.pending} onClick={() => select(index + 1, 1)}><ArrowRight/></button>
-          </div>
           <div className="training-buttons">
-            <button ref={stopButton} type="button" className="training-stop" disabled={saving} onClick={() => setConfirm(true)}><Square size={19}/> Stop</button>
             <button type="button" className="training-play" disabled={saving} onClick={() => toggle(!running)}>
-              {running ? <Pause size={21}/> : <Play size={21}/>} {running ? 'Pausa' : 'Avvia'}
+              {running ? <Pause size={22}/> : <Play size={22}/>} {running ? 'Pausa' : 'Avvia'}
             </button>
-            <button type="button" aria-disabled={saving || (!session.pending && elapsed - session.previousLap < 100)} onClick={() => void lap()}>
-              <Timer size={21}/> {saving ? 'Salvo…' : session.pending ? 'Riprova' : 'Tempo'}
-            </button>
+            <div className="training-secondary-buttons">
+              <button ref={stopButton} type="button" className="training-stop" disabled={saving} onClick={() => setConfirm(true)}><Square size={18}/> Stop</button>
+              <button type="button" disabled={saving || !!session.pending} onClick={reset}><RotateCcw size={18}/> Reset</button>
+              <button type="button" aria-disabled={saving || (!session.pending && elapsed - session.previousLap < 100)} onClick={() => void lap()}>
+                <Timer size={18}/> {saving ? 'Salvo…' : session.pending ? 'Riprova' : 'Tempo'}
+              </button>
+            </div>
           </div>
         </div>
       </>}
@@ -479,13 +566,38 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         <h1 ref={heading} tabIndex={-1}>Allenamento concluso</h1>
         <p>{title} · {formatWorkoutTime(session.elapsed)}</p>
         {session.laps.length ? <ul>{session.laps.map(saved => <li key={saved.id}>
-          <div>{saved.name}<small>Serie {saved.series}</small></div><b>{formatWorkoutTime(saved.seconds * 1000, true)}</b>
+          <div><span>{saved.label ?? saved.name}</span><small>{saved.label && `${saved.name} · `}<span>Serie {saved.series}</span></small></div><b>{formatWorkoutTime(saved.seconds * 1000, true)}</b>
         </li>)}</ul> : <p>Nessun parziale registrato.</p>}
         <button type="button" className="training-start" onClick={back}>Torna alla scheda</button>
       </div>}
       {error && <p className="training-error" role="alert">{error}</p>}
       {notificationMessage && <p className="training-message" role="status">{notificationMessage}</p>}
     </div>
+    <Dialog open={!!rename} onOpenChange={open => { if (!open && !busy.current) setRename(undefined); }}>
+      <DialogContent className="training-confirm" showCloseButton={false} onOpenAutoFocus={event => {
+        event.preventDefault();
+        timeNameInput.current?.focus();
+        timeNameInput.current?.select();
+      }} onCloseAutoFocus={event => {
+        event.preventDefault();
+        savedTimeButton.current?.focus();
+      }}>
+        <DialogHeader>
+          <DialogTitle>Dai un nome al tempo</DialogTitle>
+          <DialogDescription>Il nome apparirà nello storico dei tempi della scheda.</DialogDescription>
+        </DialogHeader>
+        <form className="training-name-form" onSubmit={event => {event.preventDefault(); void saveTimeName();}}>
+          <label htmlFor="training-time-name">Nome del tempo</label>
+          <input ref={timeNameInput} id="training-time-name" value={rename?.name ?? ''} required maxLength={workoutTimeNameLimit} readOnly={saving}
+            onChange={event => setRename(current => current && {...current, name: event.target.value})} />
+          {renameError && <p role="alert">{renameError}</p>}
+          <DialogFooter>
+            <button type="button" className="btn btn-outline" disabled={saving} onClick={() => setRename(undefined)}>Annulla</button>
+            <button type="submit" className="btn btn-primary" disabled={saving || !rename?.name.trim()}>{saving ? 'Salvo…' : 'Salva nome'}</button>
+          </DialogFooter>
+        </form>
+      </DialogContent>
+    </Dialog>
     <AlertDialog open={confirm} onOpenChange={setConfirm}>
       <AlertDialogContent className="training-confirm" onCloseAutoFocus={event => {
         if (!completed.current) { event.preventDefault(); stopButton.current?.focus(); }

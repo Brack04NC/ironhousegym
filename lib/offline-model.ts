@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import {workoutLapEntryId} from './workout-session';
+import {workoutLapEntryId, workoutTimeNameLimit} from './workout-session';
 import type { Entry, GymData, Workout, WorkoutItem } from './gym-types';
 
 const title = z.string().trim().min(2).max(100);
@@ -24,7 +24,11 @@ const entry = z.object({
   speed: z.number().positive().max(200).nullable().optional(),
   seriesNumber: z.number().int().min(1).max(100).optional(),
 });
-export const mutationSchema = z.discriminatedUnion('action', [workout, entry]);
+const renameTime = z.object({
+  action: z.literal('rename-time'), lapId: z.uuid().toLowerCase(),
+  name: z.string().trim().min(1).max(workoutTimeNameLimit),
+});
+export const mutationSchema = z.discriminatedUnion('action', [workout, entry, renameTime]);
 export type Mutation = z.infer<typeof mutationSchema>;
 export type Operation = {
   operationId: string; createdAt: string; body: Mutation;
@@ -71,7 +75,9 @@ export function personalSnapshot(data: GymData): GymData | null {
 }
 
 export function workoutId(op: Operation): string | null {
-  return op.body.action === 'workout' ? op.body.id || op.operationId : op.body.workoutId;
+  const body = op.body;
+  if (body.action === 'workout') return body.id || op.operationId;
+  return body.action === 'entry' ? body.workoutId : null;
 }
 const localItemId = (operationId: string, index: number) => `device-${operationId}-${index}`;
 export function itemIds(op: Operation): string[] {
@@ -80,6 +86,11 @@ export function itemIds(op: Operation): string[] {
 
 export function applyOperation(data: GymData, op: Operation, receipt?: {id:string; itemIds?:string[]; version?:number}) {
   const body = op.body;
+  if (body.action === 'rename-time') {
+    const id = workoutLapEntryId(data.member!.id, body.lapId);
+    data.entries = data.entries.map(entry => entry.id === id ? {...entry, note: body.name} : entry);
+    return;
+  }
   if (body.action === 'entry') {
     const id = receipt?.id ?? (body.kind === 'timed_set' ? workoutLapEntryId(data.member!.id, op.operationId) : op.operationId);
     data.entries = [{
@@ -145,7 +156,8 @@ export function deviceState(account: Account) {
     const exercise = op.body.action === 'entry' ? op.body.exerciseId : null;
     return {
       operationId: op.operationId, message: op.error!.message,
-      localTitle: op.body.action === 'workout' ? op.body.title : data.exercises.find(e => e.id === exercise)?.name || 'Registrazione',
+      localTitle: op.body.action === 'workout' ? op.body.title : op.body.action === 'rename-time' ? op.body.name :
+        data.exercises.find(e => e.id === exercise)?.name || 'Registrazione',
       serverTitle: current?.title,
       localDetails: op.body.action === 'workout' ? workoutDetails(data, op.body.description, op.body.items.map(i => ({
         exercise_id: i.exerciseId, machine_id: i.machineId, sets: i.sets, reps: i.reps, target_weight: i.weight,
@@ -164,6 +176,13 @@ export function deviceState(account: Account) {
 export type OfflineState = ReturnType<typeof deviceState>;
 
 export function validateOwnership(data: GymData, body: Mutation) {
+  if (body.action === 'rename-time') {
+    const id = workoutLapEntryId(data.member!.id, body.lapId);
+    if (!data.entries.some(entry => entry.id === id && entry.kind === 'timed_set' && entry.member_id === data.member!.id)) {
+      throw new Error('Il tempo non è disponibile sul dispositivo.');
+    }
+    return;
+  }
   const id = body.action === 'workout' ? body.id : body.workoutId;
   const w = data.workouts.find(w => w.id === id);
   if (id && (!w || w.archived || w.member_id !== data.member?.id)) {
@@ -216,7 +235,7 @@ function reconcileLater(account: Account, index: number, id: string) {
       hasLaterDraft = true;
       continue;
     }
-    if (hasLaterDraft) continue;
+    if (hasLaterDraft || later.body.action !== 'entry') continue;
     const log = later.body;
     const candidates = items.filter(i => i.exercise_id === log.exerciseId);
     if (!current || candidates.length === 0) {
@@ -239,6 +258,9 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   if (choice === 'server') {
     account.queue.splice(index, 1);
     if (op.body.action === 'workout') reconcileLater(account, index, workoutId(op)!);
+    if (op.body.action === 'entry' && op.body.kind === 'timed_set') {
+      account.queue = account.queue.filter(queued => queued.body.action !== 'rename-time' || queued.body.lapId !== op.operationId);
+    }
     return deviceState(account);
   }
   if (choice === 'detach') {
@@ -268,7 +290,7 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   for (const dependency of later.filter(o => workoutId(o) === originalId)) {
     if (dependency.body.action === 'entry') {
       if (create) dependency.body.workoutId = op.operationId;
-    } else {
+    } else if (dependency.body.action === 'workout') {
       if (create) dependency.body.id = op.operationId;
       if (dependency.body.version !== undefined) dependency.body.version += (op.body.version ?? 0) - version;
     }
@@ -281,6 +303,9 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
   const oldIds = itemIds(op);
   if (op.body.action === 'workout' && (result.id !== workoutId(op) || result.itemIds?.length !== oldIds.length)) {
     throw new Error('La conferma non corrisponde alla scheda. La modifica resta in attesa.');
+  }
+  if (op.body.action === 'rename-time' && result.id !== workoutLapEntryId(account.ownerId, op.body.lapId)) {
+    throw new Error('La conferma non corrisponde al tempo. Il nome resta in attesa.');
   }
   account.queue = account.queue.filter(o => o.operationId !== op.operationId);
   if (op.body.action === 'workout') {
@@ -300,6 +325,8 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
     });
     account.itemAliases = Object.fromEntries(Object.entries(aliases).slice(-ITEM_ALIAS_LIMIT));
     remapItems(account.queue, result.id, oldIds, newIds);
+  } else if (op.body.action === 'rename-time') {
+    applyOperation(account.snapshot, op, result);
   } else if (!account.snapshot.entries.some(e => e.id === result.id)) {
     // Keep confirmed entries available when the offline shell syncs and the
     // network drops before another snapshot. A repeated receipt already in

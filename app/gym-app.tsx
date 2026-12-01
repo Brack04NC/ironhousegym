@@ -358,8 +358,17 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
    action:'entry',kind:'timed_set',workoutId:workout.id,exerciseId:lap.exerciseId,itemId,
    seriesNumber:lap.series,duration:lap.seconds,weight:0,reps:1,sets:1,note:'',date:lap.date,
   };
+  return saveTrainingOperation(body,lap.id,'Tempo non salvato. Riprova.');
+ }
+
+ async function saveTrainingTimeName(lapId:string,name:string,operationId:string){
+  await saveTrainingOperation({action:'rename-time',lapId,name},operationId,'Nome del tempo non salvato. Riprova.');
+ }
+
+ async function saveTrainingOperation(body:Record<string,unknown>,operationId:string,errorMessage:string):Promise<'device'|'server'>{
+  if(!member||!workout||workout.member_id!==member.id)throw new Error('Riapri la tua scheda prima di salvare il tempo.');
   if(localState?.ownerId===member.id&&localState.data.workouts.some(w=>w.id===workout.id)){
-   await offline.enqueue(member.id,body,lap.id);
+   await offline.enqueue(member.id,body,operationId);
    if(offline.online&&!networkFailed){
     void sync(member.id).then(result=>{
      if(result&&!offlineShell)void load(selectedId.current).catch(()=>{});
@@ -370,10 +379,10 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
   if(offlineMode||networkFailed)throw new Error('Riprova con una connessione per salvare questo tempo.');
   const response=await fetch('/api/gym',{
    method:'POST',headers:{'Content-Type':'application/json'},
-   body:JSON.stringify({...body,operationId:lap.id,expectedMemberId:member.id}),
+   body:JSON.stringify({...body,operationId,expectedMemberId:member.id}),
   });
   const result=await response.json() as {error?:string};
-  if(!response.ok)throw new Error(result.error||'Tempo non salvato. Riprova.');
+  if(!response.ok)throw new Error(result.error||errorMessage);
   void load(selectedId.current).catch(()=>{});
   return 'server';
  }
@@ -467,7 +476,7 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
   });
   return <Suspense fallback={<main className="training-screen"><p role="status">Apertura allenamento…</p></main>}>
    <WorkoutSessionScreen key={member.id+':'+workout.id} owner={member.id} workoutId={workout.id} title={workout.title}
-    items={items} itemAliases={localState?.itemAliases} command={trainingCommand} onSave={saveTrainingLap} onClose={()=>{
+    items={items} itemAliases={localState?.itemAliases} command={trainingCommand} onSave={saveTrainingLap} onRename={saveTrainingTimeName} onClose={()=>{
      setTrainingCommand(undefined);
      closeTraining();
     }}/>
@@ -570,8 +579,8 @@ function WorkoutTimeHistory({entries,exercises}:{entries:Entry[];exercises:Map<s
  return <section className="panel workout-time-history">
   <h2>Tempi registrati</h2>
   <ul>{entries.map(entry=><li key={entry.id}>
-   <div><strong>{exercises.get(entry.exercise_id)?.name||'Esercizio'}</strong>
-    <small>{date(entry.performed_at)} · Serie {entry.series_number}</small></div>
+   <div><strong>{entry.note||exercises.get(entry.exercise_id)?.name||'Esercizio'}</strong>
+    <small>{entry.note&&<>{exercises.get(entry.exercise_id)?.name||'Esercizio'} · </>}{date(entry.performed_at)} · Serie {entry.series_number}</small></div>
    <span>{entryLabel(entry)}</span>
   </li>)}</ul>
  </section>;
