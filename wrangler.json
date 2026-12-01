@@ -41,7 +41,7 @@
         "AUTH_MODE": "standalone",
         "INVITE_EMAIL_ENABLED": "false",
         "INVITE_EMAIL_FROM": "",
-        "PUBLIC_APP_URL": "iron-house-gym-staging.ninapepe2004bis.workers.dev",
+        "PUBLIC_APP_URL": "https://iron-house-gym-staging.ninapepe2004bis.workers.dev",
         "GOOGLE_CLIENT_ID": "709804577196-a33hs76rhk8664e7jihan3g3ukmratae.apps.googleusercontent.com"
       },
       "d1_databases": [
