@@ -31,6 +31,10 @@ const SIDEBAR_WIDTH = "16rem"
 const SIDEBAR_WIDTH_MOBILE = "18rem"
 const SIDEBAR_WIDTH_ICON = "3rem"
 const SIDEBAR_KEYBOARD_SHORTCUT = "b"
+const SIDEBAR_SWIPE_EDGE = 32
+const SIDEBAR_SWIPE_DISTANCE = 56
+const SIDEBAR_SWIPE_EXCLUDED = "input, textarea, select, [contenteditable], [role='slider'], [data-slot='table-container']"
+const OPEN_DIALOG = "[role='dialog'][data-state='open'], [role='alertdialog'][data-state='open']"
 
 type SidebarContextProps = {
   sidebarId: string
@@ -172,6 +176,62 @@ function Sidebar({
 }) {
   const { sidebarId, triggerRef, isMobile, state, openMobile, setOpenMobile } = useSidebar()
   const offcanvasClosed = state === "collapsed" && collapsible === "offcanvas"
+
+  React.useEffect(() => {
+    if (!isMobile || openMobile || collapsible === "none") return
+
+    let start: Touch | null = null
+    const inwardDistance = (from: Touch, to: Touch) =>
+      side === "left" ? to.clientX - from.clientX : from.clientX - to.clientX
+    const reset = () => { start = null }
+
+    function onStart(event: TouchEvent) {
+      reset()
+      if (event.touches.length !== 1 || document.querySelector(OPEN_DIALOG)) return
+      if (event.target instanceof Element && event.target.closest(SIDEBAR_SWIPE_EXCLUDED)) return
+      if (window.visualViewport && window.visualViewport.scale !== 1) return
+
+      const touch = event.touches[0]
+      const edgeDistance = side === "left" ? touch.clientX : window.innerWidth - touch.clientX
+      if (edgeDistance <= SIDEBAR_SWIPE_EDGE) start = touch
+    }
+
+    function onMove(event: TouchEvent) {
+      if (!start) return
+      const touch = event.touches[0]
+      if (event.touches.length !== 1 || touch.identifier !== start.identifier) {
+        reset()
+        return
+      }
+
+      const horizontal = inwardDistance(start, touch)
+      const vertical = Math.abs(touch.clientY - start.clientY)
+      if (horizontal < -12 || (vertical > 16 && vertical > horizontal)) reset()
+    }
+
+    function onEnd(event: TouchEvent) {
+      const initialTouch = start
+      reset()
+      if (!initialTouch || event.touches.length || document.querySelector(OPEN_DIALOG)) return
+      const touch = Array.from(event.changedTouches).find(touch => touch.identifier === initialTouch.identifier)
+      if (!touch) return
+
+      const horizontal = inwardDistance(initialTouch, touch)
+      const vertical = Math.abs(touch.clientY - initialTouch.clientY)
+      if (horizontal >= SIDEBAR_SWIPE_DISTANCE && horizontal >= vertical * 1.5) setOpenMobile(true)
+    }
+
+    document.addEventListener("touchstart", onStart, { passive: true })
+    document.addEventListener("touchmove", onMove, { passive: true })
+    document.addEventListener("touchend", onEnd, { passive: true })
+    document.addEventListener("touchcancel", reset, { passive: true })
+    return () => {
+      document.removeEventListener("touchstart", onStart)
+      document.removeEventListener("touchmove", onMove)
+      document.removeEventListener("touchend", onEnd)
+      document.removeEventListener("touchcancel", reset)
+    }
+  }, [collapsible, isMobile, openMobile, setOpenMobile, side])
 
   if (collapsible === "none") {
     return (

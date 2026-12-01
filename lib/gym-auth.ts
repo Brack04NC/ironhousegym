@@ -146,7 +146,13 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
 export async function clearGoogleSession(headers: Headers): Promise<void> {
   const token = cookieValue(headers, GOOGLE_SESSION_COOKIE), nonce = cookieValue(headers, GOOGLE_STATE_COOKIE);
   const db = database();
-  if (validSecret(token)) await db.prepare('DELETE FROM google_sessions WHERE token_hash=?').bind(await hash(token)).run();
+  if (validSecret(token)) {
+    const sessionHash = await hash(token);
+    await db.batch([
+      db.prepare('DELETE FROM push_subscriptions WHERE session_hash=?').bind(sessionHash),
+      db.prepare('DELETE FROM google_sessions WHERE token_hash=?').bind(sessionHash),
+    ]);
+  }
   if (validSecret(nonce)) await db.prepare('DELETE FROM google_auth_challenges WHERE nonce_hash=?').bind(await hash(nonce)).run();
 }
 export function sessionCookies(response: Response, token: string): void {

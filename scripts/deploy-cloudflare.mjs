@@ -2,16 +2,20 @@ import { readdirSync, readFileSync, realpathSync } from 'node:fs';
 import { spawnSync } from 'node:child_process';
 import { parseArgs } from 'node:util';
 import { fileURLToPath } from 'node:url';
+import { resolve } from 'node:path';
 import { checkReleaseOrigin, releaseTarget } from './cloudflare-target.mjs';
 
 const root = fileURLToPath(new URL('../', import.meta.url));
 const { values, positionals } = parseArgs({
   allowPositionals: true,
-  options: { target: { type: 'string' }, 'source-commit': { type: 'string' } },
+  options: { target: { type: 'string' }, 'source-commit': { type: 'string' }, 'secrets-file': { type: 'string' } },
 });
 const [operation = 'deploy'] = positionals;
 if (positionals.length > 1 || !['deploy', 'migrate', 'status'].includes(operation)) {
   throw new Error('Operazione ammessa: deploy, migrate o status.');
+}
+if (values['secrets-file'] && operation !== 'deploy') {
+  throw new Error('--secrets-file è ammesso solo per il deploy.');
 }
 const readJson = path => JSON.parse(readFileSync(new URL('../' + path, import.meta.url), 'utf8'));
 const config = readJson('wrangler.json');
@@ -75,5 +79,6 @@ if (operation !== 'deploy') {
     throw new Error('Il Worker compilato non corrisponde al target richiesto.');
   }
   const uploadOptions = values.target === 'staging' ? ['--upload-source-maps=false'] : [];
-  run(wrangler, ['deploy', '--config', 'dist/server/wrangler.json', ...uploadOptions, ...annotations]);
+  const secrets = values['secrets-file'] ? ['--secrets-file', resolve(values['secrets-file'])] : [];
+  run(wrangler, ['deploy', '--config', 'dist/server/wrangler.json', ...uploadOptions, ...secrets, ...annotations]);
 }

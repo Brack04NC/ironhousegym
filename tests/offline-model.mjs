@@ -182,4 +182,34 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(a.queue[0].body.items[0].id,'real-item');
   assert.equal(a.queue[1].body.itemId,'real-item');
 }
+{
+  const timed={...structuredClone(log),body:{...log.body,kind:'timed_set',duration:12.4,seriesNumber:2,weight:0,reps:1,sets:1}};
+  const a=account();
+  a.snapshot.items[0].sets=3;
+  const atServer={...timed.body,itemId:'server-item'};
+  validateOwnership(a.snapshot,atServer);
+  for(const change of [{workoutId:null},{seriesNumber:4},{weight:20},{sets:3},{speed:10}]){
+    assert.throws(()=>validateOwnership(a.snapshot,{...atServer,...change}));
+  }
+  a.queue=[a.queue[0],timed];
+  resolveIssue(a,'first','server');
+  assert.equal(a.queue[0].error.status,409);
+  assert.equal(a.queue[0].body.itemId,timed.body.itemId,'do not attach a lap to a replacement row with the same exercise');
+  assert.equal(deviceState(a).issues[0].canDetach,false);
+  assert.throws(()=>resolveIssue(a,'log','detach'));
+  const unrelated={...structuredClone(timed),operationId:'unrelated',body:{...timed.body,workoutId:'official'}};
+  const b=account();
+  b.queue.push(unrelated);
+  assert.deepEqual(deviceState(b).itemAliases,{},'existing profiles start with no mapping');
+  assert.throws(()=>acknowledge(b,b.queue[0],{id:'official',version:4,itemIds:['real-item']}));
+  assert.equal(b.queue[0].operationId,'first','a receipt for another workout does not dequeue the operation');
+  b.itemAliases=Object.fromEntries(Array.from({length:600},(_,i)=>['device-old-'+i,{workoutId:'official',itemId:'old-'+i}]));
+  acknowledge(b,b.queue[0],{id:'w',version:4,itemIds:['real-item']});
+  assert.equal(unrelated.body.itemId,'device-first-0','a receipt remaps only dependencies of its own workout');
+  const {itemAliases}=deviceState(b);
+  assert.deepEqual(itemAliases['device-first-0'],{workoutId:'w',itemId:'real-item'});
+  assert.equal(Object.keys(itemAliases).length,600);
+  assert.equal(itemAliases['device-old-0'],undefined);
+  assert.deepEqual(deviceState(account()).itemAliases,{},'the receipt is scoped to the cached account');
+}
 console.log('OK: isolamento della copia locale, ID riconciliati, conflitti, recupero delle registrazioni e replay tardivo.');

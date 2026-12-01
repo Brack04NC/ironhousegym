@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import {workoutLapEntryId} from './workout-session';
 import type { Entry, GymData, Workout, WorkoutItem } from './gym-types';
 
 const title = z.string().trim().min(2).max(100);
@@ -14,13 +15,14 @@ const workout = z.object({
   title, description, version: z.number().int().min(1).optional(), items: z.array(item).min(1).max(60),
 });
 const entry = z.object({
-  action: z.literal('entry'), kind: z.enum(['weight','cardio','stretch','contraction']),
+  action: z.literal('entry'), kind: z.enum(['weight','cardio','stretch','contraction','timed_set']),
   exerciseId: z.string().min(1), workoutId: z.string().nullable(), itemId: z.string().optional(),
   weight, reps: z.number().int().min(1).max(1000), sets: z.number().int().min(1).max(100),
   note: description, date: z.string().regex(/^\d{4}-\d{2}-\d{2}$/),
   duration: z.number().positive().max(86400).nullable().optional(),
   distance: z.number().positive().max(1000).nullable().optional(),
   speed: z.number().positive().max(200).nullable().optional(),
+  seriesNumber: z.number().int().min(1).max(100).optional(),
 });
 export const mutationSchema = z.discriminatedUnion('action', [workout, entry]);
 export type Mutation = z.infer<typeof mutationSchema>;
@@ -28,9 +30,12 @@ export type Operation = {
   operationId: string; createdAt: string; body: Mutation;
   error?: { message: string; status: number };
 };
-export type Account = { ownerId: string; savedAt?: string; snapshot: GymData; queue: Operation[] };
+export type ItemAliases = Record<string, {workoutId: string; itemId: string}>;
+export type Account = { ownerId: string; savedAt?: string; snapshot: GymData; queue: Operation[]; itemAliases?: ItemAliases };
 
 export const OFFLINE_HISTORY_LIMIT = 100;
+// Ten full 60-row sheets. An older unresolved selection needs explicit reselection.
+const ITEM_ALIAS_LIMIT = 600;
 
 function recentEntries(entries: Entry[]) {
   return entries.sort((a, b) =>
@@ -76,11 +81,12 @@ export function itemIds(op: Operation): string[] {
 export function applyOperation(data: GymData, op: Operation, receipt?: {id:string; itemIds?:string[]; version?:number}) {
   const body = op.body;
   if (body.action === 'entry') {
-    const id = receipt?.id ?? op.operationId;
+    const id = receipt?.id ?? (body.kind === 'timed_set' ? workoutLapEntryId(data.member!.id, op.operationId) : op.operationId);
     data.entries = [{
       id, member_id: data.member!.id, exercise_id: body.exerciseId, workout_id: body.workoutId,
       weight: body.weight, reps: body.reps, sets: body.sets, note: body.note, performed_at: body.date,
       created_at: op.createdAt, kind: body.kind, duration: body.duration, distance: body.distance, speed: body.speed,
+      ...(body.kind === 'timed_set' ? {workout_item_id: body.itemId, series_number: body.seriesNumber} : {}),
     }, ...data.entries.filter(e => e.id !== id)];
     // A replayed receipt can refer to an entry outside the cached history.
     // Keep an authoritative annotation saved after this local operation.
@@ -147,12 +153,13 @@ export function deviceState(account: Account) {
       }))) : [],
       serverDetails: current ? workoutDetails(account.snapshot, current.description, account.snapshot.items
         .filter(i => i.workout_id === current.id).sort((a, b) => a.position - b.position)) : [],
-      canDetach: op.body.action === 'entry' && !!op.body.workoutId && data.exercises.some(e => e.id === exercise),
+      canDetach: op.body.action === 'entry' && op.body.kind !== 'timed_set' && !!op.body.workoutId && data.exercises.some(e => e.id === exercise),
       canKeepCopy: op.body.action === 'workout' && op.error!.status === 409,
       canReapply: op.body.action === 'workout' && op.error!.status === 409 && !!current && !current.archived,
     };
   });
-  return { ownerId: account.ownerId, savedAt: account.savedAt, data, pending: account.queue.length, issues };
+  const itemAliases: ItemAliases = account.itemAliases ?? {};
+  return { ownerId: account.ownerId, savedAt: account.savedAt, data, pending: account.queue.length, issues, itemAliases };
 }
 export type OfflineState = ReturnType<typeof deviceState>;
 
@@ -170,6 +177,10 @@ export function validateOwnership(data: GymData, body: Mutation) {
     if (body.items.some(i => !data.exercises.some(e => e.id === i.exerciseId))) {
       throw new Error('Seleziona gli esercizi dal catalogo disponibile sul dispositivo.');
     }
+  } else if (body.kind === 'timed_set' && (!id || !body.itemId || !body.seriesNumber || !body.duration ||
+    body.weight !== 0 || body.sets !== 1 || body.reps !== 1 || body.speed != null || body.distance != null ||
+    !data.items.some(i => i.id === body.itemId && i.workout_id === id && i.exercise_id === body.exerciseId && i.sets >= body.seriesNumber!))) {
+    throw new Error('La serie non è disponibile in questa scheda.');
   } else if (!data.exercises.some(e => e.id === body.exerciseId)
     || ((id || body.itemId) && !data.items.some(i =>
       i.workout_id === id && i.exercise_id === body.exerciseId && (!body.itemId || i.id === body.itemId)))) {
@@ -177,9 +188,11 @@ export function validateOwnership(data: GymData, body: Mutation) {
   }
 }
 
-export function remapItems(queue: Operation[], oldIds: string[], newIds: string[]) {
+function remapItems(queue: Operation[], sheet: string, oldIds: string[], newIds: string[]) {
   const ids = new Map(oldIds.map((id, index) => [id, newIds[index]]));
-  for (const {body} of queue) {
+  for (const op of queue) {
+    if (workoutId(op) !== sheet) continue;
+    const body = op.body;
     if (body.action === 'entry' && body.itemId) body.itemId = ids.get(body.itemId) ?? body.itemId;
     if (body.action === 'workout') {
       for (const i of body.items) if (i.id) i.id = ids.get(i.id) ?? i.id;
@@ -208,6 +221,8 @@ function reconcileLater(account: Account, index: number, id: string) {
     const candidates = items.filter(i => i.exercise_id === log.exerciseId);
     if (!current || candidates.length === 0) {
       later.error = { status: 409, message: 'La registrazione è sul dispositivo. L’esercizio non è più disponibile in questa scheda.' };
+    } else if (log.kind === 'timed_set' && !candidates.some(i => i.id === log.itemId && i.sets >= log.seriesNumber!)) {
+      later.error = { status: 409, message: 'La serie non è più disponibile nella scheda. Il tempo è salvato sul dispositivo.' };
     } else if (log.itemId && !candidates.some(i => i.id === log.itemId)) {
       // The log itself keeps its notes and weights. Attach annotations to an
       // item only when the surviving exercise is unambiguous.
@@ -227,7 +242,7 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
     return deviceState(account);
   }
   if (choice === 'detach') {
-    if (op.body.action !== 'entry' || !op.body.workoutId) throw new Error('Scelta non disponibile.');
+    if (op.body.action !== 'entry' || op.body.kind === 'timed_set' || !op.body.workoutId) throw new Error('Scelta non disponibile.');
     op.operationId = crypto.randomUUID();
     op.body.workoutId = null;
     op.body.itemId = undefined;
@@ -249,7 +264,7 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   if (create) op.body.title = (op.body.title.slice(0, 92) + ' (copia)').trim();
   for (const i of op.body.items) if (create || !serverItems.has(i.id ?? '')) i.id = undefined;
   const later = account.queue.slice(index + 1);
-  remapItems(later, previousIds, itemIds(op));
+  remapItems(later, originalId, previousIds, itemIds(op));
   for (const dependency of later.filter(o => workoutId(o) === originalId)) {
     if (dependency.body.action === 'entry') {
       if (create) dependency.body.workoutId = op.operationId;
@@ -263,6 +278,10 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
 
 export function acknowledge(account: Account, op: Operation, result: {id: string; version?: number; itemIds?: string[]}) {
   if (!account.queue.some(o => o.operationId === op.operationId)) return;
+  const oldIds = itemIds(op);
+  if (op.body.action === 'workout' && (result.id !== workoutId(op) || result.itemIds?.length !== oldIds.length)) {
+    throw new Error('La conferma non corrisponde alla scheda. La modifica resta in attesa.');
+  }
   account.queue = account.queue.filter(o => o.operationId !== op.operationId);
   if (op.body.action === 'workout') {
     // A lost acknowledgement can be replayed after another device has
@@ -272,7 +291,15 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
     if (currentVersion === undefined || currentVersion < result.version!) {
       applyOperation(account.snapshot, op, result);
     }
-    remapItems(account.queue, itemIds(op), result.itemIds!);
+    const newIds = result.itemIds!;
+    const aliases: ItemAliases = {...account.itemAliases};
+    oldIds.forEach((previous, index) => {
+      if (previous === localItemId(op.operationId, index) && previous !== newIds[index]) {
+        aliases[previous] = {workoutId: result.id, itemId: newIds[index]};
+      }
+    });
+    account.itemAliases = Object.fromEntries(Object.entries(aliases).slice(-ITEM_ALIAS_LIMIT));
+    remapItems(account.queue, result.id, oldIds, newIds);
   } else if (!account.snapshot.entries.some(e => e.id === result.id)) {
     // Keep confirmed entries available when the offline shell syncs and the
     // network drops before another snapshot. A repeated receipt already in

@@ -31,8 +31,30 @@ try{
  await request(admin,{action:'setup',name:'Amministratore test',examples:true},201);await request(admin,{action:'setup',name:'Secondo account',examples:false},409);
  a=await request(admin,null);assert.equal(a.exercises.length,26);assert.equal(a.exercises.find(e=>e.id==='chest').equipment,'machine');assert.equal(a.exercises.find(e=>e.id==='incline').equipment,'free');assert.ok(a.machines.some(m=>m.name==='Chest press inclinata'));assert.ok(a.items.filter(i=>['lat','legcurl'].includes(i.exercise_id)).every(i=>i.machine_id));assert.equal(a.workouts.length,2);assert.equal(a.entries.length,0);
  await request(unknown,null,403);
- for(const [u,name]of [[alice,'Atleta Alice'],[bob,'Atleta Bob']])await request(admin,{action:'member',name,email:u.email,role:'user',status:'active'});
+ await request(admin,{action:'member',name:'Atleta Alice',email:alice.email,role:'user',status:'active',subscription_type:'  Piano test  '});
+ await request(admin,{action:'member',name:'Atleta Bob',email:bob.email,role:'user',status:'active'});
  let al=await request(alice,null),bo=await request(bob,null);assert.equal(al.member.role,'user');assert.equal(al.members.length,0);
+ assert.equal(al.member.subscription_type,'Piano test');
+ assert.equal(al.selectedMember.subscription_type,'Piano test');
+ assert.equal(bo.member.subscription_type,null);
+ assert.equal(al.member.has_profile_photo,0);
+ assert.equal(al.selectedMember.has_profile_photo,undefined);
+ const memberEdit={action:'member',id:al.member.id,name:al.member.name,email:alice.email,role:'user',status:'active'};
+ const selectedAthlete=await request(admin,null,200,al.member.id);
+ assert.equal(selectedAthlete.selectedMember.subscription_type,'Piano test');
+ assert.equal(selectedAthlete.members.find(m=>m.id===al.member.id).subscription_type,'Piano test');
+ assert.equal(selectedAthlete.members.find(m=>m.id===al.member.id).has_profile_photo,undefined);
+ await request(alice,{...memberEdit,subscription_type:'Tentativo modifica'},403);
+ await request(admin,{...memberEdit,subscription_type:'a'.repeat(81)},400);
+ await request(admin,memberEdit);
+ assert.equal((await request(alice,null)).member.subscription_type,'Piano test');
+ await request(admin,{...memberEdit,subscription_type:'  Piano nuovo  '});
+ assert.equal((await request(alice,null)).member.subscription_type,'Piano nuovo');
+ await request(admin,{...memberEdit,subscription_type:'   '});
+ assert.equal((await request(alice,null)).member.subscription_type,null);
+ await request(admin,{...memberEdit,subscription_type:'Piano test'});
+ await request(admin,{...memberEdit,subscription_type:null});
+ assert.equal((await request(alice,null)).member.subscription_type,null);
  await request(alice,null,403,bo.member.id);
  await request(alice,{action:'member',name:'Tentativo',email:'other@example.test',role:'admin',status:'active'},403);
  const official={action:'workout',memberId:al.member.id,official:true,title:'Scheda trainer',description:'Test',items:[{exerciseId:'bench',sets:3,reps:'8–10',weight:40,notes:'Nota trainer',description:'Descrizione trainer'}]};
@@ -194,6 +216,38 @@ try{
  assert.deepEqual(registered,replayedEntry);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM entries WHERE note=?').get(queuedEntry.note).n,1);
  await request(alice,{...queuedEntry,weight:80},409);
+ const timed = {...queuedEntry,operationId:crypto.randomUUID(),kind:'timed_set',
+   weight:0,reps:1,sets:1,note:'',seriesNumber:2,duration:12.4};
+ const [lap, replayedLap] = await Promise.all([request(alice,timed,201),request(alice,timed,201)]);
+ assert.deepEqual(lap,replayedLap);
+ assert.deepEqual({...db.prepare('SELECT kind,workout_item_id,series_number,duration FROM entries WHERE id=?').get(lap.id)},
+   {kind:'timed_set',workout_item_id:timed.itemId,series_number:2,duration:12.4});
+ assert.equal(db.prepare('SELECT weight FROM annotations WHERE member_id=? AND item_id=?').get(al.member.id,timed.itemId).weight,queuedEntry.weight);
+ await request(alice,{...timed,operationId:crypto.randomUUID(),seriesNumber:4},409);
+ await request(alice,{...timed,operationId:crypto.randomUUID(),seriesNumber:undefined},400);
+ await request(bob,{...timed,operationId:crypto.randomUUID(),expectedMemberId:bo.member.id},403);
+ await request(alice,{...timed,duration:15},409);
+ // A sheet may be archived, or its series reduced, while a device is offline.
+ // Rejected writes leave no receipt and the same lap can be retried if restored.
+ const pendingLap={...timed,operationId:crypto.randomUUID()};
+ await request(alice,{action:'archive',id:timed.workoutId,archived:true});
+ await request(alice,pendingLap,409);
+ assert.deepEqual(await request(alice,timed,201),lap);
+ await request(alice,{action:'archive',id:timed.workoutId,archived:false});
+ const binding=globalThis.__gymTestEnv.DB;
+ const originalBatch=binding.batch;
+ binding.batch=statements=>{
+   db.prepare('UPDATE workout_items SET sets=1 WHERE id=?').run(timed.itemId);
+   return originalBatch(statements);
+ };
+ try{await request(alice,pendingLap,409);}finally{binding.batch=originalBatch;}
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM gym_operations WHERE member_id=? AND operation_id=?').get(al.member.id,pendingLap.operationId).n,0);
+ assert.equal(db.prepare("SELECT COUNT(*) AS n FROM entries WHERE kind='timed_set' AND workout_id=?").get(timed.workoutId).n,1);
+ db.prepare('UPDATE workout_items SET sets=3 WHERE id=?').run(timed.itemId);
+ const recoveredLap=await request(alice,pendingLap,201);
+ assert.deepEqual(await request(alice,pendingLap,201),recoveredLap);
+ checks++;
+
  const collisionId = crypto.randomUUID();
  const postCollision = weight => api.POST(new Request('https://gym.test/api/gym', {
    method:'POST', headers:{'Content-Type':'application/json','oai-authenticated-user-id':alice.id,
@@ -222,5 +276,5 @@ try{
  await request(admin,{action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'suspended'});await request(bob,null,403);await request(bob,{action:'exercise',name:'Tentativo',muscle:'Core'},403);
  await request(admin,{action:'member',id:a.member.id,name:'Admin',email:admin.email,role:'user',status:'active'},400);
  await request(admin,{action:'exercise',name:'Origine esterna',muscle:'Core'},403,'',{Origin:'https://attacker.test'});
- console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente']}));
+ console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente']}));
 }finally{db.close();await rm(compiled,{force:true});}

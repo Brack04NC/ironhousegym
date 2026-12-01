@@ -9,7 +9,7 @@ const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON');
 for(const file of (await readdir('drizzle')).filter(x=>x.endsWith('.sql')).sort())db.exec(await readFile('drizzle/'+file,'utf8'));
 class Statement{
  constructor(sql,params=[]){this.sql=sql;this.params=params;}
- bind(...params){return new Statement(this.sql,params);}
+ bind(...params){return new Statement(this.sql,params.map(param=>param instanceof ArrayBuffer?new Uint8Array(param):param));}
  async first(){return db.prepare(this.sql).get(...this.params)??null;}
  async all(){return {success:true,results:db.prepare(this.sql).all(...this.params),meta:{changes:Number(db.prepare('SELECT changes() n').get().n)}};}
  async run(){const r=db.prepare(this.sql).run(...this.params);return {success:true,results:[],meta:{changes:Number(r.changes)}};}
@@ -21,8 +21,8 @@ globalThis.__passwordEnv={DB:{prepare:sql=>new Statement(sql),batch:statements=>
 }}};
 await mkdir('.sites-runtime',{recursive:true});
 const compiled=resolve('.sites-runtime/password-auth-tests.mjs');
-await build({stdin:{contents:`export * as password from './app/api/auth/password/route.ts'; export * as gym from './app/api/gym/route.ts'; export * as auth from './lib/gym-auth.ts'; export * as hashing from './lib/password-hash.ts'; export * as logout from './app/api/auth/logout/route.ts';`,resolveDir:process.cwd(),loader:'ts'},outfile:compiled,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:[{name:'password-env',setup(b){b.onResolve({filter:/^cloudflare:workers$/},()=>({path:'env',namespace:'password-test'}));b.onLoad({filter:/.*/,namespace:'password-test'},()=>({contents:'export const env=globalThis.__passwordEnv;',loader:'js'}));}}]});
-const {password,gym,auth,hashing,logout}=await import(pathToFileURL(compiled).href);
+await build({stdin:{contents:`export * as password from './app/api/auth/password/route.ts'; export * as photo from './app/api/profile/photo/route.ts'; export * as gym from './app/api/gym/route.ts'; export * as auth from './lib/gym-auth.ts'; export * as hashing from './lib/password-hash.ts'; export * as logout from './app/api/auth/logout/route.ts';`,resolveDir:process.cwd(),loader:'ts'},outfile:compiled,bundle:true,platform:'node',format:'esm',target:'node22',logLevel:'silent',plugins:[{name:'password-env',setup(b){b.onResolve({filter:/^cloudflare:workers$/},()=>({path:'env',namespace:'password-test'}));b.onLoad({filter:/.*/,namespace:'password-test'},()=>({contents:'export const env=globalThis.__passwordEnv;',loader:'js'}));}}]});
+const {password,photo,gym,auth,hashing,logout}=await import(pathToFileURL(compiled).href);
 const origin='https://gym.test',pw='Una frase segreta di prova 2026!',pw2='Una nuova frase riservata 2026!';
 const native={'oai-authenticated-user-id':'owner','oai-authenticated-user-email':'owner@gmail.com'};
 let checks=0,ip=1;
@@ -66,6 +66,32 @@ try{
  equal((await auth.gymIdentity(new Headers({Cookie:activated.session}))).memberId,'alice','activation same member');
  await post({action:'activate',token:activation,username:'alice.fit',password:pw},{},400);
  resetLimits();const alice=await login('ALICE.FIT');await login('alice@example.test');
+ // A synthetic 1x1 grayscale JPEG, stored and returned as bytes by D1.
+ const jpeg=Buffer.from('/9j/4AAQSkZJRgABAQAAAQABAAD/2wBDAAgGBgcGBQgHBwcJCQgKDBQNDAsLDBkSEw8UHRofHh0aHBwgJC4nICIsIxwcKDcpLDAxNDQ0Hyc5PTgyPC4zNDL/wAALCAABAAEBAREA/8QAFAABAAAAAAAAAAAAAAAAAAAAAf/EABQQAQAAAAAAAAAAAAAAAAAAAAD/2gAIAQEAAD8AH//Z','base64');
+ async function ownPhoto(method,session,body,headers={}){
+  return photo[method](new Request(origin+'/api/profile/photo',{method,headers:{
+   Origin:origin,'Content-Type':'image/jpeg',...(session?{Cookie:session}:{}),...headers,
+  },body}));
+ }
+ equal((await ownPhoto('GET')).status,401,'photo needs a session');
+ equal((await ownPhoto('GET',alice.session)).status,404,'no photo initially');
+ equal((await ownPhoto('PUT',alice.session,jpeg,{Origin:'https://other.example'})).status,403,'photo write requires same origin');
+ equal((await ownPhoto('PUT',alice.session,jpeg,{'Content-Type':'image/png'})).status,415,'only JPEG');
+ equal((await ownPhoto('PUT',alice.session,jpeg.subarray(0,-2))).status,400,'truncated JPEG');
+ equal((await ownPhoto('PUT',alice.session,Buffer.alloc(96*1024+1))).status,413,'streamed photo size limit');
+ equal((await ownPhoto('PUT',alice.session,jpeg)).status,200,'photo saved');
+ const image=await ownPhoto('GET',alice.session);
+ equal(image.status,200,'photo present');
+ equal(image.headers.get('Content-Type'),'image/jpeg','photo media type');
+ equal(image.headers.get('Cache-Control'),'private, no-store','private photo caching');
+ equal(image.headers.get('X-Content-Type-Options'),'nosniff','photo MIME policy');
+ equal(Buffer.from(await image.arrayBuffer()),jpeg,'photo roundtrip');
+ equal((await ownPhoto('GET',owner.session)).status,404,'another member cannot read this photo');
+ equal((await ownPhoto('DELETE',owner.session)).status,200,'own empty photo removal');
+ equal((await ownPhoto('GET',alice.session)).status,200,'other member cannot remove this photo');
+ equal((await ownPhoto('DELETE',alice.session,undefined,{Origin:'https://other.example'})).status,403,'photo deletion requires same origin');
+ equal((await ownPhoto('DELETE',alice.session)).status,200,'photo removed');
+ equal((await ownPhoto('GET',alice.session)).status,404,'photo removal persists');
  const wrong=await login('alice.fit','not the password',401),unknown=await login('nobody@example.test','not the password',401);equal(wrong.data.error,unknown.data.error,'no account enumeration');
  await post({action:'invite',memberId:'owner',currentPassword:pw},{Cookie:alice.session},403);
  let g=await gym.GET(new Request(origin+'/api/gym?member=owner',{headers:{Cookie:alice.session}}));equal(g.status,403,'member cannot read other members');

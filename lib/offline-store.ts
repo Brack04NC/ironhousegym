@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import type { GymData } from './gym-types';
+import {workoutLapEntryId, type WorkoutSession} from './workout-session';
 import { acknowledge, deviceState, itemIds, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
 import type { Account, ConflictChoice, Operation, OfflineState } from './offline-model';
 export type { OfflineState } from './offline-model';
@@ -50,6 +51,65 @@ async function transaction<T>(mode: IDBTransactionMode, run: (store: IDBObjectSt
   }
 }
 
+const workoutSessionPrefix = (owner: string) => 'training:' + owner + ':';
+const workoutSessionKey = (owner: string, workoutId: string) => workoutSessionPrefix(owner) + workoutId;
+const workoutSessionRange = (owner: string) => {
+  const prefix = workoutSessionPrefix(owner);
+  return IDBKeyRange.bound(prefix, prefix + '\uffff');
+};
+const workoutGenerationKey = (owner: string) => 'training-generation:' + owner;
+type SavedSession = WorkoutSession & {revision?: number};
+export type SessionVersion = {generation: number; revision: number; sessionId?: string};
+
+export class ChangedWorkoutSession extends Error {
+  constructor() { super('La sessione è stata aggiornata o rimossa in un’altra finestra. Torna alla scheda per vedere lo stato attuale.'); }
+}
+
+export function readWorkoutSession(owner: string, workoutId: string): Promise<WorkoutSession | undefined> {
+  return transaction('readonly', store => request(store.get(workoutSessionKey(owner, workoutId))));
+}
+
+export function readWorkoutCheckpoint(owner: string, workoutId: string) {
+  return transaction('readonly', async store => {
+    const [session, generation, disabled] = await Promise.all([
+      request<SavedSession | undefined>(store.get(workoutSessionKey(owner, workoutId))),
+      request<number | undefined>(store.get(workoutGenerationKey(owner))),
+      request<boolean | undefined>(store.get(disabledKey(owner))),
+    ]);
+    return {session, copyDisabled: !!disabled, version: {generation: generation ?? 0, revision: session?.revision ?? 0, sessionId: session?.id}};
+  });
+}
+
+// A reopened, removed or concurrently updated session cannot be replaced by an old tab.
+export function writeWorkoutCheckpoint(owner: string, workoutId: string, expected: SessionVersion, session?: WorkoutSession): Promise<SessionVersion> {
+  return transaction('readwrite', async store => {
+    const key = workoutSessionKey(owner, workoutId);
+    const [saved, generation] = await Promise.all([
+      request<SavedSession | undefined>(store.get(key)),
+      request<number | undefined>(store.get(workoutGenerationKey(owner))),
+    ]);
+    if ((generation ?? 0) !== expected.generation || saved?.id !== expected.sessionId ||
+        (saved?.revision ?? 0) !== expected.revision || (saved && session && saved.id !== session.id)) throw new ChangedWorkoutSession();
+    if (!session) {
+      store.delete(key);
+      return {generation: expected.generation, revision: 0};
+    }
+    const revision = expected.revision + 1;
+    store.put({...session, revision}, key);
+    return {generation: expected.generation, revision, sessionId: session.id};
+  });
+}
+
+async function clearWorkoutSessions(store: IDBObjectStore, owner: string) {
+  const generation = await request<number | undefined>(store.get(workoutGenerationKey(owner)));
+  store.put((generation ?? 0) + 1, workoutGenerationKey(owner));
+  store.delete(workoutSessionRange(owner));
+}
+
+export function removeWorkoutSessions(owner: string): Promise<void> {
+  return transaction('readwrite', store => clearWorkoutSessions(store, owner));
+}
+
 class ChangedAccount extends Error {
   constructor() { super('Accedi di nuovo con lo stesso account per sincronizzare i dati del dispositivo.'); }
 }
@@ -89,7 +149,10 @@ export function setOfflineCopyEnabled(owner: string, enabled: boolean): Promise<
     }
     const account: Account | undefined = await request(store.get(accountKey(owner)));
     if (account?.queue.length) throw new Error('Sincronizza o risolvi le modifiche in attesa prima di rimuovere la copia.');
+    const sessions = await request<SavedSession[]>(store.getAll(workoutSessionRange(owner)));
+    if (sessions.some(session => !!session.pending)) throw new Error('Hai un parziale in attesa. Riprova dalla scheda o termina la sessione prima di rimuovere la copia.');
     if (await request(store.get(activeKey)) === owner) store.delete(activeKey);
+    await clearWorkoutSessions(store, owner);
     store.delete(accountKey(owner));
     store.put(true, disabledKey(owner));
   });
@@ -118,20 +181,43 @@ export async function saveOfflineSnapshot(data: GymData): Promise<OfflineState |
       return null;
     }
     const saved: Account | undefined = await request(store.get(accountKey(owner)));
-    const account: Account = { ownerId: owner, snapshot, queue: saved?.queue ?? [], savedAt: new Date().toISOString() };
+    const account: Account = { ownerId: owner, snapshot, queue: saved?.queue ?? [], itemAliases: saved?.itemAliases, savedAt: new Date().toISOString() };
     store.put(account, accountKey(owner));
     store.put(owner, activeKey);
     return deviceState(account);
   });
 }
 
-export function queueOffline(owner: string, input: Record<string, unknown>) {
+export function queueOffline(owner: string, input: Record<string, unknown>, operationId?: string) {
   const parsed = mutationSchema.safeParse(input);
   if (!parsed.success) throw new Error('Controlla i dati di scheda e registrazione prima di salvarli sul dispositivo.');
   const op: Operation = {
-    operationId: crypto.randomUUID(), createdAt: new Date().toISOString(), body: parsed.data,
+    operationId: operationId ?? crypto.randomUUID(), createdAt: new Date().toISOString(), body: parsed.data,
   };
   return update(owner, account => {
+    if (operationId && op.body.action === 'entry' && op.body.kind === 'timed_set') {
+      const confirmedId = workoutLapEntryId(owner, operationId);
+      const entry = account.snapshot.entries.find(entry => entry.id === confirmedId);
+      if (entry) {
+        if (entry.kind !== 'timed_set' || entry.workout_id !== op.body.workoutId || entry.workout_item_id !== op.body.itemId ||
+            entry.exercise_id !== op.body.exerciseId || entry.series_number !== op.body.seriesNumber ||
+            entry.duration !== op.body.duration || entry.performed_at !== op.body.date) {
+          throw new Error('Questo identificativo è già associato a un’altra registrazione.');
+        }
+        return {id: confirmedId, state: deviceState(account)};
+      }
+    }
+    const queued = account.queue.find(candidate => candidate.operationId === op.operationId);
+    if (queued) {
+      if (queued.body.action !== 'entry' || queued.body.kind !== 'timed_set' || op.body.action !== 'entry' || op.body.kind !== 'timed_set' ||
+          queued.body.workoutId !== op.body.workoutId || queued.body.itemId !== op.body.itemId ||
+          queued.body.exerciseId !== op.body.exerciseId || queued.body.seriesNumber !== op.body.seriesNumber ||
+          queued.body.duration !== op.body.duration || queued.body.date !== op.body.date) {
+        throw new Error('Questo identificativo è già associato a un’altra registrazione.');
+      }
+      if (queued.error) throw new Error(queued.error.message);
+      return {id: op.operationId, state: deviceState(account)};
+    }
     validateOwnership(deviceState(account).data, op.body);
     account.queue.push(op);
     return { id: op.body.action === 'workout' ? workoutId(op)! : op.operationId, state: deviceState(account) };

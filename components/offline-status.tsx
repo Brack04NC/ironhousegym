@@ -2,14 +2,14 @@ import type {OfflineState} from '@/lib/offline-store';
 import {OFFLINE_HISTORY_LIMIT} from '@/lib/offline-model';
 import {usePwaStatus} from '@/components/register-service-worker';
 
-export function OfflineStatus({state, disconnected, shell, syncing, error, copyEnabled, onChangeCopy, onRetrySnapshot, onSync, onResolve}: {
+export function OfflineStatus({state, disconnected, shell, syncing, error, copyEnabled, onManageCopy, onRetrySnapshot, onSync, onResolve}: {
   state: OfflineState | null;
   disconnected: boolean;
   shell: boolean;
   syncing: boolean;
   error: string;
   copyEnabled: boolean;
-  onChangeCopy?: (enabled: boolean) => void;
+  onManageCopy?: () => void;
   onRetrySnapshot?: () => void;
   onSync: () => void;
   onResolve: (operationId: string, choice: 'server' | 'copy' | 'local' | 'detach') => void;
@@ -42,15 +42,10 @@ export function OfflineStatus({state, disconnected, shell, syncing, error, copyE
     {pwa.updateAvailable && <p role="status">Aggiornamento disponibile. Salva il lavoro, poi chiudi e riapri tutte le finestre dell’app.</p>}
     {pwa.install && !pwa.installed && ready && !disconnected &&
       <button className="btn btn-outline" onClick={pwa.install}>Installa l’app</button>}
-    {(!pwa.installed || onChangeCopy) && !disconnected && <details>
+    {(!pwa.installed || onManageCopy) && !disconnected && <details>
       <summary>Installazione e dati sul dispositivo</summary>
       {!pwa.installed && <p>Su iPhone, apri il sito in Safari e scegli Condividi → Aggiungi alla schermata Home. Su Android usa il menu di Chrome → Installa app o Aggiungi alla schermata Home.</p>}
-      {onChangeCopy && <>
-        <p>La copia offline resta su questo browser. Se il telefono è condiviso puoi rimuoverla qui.</p>
-        <button className="btn btn-outline" disabled={syncing || count > 0} onClick={() => onChangeCopy(!copyEnabled)}>
-          {copyEnabled ? 'Rimuovi la copia offline' : 'Attiva la copia offline'}
-        </button>
-      </>}
+      {onManageCopy && <button className="btn btn-outline" onClick={onManageCopy}>Gestisci copia locale</button>}
     </details>}
     {error && <p role="alert">{error}</p>}
     {state?.issues.map(issue => <div key={issue.operationId} className="offline-issue">

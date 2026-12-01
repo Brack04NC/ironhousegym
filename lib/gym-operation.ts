@@ -1,10 +1,10 @@
 type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]};
-type WorkoutWrite = {workoutId: string; mutationId: string};
+type GuardedWrite = {workoutId: string; mutationId: string} | {entryId: string};
 type Commit = (
   statements: D1PreparedStatement[],
   result: SavedResult,
   status: number,
-  update?: WorkoutWrite
+  write?: GuardedWrite
 ) => Promise<Response>;
 
 function response(body: unknown, status: number) {
@@ -37,19 +37,29 @@ export async function saveGymOperation(
   const cached = await replay();
   if (cached) return cached;
   try {
-    return await save(async (statements, result, status, update) => {
+    return await save(async (statements, result, status, write) => {
       if (operationId) {
-        // A conflicting receipt rolls back the entire D1 batch. An update
-        // which lost its version race must never record a successful receipt.
-        const guard = update ? ' WHERE EXISTS (SELECT 1 FROM workouts WHERE id=? AND mutation_id=?)' : '';
+        // Only record success when the guarded write and its receipt agree in this batch.
+        let guard = '';
+        let params: string[] = [];
+        if (write && 'entryId' in write) {
+          guard = ' WHERE EXISTS (SELECT 1 FROM entries WHERE id=? AND member_id=?)';
+          params = [write.entryId, memberId];
+        } else if (write) {
+          guard = ' WHERE EXISTS (SELECT 1 FROM workouts WHERE id=? AND mutation_id=?)';
+          params = [write.workoutId, write.mutationId];
+        }
         statements.push(db.prepare(
           'INSERT INTO gym_operations (member_id,operation_id,payload_hash,result_json,http_status) SELECT ?,?,?,?,?' + guard
-        ).bind(memberId, operationId, hash, JSON.stringify(result), status, ...(update ? [update.workoutId, update.mutationId] : [])));
+        ).bind(memberId, operationId, hash, JSON.stringify(result), status, ...params));
       }
       const results = await db.batch(statements);
-      if (update && !results[0].meta.changes) {
+      if (write && !results[0].meta.changes) {
         const concurrent = await replay();
-        return concurrent || response({error: 'La scheda è stata aggiornata. Ricarica prima di modificarla.'}, 409);
+        const error = 'entryId' in write
+          ? 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
+          : 'La scheda è stata aggiornata. Ricarica prima di modificarla.';
+        return concurrent || response({error}, 409);
       }
       return response(result, status);
     });

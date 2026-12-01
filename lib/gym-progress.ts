@@ -1,6 +1,26 @@
 import type {Entry} from './gym-types';
-export const REGISTRATION_TYPES=[{value:'all',label:'Tutti i tipi'},{value:'weight',label:'Pesi e ripetizioni'},{value:'stretch',label:'Statiche · allungamento'},{value:'contraction',label:'Statiche · contrazione'},{value:'cardio',label:'Cardio'}];
+export const REGISTRATION_TYPES=[{value:'all',label:'Tutti i tipi'},{value:'weight',label:'Pesi e ripetizioni'},{value:'stretch',label:'Statiche · allungamento'},{value:'contraction',label:'Statiche · contrazione'},{value:'cardio',label:'Cardio'},{value:'timed_set',label:'Tempi delle serie'}];
 export function historyEntries(entries:Entry[],kind:string){return entries.filter(e=>kind==='all'||(e.kind||'weight')===kind);}
+
+export function trainingDays(entries: readonly Pick<Entry,'performed_at'>[]) {
+ const counts=new Map<string,number>();
+ for(const {performed_at} of entries)counts.set(performed_at,(counts.get(performed_at)??0)+1);
+ return [...counts].sort(([a],[b])=>b.localeCompare(a)).map(([date,registrations])=>({date,registrations}));
+}
+
+export function trainingMonths(days: ReturnType<typeof trainingDays>, today: string) {
+ const [year,month]=today.split('-').map(Number);
+ const counts=new Map<string,number>();
+ for(const {date} of days){
+  const key=date.slice(0,7);
+  counts.set(key,(counts.get(key)??0)+1);
+ }
+ return Array.from({length:6},(_,index)=>{
+  const date=new Date(Date.UTC(year,month-6+index,1)).toISOString().slice(0,10);
+  return {date,days:counts.get(date.slice(0,7))??0};
+ });
+}
+
 export function cardioSpeed(e:Pick<Entry,'kind'|'speed'|'duration'|'distance'>){
  if(e.kind!=='cardio')return null;
  if(e.speed!=null)return e.speed;

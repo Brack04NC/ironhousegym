@@ -1,6 +1,7 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "iron-house-gym-local",
+  "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
   "main": "deployment/cloudflare/worker.ts",
   "compatibility_date": "2026-05-15",
   "compatibility_flags": [
@@ -27,6 +28,7 @@
   "env": {
     "staging": {
       "name": "iron-house-gym-staging",
+      "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
       "vars": {
         "AUTH_MODE": "standalone",
         "INVITE_EMAIL_ENABLED": "false",
@@ -45,6 +47,7 @@
     },
     "production": {
       "name": "iron-house-gym",
+      "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
       "vars": {
         "AUTH_MODE": "standalone",
         "INVITE_EMAIL_ENABLED": "false",

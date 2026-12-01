@@ -1,5 +1,6 @@
 import handler from 'vinext/server/fetch-handler';
 import { googleClientId } from '../../lib/gym-auth';
+import { dispatchReminders } from '../../lib/push-reminders';
 import { schemaProbe } from './schema-readiness';
 
 // Measure resource restrictions on the standalone app before enforcing them.
@@ -22,6 +23,9 @@ export function standaloneRequest(request: Request): Request {
   return new Request(request, { headers });
 }
 const worker = {
+  async scheduled(controller: ScheduledController, env: Cloudflare.Env) {
+    await dispatchReminders(env, controller.scheduledTime);
+  },
   async fetch(request: Request, env: Cloudflare.Env, ctx: ExecutionContext): Promise<Response> {
     if (env.AUTH_MODE !== 'standalone') {
       return new Response('Configurazione dell’autenticazione incompleta.', { status: 503, headers: { 'Cache-Control': 'no-store' } });

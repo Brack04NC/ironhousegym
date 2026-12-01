@@ -54,7 +54,12 @@ self.addEventListener('fetch', event => {
 self.addEventListener('message', event => {
   const port = event.ports[0];
   const action = event.data?.type;
-  if (!port || (action !== 'CHECK_OFFLINE_CACHE' && action !== 'PREPARE_OFFLINE_CACHE')) return;
+  if (!port) return;
+  if (action === 'CHECK_REMINDER_PUSH' || action === 'CHECK_WORKOUT_NOTIFICATIONS') {
+    port.postMessage(true);
+    return;
+  }
+  if (action !== 'CHECK_OFFLINE_CACHE' && action !== 'PREPARE_OFFLINE_CACHE') return;
   event.waitUntil((async () => {
     try {
       const cache = await caches.open(CACHE);
@@ -65,4 +70,87 @@ self.addEventListener('message', event => {
       port.postMessage({ready: false});
     }
   })());
+});
+
+function sendWorkoutCommand(client, command, timeout, type = 'WORKOUT_NOTIFICATION_COMMAND') {
+  return new Promise(resolve => {
+    const channel = new MessageChannel();
+    const timer = setTimeout(() => {
+      channel.port1.close();
+      resolve(false);
+    }, timeout);
+    channel.port1.onmessage = event => {
+      clearTimeout(timer);
+      channel.port1.close();
+      resolve(event.data === true);
+    };
+    try {
+      client.postMessage({type, command}, [channel.port2]);
+    } catch {
+      clearTimeout(timer);
+      channel.port1.close();
+      channel.port2.close();
+      resolve(false);
+    }
+  });
+}
+
+function openReminder(event) {
+  event.notification.close();
+  event.waitUntil((async () => {
+    const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+    const client = clients.find(window => ['/', shell].includes(new URL(window.url).pathname));
+    if (client) {
+      try { await client.focus(); return; } catch { /* The window may have closed. */ }
+    }
+    await self.clients.openWindow(new URL('/', self.location.origin).href);
+  })());
+}
+
+self.addEventListener('notificationclick', event => {
+  if (event.notification.data?.type === 'IRON_REMINDER') {
+    openReminder(event);
+    return;
+  }
+  if (event.notification.tag !== 'iron-house-training') return;
+  const {sessionId, workoutId} = event.notification.data ?? {};
+  const action = event.action || 'open';
+  if (!sessionId || !workoutId || !['open','pause','resume','lap','stop'].includes(action)) return;
+  const command = {sessionId, workoutId, action, commandId: crypto.randomUUID()};
+  event.waitUntil((async () => {
+    const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
+    const app = clients.filter(client => ['/', shell].includes(new URL(client.url).pathname));
+    for (const client of app) {
+      if (await sendWorkoutCommand(client, command, 250)) {
+        if (action === 'open' || action === 'stop') await client.focus();
+        return;
+      }
+    }
+    const target = new URL('/', self.location.origin);
+    target.hash = new URLSearchParams({allenamento: sessionId, scheda: workoutId, azione: action, richiesta: command.commandId}).toString();
+    const client = app[0];
+    if (client) {
+      try {
+        await client.focus();
+        if (await sendWorkoutCommand(client, command, 1000)) return;
+        if (await sendWorkoutCommand(client, command, 1500, 'WORKOUT_NOTIFICATION_LAUNCH')) return;
+      } catch {
+        // A window can close between discovery and the tap.
+      }
+    }
+    await self.clients.openWindow(target.href);
+  })());
+});
+
+self.addEventListener('push', event => {
+  let payload;
+  try { payload = event.data?.json(); } catch { return; }
+  if (payload?.type !== 'IRON_REMINDER' || typeof payload.title !== 'string' || typeof payload.body !== 'string' ||
+      typeof payload.tag !== 'string' || !/^iron-reminder-(test|(morning|evening)-[0-9]{4}-[0-9]{2}-[0-9]{2})$/.test(payload.tag)) return;
+  event.waitUntil(self.registration.showNotification(payload.title, {
+    body: payload.body,
+    tag: payload.tag,
+    icon: '/icon-192.png',
+    data: {type: 'IRON_REMINDER'},
+  }));
 });

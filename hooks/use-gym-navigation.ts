@@ -3,10 +3,10 @@ import {useCallback,useEffect,useRef,useState} from 'react';
 import type {GymData} from '@/lib/gym-types';
 
 type Route = {view:string;mode:string;memberId:string;detailId:string};
-type Visit = {account:string;position:number;route:Route};
+type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean};
 const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
 const adminViews = ['members','machines','official'];
-const sharedViews = ['home','workouts','catalog','exercises','workout','exercise'];
+const sharedViews = ['home','workouts','statistics','catalog','exercises','records','workout','training','exercise','record','settings'];
 
 function hasUnsavedWork(){
  return !!document.querySelector('[data-unsaved-notes="true"], [data-unsaved-workout="true"]');
@@ -35,7 +35,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
  const account=data?.member?.id;
  useEffect(()=>{latest.current=data;},[data]);
 
- const visit=useCallback(async(next:Visit,operation:'push'|'restore'|'pop')=>{
+ const visit=useCallback(async(next:Visit,operation:'push'|'replace'|'restore'|'pop')=>{
   const old=current.current;
   let snapshot=latest.current;
   if(!snapshot?.member || next.account!==snapshot.member.id)return false;
@@ -62,8 +62,16 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
     if(serial===revision.current)fetching.current=false;
    }
   }
+  if(target.view==='training'){
+   const own = snapshot.workouts.some(w=>w.id===target.detailId && w.member_id===next.account && !w.archived);
+   const usable = own && target.mode==='user' && snapshot.items.some(i=>i.workout_id===target.detailId);
+   if(!usable)target={...home,view:'workouts'};
+   else if(operation==='restore')target={...target,view:'workout'};
+  }
   if(operation!=='push' && target.view==='workout' && !snapshot.workouts.some(w=>w.id===target.detailId))target={...target,view:'workouts',detailId:''};
-  if(operation!=='push' && target.view==='exercise' && !snapshot.exercises.some(e=>e.id===target.detailId))target={...target,view:'exercises',detailId:''};
+  if(operation!=='push' && (target.view==='exercise'||target.view==='record') && !snapshot.exercises.some(e=>e.id===target.detailId)){
+   target={...target,view:target.view==='record'?'records':'exercises',detailId:''};
+  }
   const destination={...next,route:target};
   const state={...window.history.state,gymVisit:destination};
   if(operation==='push' && old && !sameRoute(old.route,target))window.history.pushState(state,'');
@@ -101,12 +109,21 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   };
  },[account,visit]);
 
- const navigate=useCallback((patch:Partial<Route>)=>{
+ const navigate=useCallback((patch:Partial<Route>,replace=false)=>{
   const old=current.current;
   if(!old)return Promise.resolve(false);
   const target={...old.route,detailId:'',...patch};
   if(target.memberId===old.account)target.memberId='';
-  return visit({account:old.account,position:old.position+1,route:target},'push');
+  const fromWorkout=target.view==='training' && (sameRoute(old.route,target)
+   ? old.fromWorkout
+   : old.route.view==='workout' && old.route.detailId===target.detailId);
+  return visit({account:old.account,position:old.position+(replace?0:1),route:target,fromWorkout},replace?'replace':'push');
  },[visit]);
- return {route,navigate};
+ const closeTraining=useCallback(()=>{
+  const entry=current.current;
+  if(entry?.route.view!=='training')return;
+  if(entry.fromWorkout)window.history.back();
+  else void navigate({view:'workout',detailId:entry.route.detailId},true);
+ },[navigate]);
+ return {route,navigate,closeTraining};
 }

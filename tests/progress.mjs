@@ -19,7 +19,7 @@ assert.equal(cardioSpeed({kind:'cardio',distance:5,duration:0}),null);
 assert.equal(cardioSpeed({kind:'weight',speed:10}),null);
 assert.equal(exerciseIdentity({name:' Élevazioni  laterali ',muscle:'Spalle',description:' Due\nmanubri '}),exerciseIdentity({name:'élevazioni laterali',muscle:'SPALLE',description:'due manubri'}));
 console.log('11 controlli su filtri, velocità e identità esercizi superati');
-const {cardioChartPoints}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].text).toString('base64'));
+const {cardioChartPoints,trainingDays,trainingMonths}=await import('data:text/javascript;base64,'+Buffer.from(compiled.outputFiles[0].text).toString('base64'));
 const sessions=[
  {id:'second',kind:'cardio',performed_at:'2026-01-02',created_at:'2026-01-02T20:00:00Z',duration:900,speed:8},
  {id:'weight',kind:'weight',performed_at:'2026-01-01',created_at:'2026-01-01T20:00:00Z',weight:100},
@@ -32,3 +32,14 @@ assert.deepEqual(cardioChartPoints(sessions,'distance').map(p=>p.value),[5,null,
 assert.equal(sessions[0].id,'second');
 assert.deepEqual(cardioChartPoints([],'speed'),[]);
 console.log('5 controlli grafico cardio superati');
+const days=trainingDays(sessions);
+assert.deepEqual(days,[
+ {date:'2026-01-03',registrations:1},
+ {date:'2026-01-02',registrations:2},
+ {date:'2026-01-01',registrations:1},
+]);
+assert.deepEqual(trainingMonths(days,'2026-02-01').map(month=>[month.date,month.days]),[
+ ['2025-09-01',0],['2025-10-01',0],['2025-11-01',0],
+ ['2025-12-01',0],['2026-01-01',3],['2026-02-01',0],
+]);
+console.log('Statistiche allenamento verificate fra giorni condivisi e cambio anno');

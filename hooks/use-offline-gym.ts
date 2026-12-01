@@ -81,8 +81,8 @@ export function useOfflineGym(offlineShell: boolean) {
     return task;
   }, []);
 
-  async function enqueue(ownerId: string, body: Record<string, unknown>) {
-    const result = await queueOffline(ownerId, body);
+  async function enqueue(ownerId: string, body: Record<string, unknown>, operationId?: string) {
+    const result = await queueOffline(ownerId, body, operationId);
     setState(result.state);
     return result;
   }

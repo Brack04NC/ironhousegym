@@ -35,11 +35,12 @@ def seed_local_db(directory, env):
     shared = ["DB", "--local", "--persist-to", str(directory / "state"), "--config", "wrangler.json"]
     run = dict(cwd=ROOT, env=env, check=True, stdin=subprocess.DEVNULL)
     subprocess.run(WRANGLER + ["d1", "migrations", "apply"] + shared, **run)
-    people = [(ATHLETE_NAME, "user"), ("Secondo atleta", "user"), ("Trainer di prova", "admin")]
+    people = [(ATHLETE_NAME, "user"), ("Secondo atleta", "user"), ("Trainer di prova", "admin"), ("Atleta cronometro", "user")]
     passwords = [secrets.token_urlsafe(24) for _ in people]
     sql = ["INSERT INTO gym(id,owner_auth_id,machine_catalog_version,created_at)"
            " VALUES ('main','fixture-owner',1,CURRENT_TIMESTAMP);",
-           "INSERT INTO exercises(id,name,muscle) VALUES ('bench','Panca di prova','Petto'),('bike','Spinning di prova','Cardio');"]
+           "INSERT INTO exercises(id,name,muscle,archived) VALUES ('bench','Panca di prova','Petto',0),"
+           "('bike','Spinning di prova','Cardio',0),('archived-press','Panca archiviata','Petto',1);"]
     for i, (name, role) in enumerate(people):
         salt = secrets.token_hex(16)
         digest = hashlib.scrypt(passwords[i].encode(), salt=salt.encode(), n=16384, r=8, p=5, dklen=32).hex()
@@ -52,7 +53,13 @@ def seed_local_db(directory, env):
                "CURRENT_TIMESTAMP,unixepoch()+3600);")
     sql.append("INSERT INTO entries(id,member_id,exercise_id,weight,reps,sets,performed_at,created_at,kind,duration) VALUES "
                "('fixture-bike','athlete-2','bike',0,1,1,'2026-01-02',CURRENT_TIMESTAMP,'cardio',600),"
-               "('fixture-lift','athlete-2','bench',20,8,2,'2026-01-03',CURRENT_TIMESTAMP,'weight',NULL);")
+               "('fixture-lift','athlete-2','bench',20,8,2,'2026-01-03',CURRENT_TIMESTAMP,'weight',NULL),"
+               "('fixture-archived','athlete-2','archived-press',50,8,2,'2026-01-03',CURRENT_TIMESTAMP,'weight',NULL);")
+    sql.append("INSERT INTO workouts(id,member_id,creator_id,title,created_at,updated_at) VALUES "
+               "('fixture-timer','athlete-3','athlete-3','Cronometro di prova',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);")
+    sql.append("INSERT INTO workout_items(id,workout_id,exercise_id,position,sets,reps,target_weight) VALUES "
+               "('fixture-timer-first','fixture-timer','bench',0,3,'8–12',40),"
+               "('fixture-timer-second','fixture-timer','bike',1,2,'15',NULL);")
     sql_file = directory / "fixtures.sql"
     sql_file.write_text("\n".join(sql), encoding="utf-8")
     subprocess.run(WRANGLER + ["d1", "execute"] + shared + ["--file", str(sql_file)], **run)
@@ -76,6 +83,14 @@ def server_data(context, origin):
     response = context.request.get(origin + "/api/gym", headers=api_headers(context, origin))
     assert response.ok, f"API palestra ha risposto {response.status}"
     return response.json()
+
+
+def open_settings(page):
+    settings = page.get_by_role("button", name="Impostazioni", exact=True)
+    if not settings.is_visible():
+        page.get_by_role("button", name="Menu", exact=True).click()
+    settings.click()
+    expect(page.get_by_role("heading", name="Impostazioni", exact=True)).to_be_visible()
 
 
 def check_activation_username(playwright, origin):
@@ -106,6 +121,21 @@ def check_activation_username(playwright, origin):
         assert username.get_attribute("aria-invalid") is None
 
 
+def swipe_touch(page, start, end):
+    session = page.context.new_cdp_session(page)
+    try:
+        session.send("Input.dispatchTouchEvent", {
+            "type": "touchStart", "touchPoints": [{"x": start[0], "y": start[1]}],
+        })
+        for step in (0.25, 0.5, 0.75, 1):
+            x = start[0] + (end[0] - start[0]) * step
+            y = start[1] + (end[1] - start[1]) * step
+            session.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y}]})
+        session.send("Input.dispatchTouchEvent", {"type": "touchEnd", "touchPoints": []})
+    finally:
+        session.detach()
+
+
 def check_sidebar_after_login(playwright, origin, passwords):
     executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
     with playwright.chromium.launch(executable_path=executable) as browser:
@@ -115,8 +145,11 @@ def check_sidebar_after_login(playwright, origin, passwords):
         trigger = mobile.get_by_role("button", name="Menu", exact=True)
         expect(trigger).to_be_visible()
         expect(trigger).to_have_attribute("aria-expanded", "false")
-        trigger.tap()
         navigation = mobile.get_by_role("dialog", name="Menu di navigazione")
+        for start, end in (((80, 320), (210, 324)), ((22, 320), (54, 323)), ((22, 550), (27, 290))):
+            swipe_touch(mobile, start, end)
+            expect(navigation).not_to_be_visible()
+        swipe_touch(mobile, (22, 320), (126, 332))
         expect(navigation).to_be_visible()
         expect(navigation.get_by_role("button", name="Le mie schede")).to_be_visible()
         navigation.get_by_role("button", name="Chiudi").tap()
@@ -126,12 +159,38 @@ def check_sidebar_after_login(playwright, origin, passwords):
         navigation.get_by_role("button", name="Le mie schede").tap()
         expect(mobile.get_by_role("heading", name="Le mie schede")).to_be_visible()
         expect(navigation).not_to_be_visible()
+        mobile.go_back()
+        mobile.get_by_role("button", name=re.compile("Schede attive", re.I)).tap()
+        expect(mobile.get_by_role("heading", name="Le mie schede")).to_be_visible()
+        open_settings(mobile)
+        expect(mobile.get_by_role("region", name="Abbonamento")).to_contain_text("Non indicato")
+        mobile.get_by_role("button", name="Gestisci accesso e password").tap()
+        account = mobile.get_by_role("dialog", name="Accesso e password")
+        expect(account.get_by_role("button", name="Salva accesso")).to_be_visible()
+        account.get_by_role("button", name="Annulla").tap()
+        expect(account).not_to_be_visible()
+        photo = mobile.get_by_role("region", name="Foto del profilo")
+        expect(photo.get_by_label("Scegli foto")).to_be_enabled()
+        photo.get_by_label("Scegli foto").set_input_files(ROOT / "public/icon-192.png")
+        photo.get_by_role("button", name="Salva foto").tap()
+        expect(photo.get_by_role("status")).to_contain_text("Foto del profilo salvata")
+        trigger.tap()
+        expect(navigation.locator('img[src^="/api/profile/photo"]')).to_be_visible()
+        navigation.get_by_role("button", name="Chiudi").tap()
+        mobile.reload()
+        expect(photo.get_by_role("img", name="Foto del profilo")).to_be_visible()
+        photo.get_by_role("button", name="Rimuovi foto").tap()
+        expect(photo.get_by_role("img", name="Iniziali del profilo")).to_be_visible()
         mobile.close()
 
         admin = browser.new_page(viewport={"width": 390, "height": 844}, is_mobile=True, has_touch=True)
         admin.goto(origin)
         login(admin, 2, passwords[2])
         check_admin_mobile(admin)
+        open_settings(admin)
+        copy = admin.get_by_role("region", name="Copia locale")
+        expect(copy).to_contain_text("L’account amministratore usa i dati online")
+        expect(copy.get_by_role("button")).to_have_count(0)
         admin.close()
 
         desktop = browser.new_page(viewport={"width": 1024, "height": 844})
@@ -150,6 +209,8 @@ def check_sidebar_after_login(playwright, origin, passwords):
         )
         trigger.click()
         expect(desktop.get_by_role("button", name="Le mie schede")).to_be_visible()
+        desktop.get_by_role("button", name=re.compile("Schede attive", re.I)).press("Enter")
+        expect(desktop.get_by_role("heading", name="Le mie schede")).to_be_visible()
 
 
 def check_pwa_recovery(playwright, origin, password):
@@ -197,11 +258,25 @@ def check_pwa_recovery(playwright, origin, password):
         page.goto(origin)
         expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible()
         page.get_by_text("Installazione e dati sul dispositivo", exact=True).click()
-        page.get_by_role("button", name="Rimuovi la copia offline").click()
+        page.get_by_role("button", name="Gestisci copia locale").click()
+        copy = page.get_by_role("region", name="Copia locale")
+        expect(copy).to_contain_text("App pronta offline")
+        remove = copy.get_by_role("button", name="Rimuovi la copia offline")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        remove.click()
+        expect(copy).to_contain_text("App pronta offline")
+        page.once("dialog", lambda dialog: dialog.accept())
+        remove.click()
+        expect(copy).to_contain_text("Copia offline disattivata")
         page.reload()
-        expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible()
+        expect(copy).to_contain_text("Copia offline disattivata")
         page.goto(origin + "/offline")
         expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
+        page.goto(origin)
+        expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible()
+        open_settings(page)
+        copy.get_by_role("button", name="Attiva la copia offline").click()
+        expect(copy).to_contain_text("App pronta offline")
 
 
 def check_release_update(playwright, origin, directory, password, start_server, stop_server, previous_config):
@@ -219,11 +294,16 @@ def check_release_update(playwright, origin, directory, password, start_server, 
         # wait for its real worker and shell before starting that navigation.
         page.wait_for_function(
             """async () => (await navigator.serviceWorker.getRegistration())?.active?.state === 'activated'
+               && !!navigator.serviceWorker.controller
                && !!(await caches.match('/offline'))""",
             polling=200, timeout=60000,
         )
         login(page, 1, password)
         expect(page.get_by_text("Secondo atleta", exact=True).first).to_be_visible()
+        if not page.evaluate("!!navigator.serviceWorker.controller"):
+            # Start the offline scenario from a controlled navigation after sign-in.
+            page.goto(origin)
+            expect(page.get_by_text("Secondo atleta", exact=True).first).to_be_visible()
         page.wait_for_function("!!navigator.serviceWorker.controller", polling=200)
         cache_before = page.evaluate("caches.keys()")
 
@@ -284,6 +364,10 @@ def check_official_offline(playwright, origin, passwords):
         athlete.goto(origin)
         login(athlete, 1, passwords[1])
         expect(athlete.get_by_text("App pronta offline", exact=True)).to_be_visible(timeout=20000)
+        open_settings(athlete)
+        expect(athlete.get_by_role("region", name="Abbonamento")).to_contain_text("Mensile")
+        athlete.get_by_role("button", name="Panoramica", exact=True).click()
+        expect(athlete.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
         athlete.context.set_offline(True)
         athlete.reload()
         athlete.get_by_role("heading", name=title, exact=True).click()
@@ -350,6 +434,9 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     dialog.get_by_role("button", name="Registra prestazione").click()
     expect(dialog).to_have_count(0)
     expect(page.get_by_label("Disponibilità offline").get_by_role("status")).to_contain_text("in attesa")
+    open_settings(page)
+    expect(page.get_by_role("region", name="Copia locale").get_by_role("button", name="Rimuovi la copia offline")).to_be_disabled()
+    page.go_back()
     context.close()
 
     # Reopen the same persisted browser profile with the network already disabled.
@@ -358,7 +445,19 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     page.on("pageerror", lambda exc: print("Browser error:", exc, flush=True))
     response = page.goto(origin)
     expect(page.get_by_label("Disponibilità offline")).to_be_visible()
-    page.get_by_role("button", name="Le mie schede", exact=True).click()
+    page.get_by_role("button", name="Panoramica", exact=True).click()
+    expect(page.get_by_role("heading", name="Il tuo allenamento")).to_be_visible()
+    page.get_by_role("button", name=re.compile("Giorni di allenamento", re.I)).click()
+    expect(page.get_by_role("heading", name="Statistiche", exact=True)).to_be_visible()
+    expect(page.get_by_text("Statistiche basate sui dati disponibili offline.")).to_be_visible()
+    expect(page.locator(".training-summary-value").last).to_have_text("2")
+    page.go_back()
+    page.get_by_role("button", name=re.compile("Record di carico", re.I)).click()
+    expect(page.get_by_role("heading", name="Record attivi", exact=True)).to_be_visible()
+    expect(page.locator(".exercise-card")).to_have_count(1)
+    expect(page.locator(".exercise-card").first).to_contain_text("42,5")
+    page.go_back()
+    page.get_by_role("button", name=re.compile("Schede attive", re.I)).click()
     expect(page.get_by_role("heading", name=FINAL_TITLE, exact=True)).to_be_visible()
     assert response and response.from_service_worker
     page.get_by_role("heading", name=FINAL_TITLE, exact=True).click()
@@ -442,6 +541,174 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     context.close()
 
 
+def check_workout_timer(playwright, origin, password):
+    executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
+    with playwright.chromium.launch(executable_path=executable) as browser:
+        context = browser.new_context(viewport={"width": 390, "height": 700}, reduced_motion="reduce")
+        context.grant_permissions(["notifications"], origin=origin)
+        page = context.new_page()
+        page.goto(origin)
+        page.wait_for_function("!!navigator.serviceWorker.controller", timeout=60000)
+        login(page, 3, password)
+        expect(page.get_by_role("heading", name="Il tuo allenamento")).to_be_visible()
+        if not page.evaluate("!!navigator.serviceWorker.controller"):
+            page.goto(origin)
+        page.wait_for_function("!!navigator.serviceWorker.controller", timeout=60000)
+        workout_id = "fixture-timer"
+        expect(page.get_by_label("Disponibilità offline").get_by_text("App pronta offline", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Menu", exact=True).click()
+        page.get_by_role("button", name="Le mie schede", exact=True).click()
+        page.get_by_role("button", name=re.compile("Cronometro di prova")).click()
+        page.get_by_role("button", name="Avvia scheda", exact=True).click()
+        expect(page.get_by_role("heading", name="Avvia Cronometro di prova")).to_be_visible()
+        expect(page.get_by_text("40 kg", exact=True)).to_be_visible()
+        page.get_by_role("button", name="Mostra nel pannello notifiche").click()
+        page.get_by_role("button", name="Inizia", exact=True).click()
+        digit = page.locator(".training-countdown [aria-hidden=true]")
+        expect(digit).to_have_text("5")
+        assert digit.evaluate("(el) => getComputedStyle(el).animationName") == "none"
+        expect(page.get_by_role("timer")).to_be_visible(timeout=7000)
+        page.set_viewport_size({"width": 568, "height": 320})
+        for control in ("Stop", "Pausa", "Tempo"):
+            box = page.get_by_role("button", name=control, exact=True).bounding_box()
+            assert box and box["y"] + box["height"] <= 320 and box["height"] >= 44, (control, box)
+        page.set_viewport_size({"width": 390, "height": 700})
+        expect(page.get_by_role("button", name="Serie precedente")).to_be_disabled()
+        page.get_by_role("button", name="Esercizio successivo").click()
+        expect(page.get_by_role("heading", name="Spinning di prova")).to_be_visible()
+        expect(page.get_by_role("button", name="Esercizio successivo")).to_be_disabled()
+        page.get_by_role("button", name="Serie successiva").click()
+        expect(page.get_by_text("Serie 2/2")).to_be_visible()
+        expect(page.get_by_role("button", name="Serie successiva")).to_be_disabled()
+        page.wait_for_function("""async () => {
+          const reg = await navigator.serviceWorker.getRegistration();
+          return (await reg.getNotifications({tag: 'iron-house-training'})).length === 1;
+        }""")
+        expect(page.get_by_role("timer")).not_to_have_text("00:00")
+        worker = context.service_workers[0]
+        assert worker.evaluate("""async () => {
+          const [notification] = await self.registration.getNotifications({tag: 'iron-house-training'});
+          if (!notification || notification.title !== 'Cronometro Iron House' ||
+              !notification.body.startsWith('In corso · ')) return false;
+          const client = (await self.clients.matchAll({type: 'window'}))[0];
+          const obsolete = await sendWorkoutCommand(client, {
+            ...notification.data, sessionId:crypto.randomUUID(), action:'pause', commandId:crypto.randomUUID(),
+          }, 2000);
+          return !obsolete && await sendWorkoutCommand(client, {
+            ...notification.data, action:'pause', commandId:crypto.randomUUID(),
+          }, 2000);
+        }""")
+        expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Tempo", exact=True)).to_be_enabled()
+        context.set_offline(True)
+        page.get_by_role("button", name="Tempo", exact=True).click()
+        expect(page.get_by_role("status").filter(has_text="salvato sul dispositivo")).to_be_visible()
+        expect(page.get_by_role("button", name="Tempo", exact=True)).to_be_disabled()
+        page.reload()
+        page.get_by_role("button", name="Riprendi allenamento", exact=True).click()
+        page.get_by_role("button", name="Apri sessione in pausa", exact=True).click()
+        expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
+        expect(page.get_by_text("Serie 2/2")).to_be_visible()
+        page.get_by_role("button", name="Stop", exact=True).click()
+        page.get_by_role("button", name="Termina", exact=True).click()
+        expect(page.get_by_role("heading", name="Allenamento concluso")).to_be_visible()
+        expect(page.get_by_text("Serie 2", exact=True)).to_be_visible()
+        page.wait_for_function("""async () => {
+          const reg = await navigator.serviceWorker.getRegistration();
+          return (await reg.getNotifications({tag: 'iron-house-training'})).length === 0;
+        }""")
+        page.get_by_role("button", name="Torna alla scheda").click()
+        expect(page.get_by_role("heading", name="Tempi registrati")).to_be_visible()
+        expect(page.get_by_role("button", name="Avvia scheda", exact=True)).to_be_focused()
+        context.set_offline(False)
+        deadline = time.monotonic() + 15
+        while time.monotonic() < deadline:
+            entries = page.evaluate("fetch('/api/gym', {cache:'no-store'}).then(response => response.json())")["entries"]
+            times = [entry for entry in entries if entry.get("kind") == "timed_set" and entry.get("workout_id") == workout_id]
+            if times:
+                break
+            page.wait_for_timeout(250)
+        assert len(times) == 1
+        assert times[0]["series_number"] == 2 and times[0]["exercise_id"] == "bike"
+        assert times[0]["duration"] > 0
+        context.close()
+
+
+def check_reminder_settings(playwright, origin, password):
+    executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
+    with playwright.chromium.launch(executable_path=executable) as browser:
+        context = browser.new_context(viewport={"width": 390, "height": 700})
+        context.add_init_script("""(() => {
+          const key = 'fixture-reminder-subscription';
+          Object.defineProperty(Notification, 'permission', {
+            get: () => localStorage.getItem('fixture-reminder-allow') ? 'granted' : 'default',
+          });
+          const subscription = {
+            endpoint:'https://fcm.googleapis.com/fcm/send/browser-fixture',
+            options:{applicationServerKey:null},
+            toJSON:() => ({keys:{auth:'browser-auth',p256dh:'browser-public-key'}}),
+            unsubscribe:async () => { localStorage.removeItem(key); return true; },
+          };
+          PushManager.prototype.getSubscription = async () => localStorage.getItem(key) ? subscription : null;
+          PushManager.prototype.subscribe = async ({applicationServerKey,userVisibleOnly}) => {
+            if (!applicationServerKey.byteLength || !userVisibleOnly) throw new Error('Dati di iscrizione mancanti');
+            if (!localStorage.getItem('fixture-reminder-allow')) throw new DOMException('Denied','NotAllowedError');
+            localStorage.setItem(key, 'true');
+            return subscription;
+          };
+        })()""")
+        page = context.new_page()
+        page.goto(origin)
+        page.wait_for_function("!!navigator.serviceWorker.controller", timeout=60000)
+        login(page, 3, password)
+        expect(page.get_by_role("heading", name="Il tuo allenamento")).to_be_visible()
+        saved = {"morning": False, "evening": False}
+        actions = []
+
+        def push_fixture(route):
+            if route.request.method == "GET":
+                route.fulfill(json={"publicKey": "BA"}, status=200)
+                return
+            body = route.request.post_data_json
+            action = body["action"]
+            actions.append(action)
+            if action == "enable":
+                saved.update(morning=body["morning"], evening=body["evening"])
+            if action == "disable":
+                saved.update(morning=False, evening=False)
+            route.fulfill(json=saved if action in ("enable", "status") else {"ok": True}, status=200)
+
+        page.route("**/api/push", push_fixture)
+        open_settings(page)
+        card = page.get_by_role("region", name="Notifiche programmate")
+        morning = card.get_by_role("checkbox", name=re.compile("Motivazione del mattino"))
+        evening = card.get_by_role("checkbox", name=re.compile("Riposo della sera"))
+        expect(morning).not_to_be_checked()
+        expect(evening).not_to_be_checked()
+        morning.check()
+        card.get_by_role("button", name="Attiva su questo dispositivo").click()
+        expect(card.get_by_role("alert")).to_contain_text("Permesso non concesso")
+        assert "enable" not in actions
+        page.evaluate("localStorage.setItem('fixture-reminder-allow','true')")
+        card.get_by_role("button", name="Attiva su questo dispositivo").click()
+        expect(card.get_by_text("Promemoria attivi su questo dispositivo.")).to_be_visible()
+        assert saved == {"morning": True, "evening": False}
+        evening.check()
+        card.get_by_role("button", name="Salva preferenze").click()
+        assert saved == {"morning": True, "evening": True}
+        card.get_by_role("button", name="Invia notifica di prova").click()
+        expect(card.get_by_text(re.compile("Prova inviata al servizio push"))).to_be_visible()
+        page.reload()
+        expect(morning).to_be_checked()
+        expect(evening).to_be_checked()
+        morning.uncheck()
+        evening.uncheck()
+        card.get_by_role("button", name="Salva preferenze").click()
+        expect(card.get_by_text("Promemoria disattivati su questo dispositivo.")).to_be_visible()
+        assert actions == ["enable", "enable", "test", "status", "disable"]
+        context.close()
+
+
 def main():
     if not (ROOT / "dist/server/wrangler.json").exists():
         raise SystemExit("Esegui prima la build di produzione.")
@@ -504,6 +771,10 @@ def main():
                             playwright, origin, directory, passwords[1], start_server, stop_server, previous_config,
                         )
                         print("OK: aggiornamento fra due release e sincronizzazione senza duplicati")
+                    check_workout_timer(playwright, origin, passwords[3])
+                    print("OK: cronometro, comandi della notifica, ripresa e sincronizzazione dei parziali")
+                    check_reminder_settings(playwright, origin, passwords[3])
+                    print("OK: impostazioni notifiche, rifiuto del permesso, attivazione, prova e disattivazione")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

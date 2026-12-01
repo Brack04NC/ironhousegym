@@ -127,3 +127,23 @@ Se fallisce il rilascio, controlla lo stato del D1 e i log del Worker. Una versi
 [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) · [Esportazione e importazione D1](https://developers.cloudflare.com/d1/best-practices/import-export-data/) · [Rollback Worker](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/)
 
 Le guide `ACCESSO_PASSWORD.md` e `AUDIT_SITO_2026-10-22.md` descrivono anche verifiche effettuate durante la consegna originale. La convalida di un nuovo ambiente si basa sul suo database, sul suo indirizzo pubblico e sui risultati della sua esecuzione.
+
+## Notifiche programmate
+
+Il Worker invia un messaggio diverso ogni mattina dalle **08:00** e un promemoria per il riposo dalle **22:00**, nell’ora di Roma anche durante l’ora legale. I promemoria sono facoltativi e si attivano per singolo dispositivo.
+
+### Configurazione della palestra su Cloudflare
+
+1. Controlla che `PUBLIC_APP_URL` corrisponda all’origine HTTPS del Worker di staging in `wrangler.json` e verifica l’accesso con `pnpm exec wrangler whoami`.
+2. Genera una coppia VAPID con `pnpm dlx web-push generate-vapid-keys`. Conserva la stessa coppia per i futuri rilasci di questo ambiente.
+3. Nel Worker **iron-house-gym-staging**, apri **Settings → Variables and Secrets**. Aggiungi due voci di tipo **Secret**. Inserisci la chiave pubblica in `WEB_PUSH_PUBLIC_KEY` e quella privata in `WEB_PUSH_PRIVATE_KEY`. Puoi usare gli stessi nomi con `pnpm exec wrangler secret put NOME --env staging`. Conserva la chiave privata fuori dal repository.
+4. Applica le migrazioni mancanti con `pnpm run db:remote --target staging`, inclusa `0013_push_reminders.sql`, poi esegui `pnpm run deploy --target staging`. In **Settings → Triggers** verifica il Cron Trigger distribuito da Wrangler. Gli invii partono all’orario indicato e vengono elaborati in gruppi. Se un invio fallisce, il Worker riprova nelle finestre successive della stessa ora.
+5. Con un utente di prova, accedi da un telefono e usa **Invia notifica di prova**. Verifica anche un invio del mattino e uno della sera. Quando prepari la produzione, usa il suo Worker, il suo D1 e una coppia VAPID separata.
+
+### Attivazione sul telefono
+
+1. Apri l’indirizzo HTTPS della palestra. Su **iPhone o iPad**, usa Safari e seleziona **Condividi → Aggiungi alla schermata Home**. Apri l’app dall’icona. Web Push richiede iOS o iPadOS 16.4 o successivo. Su **Android** con Chrome, usa **⋮ → Installa app** o **Aggiungi a schermata Home**, quindi apri l’app.
+2. Accedi e vai in **Menu → Impostazioni → Notifiche programmate**.
+3. Seleziona **Motivazione del mattino**, **Riposo della sera** o entrambe, quindi tocca **Attiva su questo dispositivo** e consenti le notifiche. Ripeti i passaggi su ogni dispositivo che vuoi usare.
+4. Tocca **Invia notifica di prova** e controlla il pannello notifiche. Se avevi negato il permesso, riabilitalo nelle impostazioni di notifica del telefono o del sito nel browser, poi riprova. Controlla anche la modalità **Non disturbare** se la notifica è silenziosa.
+5. Per smettere di riceverle su un dispositivo, deseleziona entrambe le opzioni e tocca **Salva preferenze**.

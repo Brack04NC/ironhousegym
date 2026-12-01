@@ -78,6 +78,27 @@
       "when": 1795778523855,
       "tag": "0010_gym_operations",
       "breakpoints": true
+    },
+    {
+      "idx": 11,
+      "version": "6",
+      "when": 1796080817321,
+      "tag": "0011_member_settings",
+      "breakpoints": true
+    },
+    {
+      "idx": 12,
+      "version": "6",
+      "when": 1796083546772,
+      "tag": "0012_timed_sets",
+      "breakpoints": true
+    },
+    {
+      "idx": 13,
+      "version": "6",
+      "when": 1796084486991,
+      "tag": "0013_push_reminders",
+      "breakpoints": true
     }
   ]
 }
