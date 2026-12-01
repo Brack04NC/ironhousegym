@@ -1,7 +1,11 @@
 {
   "$schema": "node_modules/wrangler/config-schema.json",
   "name": "iron-house-gym-local",
-  "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
+  "triggers": {
+    "crons": [
+      "*/5 6-7,20-21 * * *"
+    ]
+  },
   "main": "deployment/cloudflare/worker.ts",
   "compatibility_date": "2026-05-15",
   "compatibility_flags": [
@@ -28,26 +32,34 @@
   "env": {
     "staging": {
       "name": "iron-house-gym-staging",
-      "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
+      "triggers": {
+        "crons": [
+          "*/5 6-7,20-21 * * *"
+        ]
+      },
       "vars": {
         "AUTH_MODE": "standalone",
         "INVITE_EMAIL_ENABLED": "false",
         "INVITE_EMAIL_FROM": "",
-        "PUBLIC_APP_URL": "",
-        "GOOGLE_CLIENT_ID": ""
+        "PUBLIC_APP_URL": "iron-house-gym-staging.ninapepe2004bis.workers.dev",
+        "GOOGLE_CLIENT_ID": "709804577196-a33hs76rhk8664e7jihan3g3ukmratae.apps.googleusercontent.com"
       },
       "d1_databases": [
         {
           "binding": "DB",
           "database_name": "iron-house-gym-staging-db",
-          "database_id": "00000000-0000-4000-8000-000000000000",
+          "database_id": "f57a8607-7cd5-4097-b3c5-c0fa3549e50c",
           "migrations_dir": "drizzle"
         }
       ]
     },
     "production": {
       "name": "iron-house-gym",
-      "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
+      "triggers": {
+        "crons": [
+          "*/5 6-7,20-21 * * *"
+        ]
+      },
       "vars": {
         "AUTH_MODE": "standalone",
         "INVITE_EMAIL_ENABLED": "false",
