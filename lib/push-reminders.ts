@@ -32,7 +32,7 @@ export function scheduledReminder(time: number) {
     kind, date, tag: 'iron-reminder-' + kind + '-' + date,
     title: kind === 'morning' ? 'Buongiorno da Iron House' : 'È ora di recuperare',
     body: kind === 'morning' ? morningMessages[part('weekday')] : 'Chiudi la giornata con calma. Il riposo fa parte dell’allenamento.',
-  };
+  } as const;
 }
 
 export function validPushEndpoint(value: string) {
@@ -67,14 +67,16 @@ export type ReminderDevice = {
   morning: number;
   evening: number;
 };
-type Reminder = typeof testReminder | NonNullable<ReturnType<typeof scheduledReminder>>;
+const inviteRequestNotice = {kind: 'invite-requests'} as const;
+type Reminder = typeof testReminder | NonNullable<ReturnType<typeof scheduledReminder>> | typeof inviteRequestNotice;
 type Vapid = NonNullable<ReturnType<typeof pushVapid>>;
 
 export async function sendReminder(device: ReminderDevice, message: Reminder, vapid: Vapid) {
   if (!validPushEndpoint(device.endpoint)) return 'gone';
   try {
     const payload = await buildPushPayload({
-      data: {type: 'IRON_REMINDER', title: message.title, body: message.body, tag: message.tag},
+      data: message.kind === 'invite-requests' ? {type: 'IRON_INVITE_REQUEST'} :
+        {type: 'IRON_REMINDER', title: message.title, body: message.body, tag: message.tag},
       options: {ttl: message.kind === 'test' ? 120 : 3600, urgency: 'normal', topic: 'iron-' + message.kind},
     }, {endpoint: device.endpoint, expirationTime: null, keys: {auth: device.auth, p256dh: device.p256dh}}, vapid);
     const response = await fetch(device.endpoint, {...payload, redirect: 'error', signal: AbortSignal.timeout(6000)});
@@ -83,6 +85,27 @@ export async function sendReminder(device: ReminderDevice, message: Reminder, va
   } catch {
     return 'retry';
   }
+}
+
+export async function notifyAdminInviteRequests(env: Cloudflare.Env) {
+  const db = env.DB;
+  const vapid = pushVapid(env);
+  if (!db || !vapid || env.AUTH_MODE !== 'standalone') return;
+  const {results} = await db.prepare(`
+    SELECT p.endpoint,p.member_id,p.session_hash,p.auth,p.p256dh,p.morning,p.evening
+    FROM push_subscriptions p JOIN members m ON m.id=p.member_id
+    WHERE m.status='active' AND m.role='admin' AND p.invite_requests=1
+  `).all<ReminderDevice>();
+  const expired: D1PreparedStatement[] = [];
+  for (let index = 0; index < results.length; index += 5) {
+    await Promise.all(results.slice(index, index + 5).map(async device => {
+      if (await sendReminder(device, inviteRequestNotice, vapid) === 'gone') {
+        expired.push(db.prepare('DELETE FROM push_subscriptions WHERE endpoint=? AND session_hash=? AND auth=?')
+          .bind(device.endpoint, device.session_hash, device.auth));
+      }
+    }));
+  }
+  if (expired.length) await db.batch(expired);
 }
 
 export async function dispatchReminders(env: Cloudflare.Env, time: number) {

@@ -10,7 +10,7 @@ const endpoint = z.string().max(2048).refine(validPushEndpoint);
 const input = z.discriminatedUnion('action', [
   z.object({action: z.enum(['status','disable','test']), endpoint}),
   z.object({
-    action: z.literal('enable'), endpoint, morning: z.boolean(), evening: z.boolean(),
+    action: z.literal('enable'), endpoint, morning: z.boolean(), evening: z.boolean(), inviteRequests: z.boolean().optional(),
     auth: z.string().regex(/^[A-Za-z0-9_-]{22}$/), p256dh: z.string().regex(/^B[A-Za-z0-9_-]{86}$/),
   }),
 ]);
@@ -19,7 +19,7 @@ export async function GET(req: Request) {
   try {
     await requireGymIdentity(req.headers);
     const vapid = env.AUTH_MODE === 'standalone' && pushVapid(env);
-    return authReply({publicKey: vapid ? vapid.publicKey : null});
+    return authReply({publicKey: vapid ? vapid.publicKey : null, inviteRequestsSupported: true});
   } catch (error) {
     return failure(error);
   }
@@ -47,29 +47,37 @@ export async function POST(req: Request) {
       return authReply({ok: true});
     }
     if (body.action === 'status') {
-      const row = await db.prepare('SELECT morning,evening FROM push_subscriptions WHERE endpoint=? AND member_id=?')
-        .bind(body.endpoint, member).first<{morning: number; evening: number}>();
-      return authReply({morning: !!row?.morning, evening: !!row?.evening});
+      const row = await db.prepare(`SELECT m.role,p.morning,p.evening,p.invite_requests FROM members m
+        LEFT JOIN push_subscriptions p ON p.member_id=m.id AND p.endpoint=? WHERE m.id=? AND m.status='active'`)
+        .bind(body.endpoint, member).first<{role: string; morning: number; evening: number; invite_requests: number}>();
+      return authReply({morning: !!row?.morning, evening: !!row?.evening,
+        ...(row?.role === 'admin' ? {inviteRequests: !!row.invite_requests} : {})});
     }
     const vapid = pushVapid(env);
     if (!vapid) throw new AuthError(503, 'Le notifiche programmate devono ancora essere configurate dalla palestra.');
     const sessionHash = await hash(token);
     if (body.action === 'enable') {
-      if (!body.morning && !body.evening) throw new AuthError(400, 'Scegli almeno un promemoria.');
+      if (!body.morning && !body.evening && !body.inviteRequests) throw new AuthError(400, 'Scegli almeno una notifica.');
+      if (body.inviteRequests && !await db.prepare("SELECT 1 FROM members WHERE id=? AND role='admin' AND status='active'").bind(member).first()) {
+        throw new AuthError(403, 'Solo un amministratore attivo può ricevere avvisi sulle richieste di invito.');
+      }
       const result = await db.prepare(`
-        INSERT INTO push_subscriptions (endpoint,member_id,session_hash,auth,p256dh,morning,evening)
-        SELECT ?,?,?,?,?,?,? WHERE
-          EXISTS (SELECT 1 FROM google_sessions WHERE token_hash=? AND member_id=? AND expires_at>unixepoch())
+        INSERT INTO push_subscriptions (endpoint,member_id,session_hash,auth,p256dh,morning,evening,invite_requests)
+        SELECT ?,?,?,?,?,?,?,? WHERE
+          EXISTS (SELECT 1 FROM google_sessions s JOIN members m ON m.id=s.member_id
+            WHERE s.token_hash=? AND s.member_id=? AND s.expires_at>unixepoch() AND m.status='active' AND (?=0 OR m.role='admin'))
           AND (EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint=? AND member_id=?)
            OR (SELECT COUNT(*) FROM push_subscriptions WHERE member_id=?)<8)
         ON CONFLICT(endpoint) DO UPDATE SET
           session_hash=excluded.session_hash,auth=excluded.auth,p256dh=excluded.p256dh,
-          morning=excluded.morning,evening=excluded.evening
+          morning=excluded.morning,evening=excluded.evening,
+          invite_requests=coalesce(?, push_subscriptions.invite_requests)
         WHERE push_subscriptions.member_id=excluded.member_id
-      `).bind(body.endpoint, member, sessionHash, body.auth, body.p256dh, +body.morning, +body.evening,
-        sessionHash, member, body.endpoint, member, member).run();
+      `).bind(body.endpoint, member, sessionHash, body.auth, body.p256dh, +body.morning, +body.evening, Number(body.inviteRequests ?? false),
+        sessionHash, member, Number(body.inviteRequests ?? false), body.endpoint, member, member,
+        body.inviteRequests === undefined ? null : Number(body.inviteRequests)).run();
       if (!result.meta.changes) throw new AuthError(409, 'Accedi di nuovo o disattiva le notifiche su un altro dispositivo.');
-      return authReply({morning: body.morning, evening: body.evening});
+      return authReply({morning: body.morning, evening: body.evening, inviteRequests: body.inviteRequests});
     }
     if (body.action !== 'test') throw new AuthError(400, 'Operazione non riconosciuta.');
     const device = await db.prepare(`

@@ -5,7 +5,7 @@ import type {GymData} from '@/lib/gym-types';
 type Route = {view:string;mode:string;memberId:string;detailId:string};
 type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean};
 const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
-const adminViews = ['members','machines','official'];
+const adminViews = ['members','machines','official','notifications'];
 const sharedViews = ['home','workouts','statistics','catalog','exercises','records','workout','training','exercise','record','settings'];
 
 function hasUnsavedWork(){

@@ -60,6 +60,8 @@ def seed_local_db(directory, env):
     sql.append("INSERT INTO workout_items(id,workout_id,exercise_id,position,sets,reps,target_weight) VALUES "
                "('fixture-timer-first','fixture-timer','bench',0,3,'8–12',40),"
                "('fixture-timer-second','fixture-timer','bike',1,2,'15',NULL);")
+    sql.append("UPDATE member_credentials SET username='atleta.timer' WHERE member_id='athlete-3';")
+    sql.append("UPDATE workout_items SET notes='Nota riservata del programma' WHERE id='fixture-timer-first';")
     sql_file = directory / "fixtures.sql"
     sql_file.write_text("\n".join(sql), encoding="utf-8")
     subprocess.run(WRANGLER + ["d1", "execute"] + shared + ["--file", str(sql_file)], **run)
@@ -709,6 +711,103 @@ def check_reminder_settings(playwright, origin, password):
         context.close()
 
 
+def check_workout_sharing(playwright, origin, passwords):
+    executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
+    with playwright.chromium.launch(executable_path=executable) as browser:
+        author = browser.new_page()
+        author.goto(origin)
+        login(author, 3, passwords[3])
+        author.get_by_role("button", name=re.compile("Cronometro di prova")).click()
+        author.get_by_role("button", name="Condividi scheda").click()
+        author.get_by_role("button", name="Crea link pubblico").click()
+        link_field = author.get_by_label("Link pubblico", exact=True)
+        expect(link_field).to_have_value(re.compile(r"/scheda/[A-Za-z0-9_-]{43}$"))
+        link = link_field.input_value()
+
+        guest = browser.new_page(viewport={"width": 390, "height": 700})
+        guest.goto(link)
+        expect(guest.get_by_role("heading", name="Cronometro di prova", exact=True)).to_be_visible()
+        expect(guest.get_by_text("40 kg", exact=True)).to_be_visible()
+        expect(guest.get_by_role("button", name="Salva una copia")).to_have_count(0)
+        expect(guest.get_by_text("atleta.timer", exact=True)).to_be_visible()
+        token = link.rsplit("/", 1)[1]
+        payload = guest.evaluate("token => fetch('/api/workout-shares/'+token).then(r => r.json())",token)
+        assert not payload["signedIn"]
+        assert set(payload["workout"]["items"][0]) == {"name","machineName","sets","reps","weight"}
+        expect(guest.get_by_text("Nota riservata del programma")).to_have_count(0)
+        changed = author.evaluate("""async () => {
+            const data = await fetch('/api/gym').then(r => r.json());
+            const workout = data.workouts.find(row => row.id === 'fixture-timer');
+            const items = data.items.filter(item => item.workout_id===workout.id).map(item=>({
+                id:item.id,exerciseId:item.exercise_id,sets:item.sets,reps:item.reps,
+                weight:item.position===0 ? 44 : item.target_weight,
+            }));
+            const response = await fetch('/api/gym', {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({action:'workout',id:workout.id,version:workout.version,memberId:workout.member_id,title:workout.title,official:false,items}),
+            });
+            return response.status;
+        }""")
+        assert changed == 200
+        guest.reload()
+        expect(guest.get_by_text("40 kg", exact=True)).to_be_visible()
+        guest.get_by_text("Richiedi un invito alla palestra", exact=True).click()
+        guest.get_by_label("Nome e cognome").fill("Visitatore condivisione")
+        guest.get_by_label("Email", exact=True).fill("condivisione@example.test")
+        guest.get_by_role("button", name="Invia richiesta").click()
+        expect(guest.get_by_role("status")).to_contain_text("Richiesta ricevuta")
+        duplicate = guest.evaluate("""async token => {
+            const response = await fetch('/api/workout-shares/' + token + '/request-invite', {
+                method:'POST', headers:{'Content-Type':'application/json'},
+                body:JSON.stringify({name:'Visitatore condivisione',email:'condivisione@example.test'})
+            });
+            return response.status;
+        }""",token)
+        assert duplicate == 202
+
+        admin = browser.new_page()
+        admin.goto(origin)
+        login(admin, 2, passwords[2])
+        admin.get_by_role("tab", name="Admin", exact=True).click()
+        admin.get_by_role("button", name=re.compile("Notifiche")).click()
+        expect(admin.get_by_role("heading", name="Richieste di invito")).to_be_visible()
+        expect(admin.get_by_text("1 richiesta in attesa.", exact=True)).to_be_visible()
+        expect(admin.get_by_text("condivisione@example.test", exact=True)).to_be_visible()
+        admin.get_by_role("button", name="Aggiungi iscritto", exact=True).click()
+        expect(admin.get_by_label("Email", exact=True)).to_have_value("condivisione@example.test")
+        admin.get_by_role("button", name="Salva iscritto", exact=True).click()
+        admin.get_by_label("La tua password amministratore").fill(passwords[2])
+        admin.get_by_role("button", name="Solo link", exact=True).click()
+        expect(admin.get_by_role("heading", name="Link pronto", exact=True)).to_be_visible()
+        admin.get_by_role("button", name="Chiudi", exact=True).last.click()
+        expect(admin.get_by_text("Nessuna richiesta di invito in attesa.", exact=True)).to_be_visible()
+
+        recipient = browser.new_page()
+        recipient.goto(link)
+        recipient.get_by_role("link", name="Accedi per salvare").click()
+        login(recipient, 1, passwords[1])
+        expect(recipient.get_by_role("heading", name="Cronometro di prova", exact=True)).to_be_visible()
+        expect(recipient.get_by_text("Richiedi un invito alla palestra", exact=True)).to_have_count(0)
+        recipient.get_by_role("button", name="Salva una copia").click()
+        expect(recipient.get_by_text("Scheda Cronometro di prova di atleta.timer", exact=True)).to_be_visible()
+        copy_link = recipient.get_by_role("link", name="Apri copia")
+        first_copy = copy_link.get_attribute("href")
+        recipient.reload()
+        recipient.get_by_role("button", name="Salva una copia").click()
+        expect(recipient.get_by_role("status")).to_contain_text("Hai già salvato questa scheda.")
+        assert copy_link.get_attribute("href") == first_copy
+        copy_link.click()
+        expect(recipient.get_by_role("heading", name="Scheda Cronometro di prova di atleta.timer", exact=True)).to_be_visible()
+
+        author.get_by_role("button", name="Revoca link", exact=True).click()
+        author.get_by_role("button", name="Conferma revoca", exact=True).click()
+        expect(author.get_by_text("Nessun link attivo", exact=True)).to_be_visible()
+        guest.reload()
+        expect(guest.get_by_role("heading", name="Scheda non disponibile")).to_be_visible()
+        recipient.reload()
+        expect(recipient.get_by_role("heading", name="Scheda Cronometro di prova di atleta.timer", exact=True)).to_be_visible()
+
+
 def main():
     if not (ROOT / "dist/server/wrangler.json").exists():
         raise SystemExit("Esegui prima la build di produzione.")
@@ -775,6 +874,8 @@ def main():
                     print("OK: cronometro, comandi della notifica, ripresa e sincronizzazione dei parziali")
                     check_reminder_settings(playwright, origin, passwords[3])
                     print("OK: impostazioni notifiche, rifiuto del permesso, attivazione, prova e disattivazione")
+                    check_workout_sharing(playwright, origin, passwords)
+                    print("OK: condivisione della scheda, richiesta amministratore, ritorno dal login, copia e revoca")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

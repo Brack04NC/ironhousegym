@@ -100,4 +100,32 @@ listeners.get('notificationclick')({
 });
 await clicked;
 assert.deepEqual(calls.map(([type]) => type), ['close','focus']);
+calls.length = 0;
+listeners.get('message')({data:{type:'CHECK_INVITE_REQUEST_PUSH'},ports:[{postMessage(answer){capabilities=answer;}}]});
+assert.equal(capabilities,true);
+listeners.get('push')({
+  data: {json: () => ({type:'IRON_INVITE_REQUEST', title:'Private test name', body:'private@example.test', url:'/wrong'})},
+  waitUntil(promise) { shown = promise; },
+});
+await shown;
+assert.equal(calls[0][1],'Nuova richiesta di invito');
+assert.equal(calls[0][2].data.type,'IRON_INVITE_REQUEST');
+assert.doesNotMatch(JSON.stringify(calls),/private/i);
+clients = [];
+listeners.get('notificationclick')({
+  notification: {data:{type:'IRON_INVITE_REQUEST'},close(){calls.push(['close']);}},
+  waitUntil(promise){clicked=promise;},
+});
+await clicked;
+assert.equal(calls.at(-1)[1].href,origin+'/#inviti-richieste=1');
+calls.length = 0;
+clients = [client()];
+let openedFromApp;
+listeners.get('notificationclick')({
+  notification: {data:{type:'IRON_INVITE_REQUEST'},close(){calls.push(['close']);}},
+  waitUntil(promise){openedFromApp=promise;},
+});
+await openedFromApp;
+assert.deepEqual(calls.map(([type]) => type), ['close','focus','message']);
+assert.equal(calls[2][1].type, 'OPEN_INVITE_REQUESTS');
 console.log('Comandi della notifica verificati con app attiva, sospesa e chiusa.');

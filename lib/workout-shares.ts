@@ -1,0 +1,120 @@
+import {database, first} from './gym-db';
+import {AuthError, gymIdentity, hash, secret} from './gym-auth';
+
+import {workoutShareToken} from './workout-share-link';
+export {workoutShareToken} from './workout-share-link';
+
+export type SharedWorkoutItem = {
+  exerciseId: string;
+  name: string;
+  muscle: string;
+  equipment: 'free'|'machine';
+  machineId: string | null;
+  machineName: string;
+  sets: number;
+  reps: string;
+  weight: number | null;
+};
+
+export type InternalWorkoutShare = {
+  id: string;
+  owner_id: string;
+  workout_id: string;
+  title: string;
+  authorName: string;
+  items: SharedWorkoutItem[];
+};
+
+type ShareMember = {id:string; name:string; role:'user'|'admin'; username:string|null};
+
+export async function getActiveShareMember(headers: Headers): Promise<ShareMember | undefined> {
+  const identity = await gymIdentity(headers);
+  if (!identity) return;
+  const key = identity.memberId ? 'm.id' : 'm.auth_id';
+  return await first<ShareMember>(database(), `
+    SELECT m.id,m.name,m.role,c.username FROM members m
+    LEFT JOIN member_credentials c ON c.member_id=m.id
+    WHERE ${key}=? AND m.status='active'
+  `, identity.memberId ?? identity.authId) ?? undefined;
+}
+
+export async function requireActiveShareMember(headers: Headers) {
+  const member = await getActiveShareMember(headers);
+  if (!member) throw new AuthError(401,'Accedi con un account attivo per continuare.');
+  return member;
+}
+
+export async function readWorkoutShare(token: string): Promise<InternalWorkoutShare | undefined> {
+  if (!workoutShareToken.test(token)) return;
+  const row = await first<{
+    id:string; owner_id:string; workout_id:string; title:string; author_name:string; snapshot_json:string;
+  }>(database(), `
+    SELECT s.id,s.owner_id,s.workout_id,s.title,s.author_name,s.snapshot_json FROM workout_shares s
+    JOIN workouts w ON w.id=s.workout_id AND w.member_id=s.owner_id
+    JOIN members m ON m.id=s.owner_id
+    WHERE s.token_hash=? AND s.revoked_at IS NULL AND w.archived=0 AND m.status='active'
+  `, await hash(token));
+  if (!row) return;
+  return {id:row.id,owner_id:row.owner_id,workout_id:row.workout_id,title:row.title,
+    authorName:row.author_name,items:JSON.parse(row.snapshot_json) as SharedWorkoutItem[]};
+}
+
+export async function workoutShareStatus(member:ShareMember, workoutId:string) {
+  const row = await first<{active:number}>(database(), `
+    SELECT EXISTS(SELECT 1 FROM workout_shares WHERE workout_id=w.id AND revoked_at IS NULL) AS active
+    FROM workouts w WHERE w.id=? AND w.member_id=? AND w.archived=0
+  `, workoutId, member.id);
+  if (!row) throw new AuthError(404,'Scheda attiva non disponibile.');
+  return {active: !!row.active, attribution: member.username ?? member.name};
+}
+
+export async function createWorkoutShare(member:ShareMember, workoutId:string) {
+  const db = database();
+  const id = crypto.randomUUID();
+  const token = secret();
+  const createdAt = new Date().toISOString();
+  const results = await db.batch([
+    db.prepare(`UPDATE workout_shares SET revoked_at=?,snapshot_json='[]'
+      WHERE workout_id=? AND owner_id=? AND revoked_at IS NULL
+        AND EXISTS(SELECT 1 FROM workouts w JOIN members m ON m.id=w.member_id
+          WHERE w.id=workout_shares.workout_id AND w.archived=0 AND m.status='active')
+        AND EXISTS(SELECT 1 FROM workout_items i WHERE i.workout_id=workout_shares.workout_id)
+    `).bind(createdAt, workoutId, member.id),
+    db.prepare(`INSERT INTO workout_shares (id,token_hash,workout_id,owner_id,title,author_name,snapshot_json,created_at)
+      SELECT ?,?,w.id,m.id,w.title,coalesce(c.username,m.name),(
+        SELECT json_group_array(json_object(
+          'exerciseId',visible.exercise_id,'name',visible.name,'muscle',visible.muscle,'equipment',visible.equipment,
+          'machineId',visible.machine_id,'machineName',visible.machine_name,'sets',visible.sets,'reps',visible.reps,'weight',visible.target_weight
+        ))
+        FROM (
+          SELECT i.exercise_id,e.name,e.muscle,e.equipment,i.machine_id,
+            coalesce(a.name,i.machine_name,'') AS machine_name,i.sets,i.reps,i.target_weight
+          FROM workout_items i JOIN exercises e ON e.id=i.exercise_id
+          LEFT JOIN machines a ON a.id=i.machine_id
+          WHERE i.workout_id=w.id ORDER BY i.position,i.id
+        ) visible
+      ),?
+      FROM workouts w JOIN members m ON m.id=w.member_id LEFT JOIN member_credentials c ON c.member_id=m.id
+      WHERE w.id=? AND w.member_id=? AND w.archived=0 AND m.status='active'
+        AND EXISTS(SELECT 1 FROM workout_items i WHERE i.workout_id=w.id)
+    `).bind(id, await hash(token), createdAt, workoutId, member.id),
+  ]);
+  if (!results[1].meta.changes) throw new AuthError(404,'Serve una scheda attiva con almeno un esercizio.');
+  return token;
+}
+
+export async function revokeWorkoutShare(member:ShareMember, workoutId:string) {
+  const db = database();
+  const owned = await first<{id:string}>(db,'SELECT id FROM workouts WHERE id=? AND member_id=?',workoutId,member.id);
+  if (!owned) throw new AuthError(404,'Scheda non disponibile.');
+  await db.prepare(`UPDATE workout_shares SET revoked_at=?,snapshot_json='[]'
+    WHERE workout_id=? AND owner_id=? AND revoked_at IS NULL`).bind(new Date().toISOString(), workoutId, member.id).run();
+}
+
+export function publicWorkoutShare(share: InternalWorkoutShare) {
+  return {
+    title: share.title,
+    authorName: share.authorName,
+    items: share.items.map(({name,machineName,sets,reps,weight})=>({name,machineName,sets,reps,weight})),
+  };
+}

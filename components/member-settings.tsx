@@ -38,7 +38,7 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
       {offline ? <p>Connettiti per visualizzare l’abbonamento.</p>
         : <dl><dt>Tipo di abbonamento</dt><dd>{member.subscription_type || 'Non indicato'}</dd></dl>}
     </section>
-    <ReminderSettings key={member.id} offline={offline}/>
+    <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
     {localCopy}
   </div>;
 }

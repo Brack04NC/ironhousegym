@@ -5,11 +5,11 @@ import {Bell} from 'lucide-react';
 import {Checkbox} from '@/components/ui/checkbox';
 import {pushApi, pushKey, workerSupports} from '@/lib/push-browser';
 
-type Choices = {morning: boolean; evening: boolean};
-type Ready = {key: string; registration: ServiceWorkerRegistration; subscription: PushSubscription | null};
-const empty: Choices = {morning: false, evening: false};
+type Choices = {morning: boolean; evening: boolean; inviteRequests: boolean};
+type Ready = {key: string; registration: ServiceWorkerRegistration; subscription: PushSubscription | null; inviteApi: boolean; inviteReady: boolean};
+const empty: Choices = {morning: false, evening: false, inviteRequests: false};
 
-export function ReminderSettings({offline}: {offline: boolean}) {
+export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin: boolean}) {
   const [choices, setChoices] = useState(empty);
   const [active, setActive] = useState(false);
   const [ready, setReady] = useState<Ready>();
@@ -21,7 +21,7 @@ export function ReminderSettings({offline}: {offline: boolean}) {
     if (offline) return;
     let disposed = false;
     async function prepare() {
-      const {publicKey} = await pushApi<{publicKey: string | null}>();
+      const {publicKey, inviteRequestsSupported} = await pushApi<{publicKey: string | null; inviteRequestsSupported?: boolean}>();
       if (!publicKey) throw new Error('La palestra deve ancora configurare le notifiche programmate.');
       if (!('serviceWorker' in navigator && 'Notification' in window && 'PushManager' in window)) {
         throw new Error('Apri la PWA installata. Su iPhone e iPad aggiungila prima alla schermata Home.');
@@ -30,12 +30,16 @@ export function ReminderSettings({offline}: {offline: boolean}) {
       if (!registration?.active || !await workerSupports(registration.active,'CHECK_REMINDER_PUSH')) {
         throw new Error('Attendi l’aggiornamento della PWA, poi chiudila e riaprila.');
       }
-      const subscription = await registration.pushManager.getSubscription();
-      const saved = subscription ? await pushApi<Choices>({action: 'status', endpoint: subscription.endpoint}) : empty;
+      const [subscription, inviteReady] = await Promise.all([
+        registration.pushManager.getSubscription(),
+        isAdmin && !!inviteRequestsSupported && workerSupports(registration.active,'CHECK_INVITE_REQUEST_PUSH'),
+      ]);
+      const saved = subscription ? await pushApi<Partial<Choices>>({action: 'status', endpoint: subscription.endpoint}) : empty;
       if (disposed) return;
-      setReady({registration, key: publicKey, subscription});
-      setChoices(saved);
-      setActive(saved.morning || saved.evening);
+      setReady({registration, key: publicKey, subscription, inviteApi: !!inviteRequestsSupported, inviteReady});
+      const choices = {morning: !!saved.morning, evening: !!saved.evening, inviteRequests: isAdmin && !!saved.inviteRequests};
+      setChoices(choices);
+      setActive(choices.morning || choices.evening || choices.inviteRequests);
       setUnavailable('');
     }
     void prepare().catch(error => {
@@ -47,14 +51,14 @@ export function ReminderSettings({offline}: {offline: boolean}) {
       disposed = true;
       navigator.serviceWorker?.removeEventListener('controllerchange', update);
     };
-  }, [offline]);
+  }, [offline, isAdmin]);
 
   async function save() {
     if (!ready || busy) return;
     setBusy(true);
     setResult(undefined);
     try {
-      if (!choices.morning && !choices.evening) {
+      if (!choices.morning && !choices.evening && !choices.inviteRequests) {
         if (ready.subscription) {
           await pushApi({action: 'disable', endpoint: ready.subscription.endpoint});
           const removed = await ready.subscription.unsubscribe().catch(() => false);
@@ -83,9 +87,10 @@ export function ReminderSettings({offline}: {offline: boolean}) {
       });
       setReady({...ready, subscription});
       const {keys} = subscription.toJSON();
-      await pushApi({action: 'enable', endpoint: subscription.endpoint, auth: keys?.auth, p256dh: keys?.p256dh, ...choices});
+      await pushApi({action: 'enable', endpoint: subscription.endpoint, auth: keys?.auth, p256dh: keys?.p256dh,
+        morning: choices.morning, evening: choices.evening, ...(isAdmin && ready.inviteApi ? {inviteRequests: choices.inviteRequests} : {})});
       setActive(true);
-      setResult({text: 'Promemoria attivi su questo dispositivo.'});
+      setResult({text: choices.inviteRequests ? 'Preferenze di notifica salvate su questo dispositivo.' : 'Promemoria attivi su questo dispositivo.'});
     } catch (error) {
       const message = (error as Error).name === 'NotAllowedError'
         ? 'Permesso non concesso. Consenti le notifiche nelle impostazioni e riprova.' : (error as Error).message;
@@ -110,7 +115,7 @@ export function ReminderSettings({offline}: {offline: boolean}) {
   }
 
   return <section className="panel settings-card" aria-labelledby="reminders-heading">
-    <h2 id="reminders-heading"><Bell size={19} aria-hidden="true"/>Notifiche programmate</h2>
+    <h2 id="reminders-heading"><Bell size={19} aria-hidden="true"/>{isAdmin ? 'Notifiche sul dispositivo' : 'Notifiche programmate'}</h2>
     <p>Promemoria per questo dispositivo, in ora italiana.</p>
     {offline ? <p>Connettiti per gestire le notifiche.</p> : unavailable ? <p role="status">{unavailable}</p> : !ready
       ? <p role="status">Controllo disponibilità…</p> : <>
@@ -122,8 +127,14 @@ export function ReminderSettings({offline}: {offline: boolean}) {
         onCheckedChange={value => setChoices(previous => ({...previous, evening: value === true}))}/>
         <span>Riposo della sera<small>Ogni giorno dalle 22:00.</small></span>
       </label>
+      {isAdmin && <label className="check-field"><Checkbox checked={choices.inviteRequests} disabled={busy || (!ready.inviteReady && !choices.inviteRequests)}
+        onCheckedChange={value => setChoices(previous => ({...previous, inviteRequests: value === true}))}/>
+        <span>Nuove richieste di invito<small>{ready.inviteReady
+          ? 'Ricevi un avviso quando arriva una richiesta. I dati della persona sono visibili nell’area amministratore.'
+          : 'Per usare questi avvisi aggiorna la PWA, poi chiudila e riaprila.'}</small></span>
+      </label>}
       <div className="settings-actions">
-        <button type="button" className="btn btn-primary" disabled={busy || (!active && !choices.morning && !choices.evening)}
+        <button type="button" className="btn btn-primary" disabled={busy || (!active && !choices.morning && !choices.evening && !choices.inviteRequests)}
           onClick={() => void save()}>{busy ? 'Attendi…' : active ? 'Salva preferenze' : 'Attiva su questo dispositivo'}</button>
         {active && <button type="button" className="btn btn-outline" disabled={busy} onClick={() => void test()}>Invia notifica di prova</button>}
       </div>

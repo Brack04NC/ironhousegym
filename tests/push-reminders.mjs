@@ -38,7 +38,7 @@ const env = globalThis.__pushTestEnv = {
   WEB_PUSH_PUBLIC_KEY: await raw(vapid.publicKey),
   WEB_PUSH_PRIVATE_KEY: (await crypto.subtle.exportKey('jwk', vapid.privateKey)).d,
 };
-const {GET, POST, hash, clearGoogleSession, scheduledReminder, dispatchReminders, validPushEndpoint} =
+const {GET, POST, hash, clearGoogleSession, scheduledReminder, dispatchReminders, notifyAdminInviteRequests, validPushEndpoint} =
   await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
 assert.equal(scheduledReminder(Date.parse('2026-03-29T06:00:00Z')).kind, 'morning');
 assert.equal(scheduledReminder(Date.parse('2026-03-29T07:00:00Z')), null);
@@ -109,6 +109,28 @@ try {
   assert.equal(db.prepare('SELECT count(*) n FROM push_subscriptions WHERE endpoint=?').get(otherEndpoint).n,0);
   await clearGoogleSession(new Headers({cookie:cookies.one}));
   assert.equal(db.prepare('SELECT count(*) n FROM push_subscriptions').get().n,0);
+
+  const inviteOptions = {action:'enable',endpoint:otherEndpoint,morning:false,evening:false,inviteRequests:true,...keys};
+  assert.equal((await request(inviteOptions,'two')).status,403);
+  db.prepare("UPDATE members SET role='admin' WHERE id='two'").run();
+  assert.equal((await request(inviteOptions,'two')).status,200);
+  assert.deepEqual(await (await request({action:'status',endpoint:otherEndpoint},'two')).json(),{morning:false,evening:false,inviteRequests:true});
+  // An older UI can still change its reminder choices without clearing this opt-in.
+  assert.equal((await request({action:'enable',endpoint:otherEndpoint,morning:true,evening:false,...keys},'two')).status,200);
+  assert.equal((await request({action:'enable',endpoint,morning:true,evening:false,...keys},'two')).status,200);
+  const invites = () => deliveries.filter(item => item.topic === 'iron-invite-requests').map(item => item.target);
+  await notifyAdminInviteRequests(env);
+  assert.deepEqual(invites(),[otherEndpoint]);
+  db.prepare("UPDATE members SET status='suspended' WHERE id='two'").run();
+  await notifyAdminInviteRequests(env);
+  db.prepare("UPDATE members SET status='active',role='user' WHERE id='two'").run();
+  await notifyAdminInviteRequests(env);
+  assert.deepEqual(invites(),[otherEndpoint]);
+  db.prepare("UPDATE members SET role='admin' WHERE id='two'").run();
+  assert.equal((await request({...inviteOptions,morning:true,inviteRequests:false},'two')).status,200);
+  await notifyAdminInviteRequests(env);
+  assert.deepEqual(invites(),[otherEndpoint]);
+  assert.deepEqual(await (await request({action:'status',endpoint:otherEndpoint},'two')).json(),{morning:true,evening:false,inviteRequests:false});
 } finally {
   globalThis.fetch = originalFetch;
   db.close();

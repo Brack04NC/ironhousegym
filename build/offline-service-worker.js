@@ -55,7 +55,7 @@ self.addEventListener('message', event => {
   const port = event.ports[0];
   const action = event.data?.type;
   if (!port) return;
-  if (action === 'CHECK_REMINDER_PUSH' || action === 'CHECK_WORKOUT_NOTIFICATIONS') {
+  if (action === 'CHECK_REMINDER_PUSH' || action === 'CHECK_WORKOUT_NOTIFICATIONS' || action === 'CHECK_INVITE_REQUEST_PUSH') {
     port.postMessage(true);
     return;
   }
@@ -95,19 +95,29 @@ function sendWorkoutCommand(client, command, timeout, type = 'WORKOUT_NOTIFICATI
   });
 }
 
-function openReminder(event) {
+function openReminder(event, inviteRequests = false) {
   event.notification.close();
   event.waitUntil((async () => {
+    const target = new URL(inviteRequests ? '/#inviti-richieste=1' : '/', self.location.origin);
     const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
     const client = clients.find(window => ['/', shell].includes(new URL(window.url).pathname));
     if (client) {
-      try { await client.focus(); return; } catch { /* The window may have closed. */ }
+      try {
+        await client.focus();
+        if (!inviteRequests || await sendWorkoutCommand(client, null, 750, 'OPEN_INVITE_REQUESTS')) return;
+      } catch {
+        // A window can close between discovery and the tap.
+      }
     }
-    await self.clients.openWindow(new URL('/', self.location.origin).href);
+    await self.clients.openWindow(target.href);
   })());
 }
 
 self.addEventListener('notificationclick', event => {
+  if (event.notification.data?.type === 'IRON_INVITE_REQUEST') {
+    openReminder(event, true);
+    return;
+  }
   if (event.notification.data?.type === 'IRON_REMINDER') {
     openReminder(event);
     return;
@@ -145,6 +155,15 @@ self.addEventListener('notificationclick', event => {
 self.addEventListener('push', event => {
   let payload;
   try { payload = event.data?.json(); } catch { return; }
+  if (payload?.type === 'IRON_INVITE_REQUEST') {
+    event.waitUntil(self.registration.showNotification('Nuova richiesta di invito', {
+      body: 'Apri l’area amministratore di Iron House per esaminare le richieste.',
+      icon: '/icon-192.png',
+      tag: 'iron-reminder-invite-requests',
+      data: {type: 'IRON_INVITE_REQUEST'},
+    }));
+    return;
+  }
   if (payload?.type !== 'IRON_REMINDER' || typeof payload.title !== 'string' || typeof payload.body !== 'string' ||
       typeof payload.tag !== 'string' || !/^iron-reminder-(test|(morning|evening)-[0-9]{4}-[0-9]{2}-[0-9]{2})$/.test(payload.tag)) return;
   event.waitUntil(self.registration.showNotification(payload.title, {

@@ -5,6 +5,7 @@ import { Dumbbell, LockKeyhole, ShieldCheck } from 'lucide-react';
 import { GymBrand } from './gym-brand';
 import { GoogleLogin } from './google-login';
 import { PasswordLogin } from './password-access';
+import { rememberWorkoutShare } from '@/lib/workout-share-link';
 import { lockOffline } from '@/lib/offline-store';
 
 export function useActivationLink() {
@@ -29,6 +30,9 @@ export function PublicLogin({ googleClientId }: { googleClientId?: string }) {
   useEffect(() => {
     // An unauthenticated response closes access to any previously cached profile.
     void lockOffline().catch(() => {});
+    rememberWorkoutShare();
+    window.addEventListener('hashchange',rememberWorkoutShare);
+    return ()=>window.removeEventListener('hashchange',rememberWorkoutShare);
   }, []);
 
   return <GymLogin googleClientId={googleClientId} activationToken={token} onDismiss={dismiss}/>;
@@ -67,7 +71,7 @@ export function GymLogin({ googleClientId, activationToken, onDismiss, chatgptEn
             </a>
           )}
           {activationToken && <button type="button" className="text-button" onClick={onDismiss}>Torna all’accesso</button>}
-          <div className="entry-note"><ShieldCheck size={17}/>Ogni iscritto vede soltanto le proprie schede.</div>
+          <div className="entry-note"><ShieldCheck size={17}/>Puoi scegliere quali schede condividere con un link.</div>
         </div>
       </div>
       <div className="entry-footer">IRON HOUSE GYM OSIMO<span>AREA ALLENAMENTO</span><a href="/privacy">Informativa privacy</a></div>

@@ -1,3 +1,4 @@
+import { sql } from 'drizzle-orm';
 import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey } from 'drizzle-orm/sqlite-core';
 export const gym = sqliteTable('gym', { id:text('id').primaryKey(), ownerAuthId:text('owner_auth_id').notNull(), machineCatalogVersion:integer('machine_catalog_version').notNull().default(0), createdAt:text('created_at').notNull() });
 export const members = sqliteTable('members', {
@@ -10,7 +11,7 @@ export const memberProfilePhotos = sqliteTable('member_profile_photos', {
 export const pushSubscriptions = sqliteTable('push_subscriptions', {
  endpoint:text('endpoint').primaryKey().notNull(), memberId:text('member_id').notNull().references(()=>members.id,{onDelete:'cascade'}),
  sessionHash:text('session_hash').notNull(), auth:text('auth').notNull(), key:text('p256dh').notNull(),
- morning:integer('morning').notNull(), evening:integer('evening').notNull(),
+ morning:integer('morning').notNull(), evening:integer('evening').notNull(), inviteRequests:integer('invite_requests').notNull().default(0),
  morningDate:text('morning_date'), eveningDate:text('evening_date'),
  lastAttempt:integer('last_attempt').notNull().default(0), lastTest:integer('last_test').notNull().default(0),
 },t=>[index('idx_push_member').on(t.memberId),index('idx_push_session').on(t.sessionHash)]);
@@ -61,3 +62,31 @@ export const gymOperations = sqliteTable('gym_operations', {
  resultJson: text('result_json').notNull(),
  httpStatus: integer('http_status').notNull(),
 }, t => [primaryKey({ columns: [t.memberId, t.operationId] })]);
+
+export const workoutShares = sqliteTable('workout_shares', {
+ id:text('id').primaryKey().notNull(), tokenHash:text('token_hash').notNull(),
+ workoutId:text('workout_id').notNull().references(()=>workouts.id,{onDelete:'cascade'}),
+ ownerId:text('owner_id').notNull().references(()=>members.id,{onDelete:'cascade'}),
+ title:text('title').notNull(), authorName:text('author_name').notNull(), snapshotJson:text('snapshot_json').notNull(),
+ createdAt:text('created_at').notNull(), revokedAt:text('revoked_at'),
+},t=>[
+ uniqueIndex('idx_workout_shares_token').on(t.tokenHash),
+ uniqueIndex('idx_workout_shares_active').on(t.workoutId).where(sql`${t.revokedAt} IS NULL`),
+]);
+
+export const workoutShareImports = sqliteTable('workout_share_imports', {
+ shareId:text('share_id').notNull().references(()=>workoutShares.id,{onDelete:'cascade'}),
+ memberId:text('member_id').notNull().references(()=>members.id,{onDelete:'cascade'}),
+ workoutId:text('workout_id').notNull().references(()=>workouts.id,{onDelete:'cascade'}),
+ createdAt:text('created_at').notNull(),
+},t=>[primaryKey({columns:[t.shareId,t.memberId]}), index('idx_workout_share_imports_workout').on(t.workoutId)]);
+
+export const workoutInviteRequests = sqliteTable('workout_invite_requests', {
+ id:text('id').primaryKey().notNull(), shareId:text('share_id').references(()=>workoutShares.id,{onDelete:'set null'}),
+ name:text('name').notNull(), email:text('email').notNull(), sharedTitle:text('shared_title').notNull(), sharedBy:text('shared_by').notNull(),
+ status:text('status').notNull().default('pending'), createdAt:text('created_at').notNull(),
+ handledAt:text('handled_at'), handledBy:text('handled_by').references(()=>members.id,{onDelete:'set null'}),
+},t=>[
+ uniqueIndex('idx_workout_invite_requests_pending_email').on(t.email).where(sql`${t.status} = 'pending'`),
+ index('idx_workout_invite_requests_status_date').on(t.status,t.createdAt),
+]);

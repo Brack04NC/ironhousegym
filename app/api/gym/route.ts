@@ -220,7 +220,10 @@ export async function POST(req:Request){try{
   });
  }
  if(action==='archive'){
-  const p=z.object({id:clean,archived:z.boolean()}).parse(body);await permittedWorkout(db,m,p.id,true);await db.prepare('UPDATE workouts SET archived=?,updated_at=?,version=version+1 WHERE id=?').bind(p.archived?1:0,now(),p.id).run();return reply({ok:true});
+  const p=z.object({id:clean,archived:z.boolean()}).parse(body);await permittedWorkout(db,m,p.id,true);const changedAt=now();
+  const updates=[db.prepare('UPDATE workouts SET archived=?,updated_at=?,version=version+1 WHERE id=?').bind(p.archived?1:0,changedAt,p.id)];
+  if(p.archived)updates.push(db.prepare("UPDATE workout_shares SET revoked_at=?,snapshot_json='[]' WHERE workout_id=? AND revoked_at IS NULL").bind(changedAt,p.id));
+  await db.batch(updates);return reply({ok:true});
  }
  if(action==='annotation'){
   const p=z.object({itemId:clean,weight:weight.nullable(),note:text}).parse(body),i=await first<{workout_id:string}>(db,'SELECT workout_id FROM workout_items WHERE id=?',p.itemId);if(!i)throw new Problem(404,'Esercizio non trovato.');

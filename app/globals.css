@@ -430,3 +430,4 @@
 @media (prefers-reduced-motion: reduce) {
   .training-countdown span { animation: none; }
 }
+.nav-invite-count { min-width: 1.5rem; border-radius: 999px; padding: 1px 5px; background: #d33b41; color: #fff; font-size: .75rem; text-align: center; }
