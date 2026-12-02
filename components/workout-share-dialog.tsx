@@ -6,7 +6,7 @@ import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, Dia
 import styles from './workout-share.module.css';
 
 type Props = {workoutId: string; title: string};
-type LinkState = {active: boolean; attribution: string; url?: string};
+type LinkState = {active: boolean; includeWeights: boolean; attribution: string; url?: string};
 
 export function WorkoutShareDialog({workoutId, title}: Props) {
   return <Dialog>
@@ -26,6 +26,7 @@ function ShareControls({workoutId}: {workoutId: string}) {
   const [attempt, setAttempt] = useState(0);
   const [busy, setBusy] = useState(false);
   const [confirm, setConfirm] = useState<'create' | 'revoke'>();
+  const [includeWeights, setIncludeWeights] = useState(false);
   const [error, setError] = useState('');
   const [notice, setNotice] = useState('');
   const urlInput = useRef<HTMLInputElement>(null);
@@ -67,12 +68,15 @@ function ShareControls({workoutId}: {workoutId: string}) {
     setNotice('');
     try {
       const response = await fetch('/api/workout-shares', {
-        method: 'POST', headers: {'Content-Type': 'application/json'}, body: JSON.stringify({action, workoutId}),
+        method: 'POST',
+        headers: {'Content-Type': 'application/json'},
+        body: JSON.stringify(action === 'create' ? {action, workoutId, includeWeights} : {action, workoutId}),
       });
-      const body = await response.json() as {active: boolean; url?: string; attribution?: string; error?: string};
+      const body = await response.json() as Omit<LinkState, 'attribution'> & {attribution?: string; error?: string};
       if (response.ok) {
         focusAfterAction.current = 'primary';
         setLink({...body, attribution: body.attribution ?? link.attribution});
+        setIncludeWeights(false);
         setNotice(action === 'revoke' ? 'Link revocato.' : 'Link pronto. Copialo o condividilo prima di chiudere.');
       } else {
         setError(body.error || 'Impossibile aggiornare il link.');
@@ -112,10 +116,15 @@ function ShareControls({workoutId}: {workoutId: string}) {
   return <div className={styles.dialogBody}>
     {link ? <>
       <div className={styles.disclosure}>
-        <p>Chiunque abbia il link potrà leggere il programma, i carichi prescritti e il nome pubblicato{link.attribution ? <> (<strong>{link.attribution}</strong>)</> : ''}.</p>
+        <p>Chiunque abbia il link potrà leggere il programma e il nome pubblicato{link.attribution ? <> (<strong>{link.attribution}</strong>)</> : ''}.</p>
         <p>Note personali, registrazioni ed email restano privati. Per pubblicare modifiche successive, sostituisci il link.</p>
       </div>
       <p className={styles.linkState}>{link.active ? 'Link attivo' : 'Nessun link attivo'}</p>
+      {link.active && <p className={styles.help}>{link.includeWeights ? 'Il link include i carichi della scheda.' : 'I carichi della scheda sono esclusi dal link.'}</p>}
+      {(!link.active || confirm === 'create') && <label className="check-field">
+        <input type="checkbox" checked={includeWeights} disabled={busy} onChange={event => setIncludeWeights(event.currentTarget.checked)}/>
+        <span>Includi i carichi della scheda</span>
+      </label>}
       {link.url && <div className={styles.form}>
         <label className="field"><span>Link pubblico</span><input ref={urlInput} value={link.url} readOnly onFocus={event => event.currentTarget.select()}/></label>
         <div className={styles.buttonRow}>
@@ -133,7 +142,7 @@ function ShareControls({workoutId}: {workoutId: string}) {
             <button type="button" className="btn btn-primary" disabled={busy} onClick={() => void change(confirm)}>{busy ? 'Attendi…' : confirm === 'revoke' ? 'Conferma revoca' : 'Conferma sostituzione'}</button>
           </div>
         </div> : <div className={styles.buttonRow}>
-          <button ref={replaceAction} type="button" className="btn btn-outline" onClick={() => {setError(''); setNotice(''); setConfirm('create');}}>Sostituisci link</button>
+          <button ref={replaceAction} type="button" className="btn btn-outline" onClick={() => {setError(''); setNotice(''); setIncludeWeights(false); setConfirm('create');}}>Sostituisci link</button>
           <button ref={revokeAction} type="button" className="btn btn-quiet" onClick={() => {setError(''); setNotice(''); setConfirm('revoke');}}>Revoca link</button>
         </div>}
       </> : <button ref={primaryAction} type="button" className="btn btn-primary" disabled={busy} onClick={() => void change('create')}><Link2 size={17} aria-hidden="true"/>{busy ? 'Creazione…' : 'Crea link pubblico'}</button>}

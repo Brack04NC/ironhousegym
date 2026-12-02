@@ -14,10 +14,11 @@ type Props = {
   googleClientId?: string;
   onOpenPassword: () => void;
   onPhotoChange: (hasPhoto: boolean) => void;
+  workoutImport: ReactNode;
   localCopy: ReactNode;
 };
 
-export function MemberSettings({member,offline,provider,googleClientId,onOpenPassword,onPhotoChange,localCopy}: Props) {
+export function MemberSettings({member,offline,provider,googleClientId,onOpenPassword,onPhotoChange,workoutImport,localCopy}: Props) {
   return <div className="settings-grid">
     <section className="panel settings-card" aria-labelledby="access-settings">
       <h2 id="access-settings"><LockKeyhole size={19} aria-hidden="true"/>Accesso e password</h2>
@@ -39,6 +40,7 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
         : <dl><dt>Tipo di abbonamento</dt><dd>{member.subscription_type || 'Non indicato'}</dd></dl>}
     </section>
     <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
+    {workoutImport}
     {localCopy}
   </div>;
 }

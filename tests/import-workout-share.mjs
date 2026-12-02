@@ -30,14 +30,16 @@ const {build} = await import(pathToFileURL(resolve('node_modules/.pnpm', esbuild
 const {outputFiles} = await build({
   stdin: {contents: `
     export {POST} from './app/api/workout-shares/[token]/save/route.ts';
-    export {createWorkoutShare} from './lib/workout-shares.ts';
+    export {GET as readPublicShare} from './app/api/workout-shares/[token]/route.ts';
+    export {GET as readShareStatus, POST as changeShare} from './app/api/workout-shares/route.ts';
   `, resolveDir: process.cwd()}, bundle: true, write: false, format: 'esm', platform: 'node',
   plugins: [{name: 'test-env', setup(plugin) {
     plugin.onResolve({filter: /^cloudflare:workers$/}, () => ({path: 'env', namespace: 'test'}));
     plugin.onLoad({filter: /.*/, namespace: 'test'}, () => ({contents: 'export const env=globalThis.importTestEnv'}));
   }}],
 });
-const {POST, createWorkoutShare} = await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'));
+const {POST, readPublicShare, readShareStatus, changeShare} =
+  await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].text).toString('base64'));
 for (const id of ['author','first','second']) {
   db.prepare('INSERT INTO members(id,auth_id,name,email,created_at) VALUES (?,?,?,?,CURRENT_TIMESTAMP)').run(id,id,id,id+'@example.test');
 }
@@ -53,9 +55,37 @@ db.exec(`
     ('b','source','private',1,3,'12',NULL,'','',NULL),('c','source','private',2,1,'4',8,'','',NULL),
     ('d','source','machine',3,2,'6',30,'','','press');
 `);
-const author = {id:'author', name:'Autore', role:'user', username:null};
-const token = await createWorkoutShare(author,'source');
 const origin = 'https://gym.test';
+const authorHeaders = {'oai-authenticated-user-id':'author','oai-authenticated-user-email':'author@example.test'};
+async function createLink(options = {}) {
+  const request = new Request(origin+'/api/workout-shares',{
+    method:'POST', headers:{...authorHeaders,origin,'Content-Type':'application/json'},
+    body:JSON.stringify({action:'create',workoutId:'source',...options}),
+  });
+  return changeShare(request);
+}
+async function linkStatus() {
+  return readShareStatus(new Request(origin+'/api/workout-shares?workoutId=source',{headers:authorHeaders}));
+}
+async function publicWeights(tokenValue) {
+  const req = new Request(origin+'/api/workout-shares/'+tokenValue);
+  const response = await readPublicShare(req,{params:Promise.resolve({token:tokenValue})});
+  assert.equal(response.status,200);
+  return (await response.json()).workout.items.map(row => row.weight);
+}
+assert.equal((await createLink({includeWeights:'true'})).status,400);
+const created = await createLink();
+assert.equal(created.status,201);
+const defaultLink = await created.json();
+assert.equal(defaultLink.includeWeights,false);
+assert.equal((await (await linkStatus()).json()).includeWeights,false);
+const token = defaultLink.url.split('/').at(-1);
+assert.deepEqual(await publicWeights(token),[null,null,null,null]);
+const stored = db.prepare("SELECT snapshot_json FROM workout_shares WHERE revoked_at IS NULL").get();
+assert.ok(JSON.parse(stored.snapshot_json).every(row => row.weight === null));
+// A snapshot persisted before opt-in could contain weights. Hide them from both paths.
+db.exec("UPDATE workout_shares SET snapshot_json=json_set(snapshot_json,'$[0].weight',24) WHERE revoked_at IS NULL");
+assert.deepEqual(await publicWeights(token),[null,null,null,null]);
 function post(member, tokenValue=token, requestOrigin=origin) {
   const headers = {origin:requestOrigin};
   if (member) Object.assign(headers,{'oai-authenticated-user-id':member,'oai-authenticated-user-email':member+'@example.test'});
@@ -77,7 +107,7 @@ assert.equal(copied.length,4);
 assert.equal(copied[0].exercise_id,'shared');
 assert.equal(copied[0].sets,2);
 assert.equal(copied[0].reps,'8–10');
-assert.equal(copied[0].target_weight,24);
+assert.equal(copied[0].target_weight,null);
 assert.equal(copied[0].description,'');
 assert.equal(copied[0].notes,'');
 assert.equal(copied[1].owner_id,'first');
@@ -98,11 +128,18 @@ assert.equal(other[3].machine_id,null);
 assert.equal(other[3].owner_id,'second');
 assert.equal(other[3].exercise_id,'old-press');
 db.prepare('UPDATE workouts SET title=? WHERE id=?').run('🐯'.repeat(50),'source');
-const fresh = await createWorkoutShare(author,'source');
+const replaced = await createLink({includeWeights:true});
+assert.equal(replaced.status,201);
+const replacement = await replaced.json();
+assert.equal(replacement.includeWeights,true);
+assert.equal((await (await linkStatus()).json()).includeWeights,true);
+const fresh = replacement.url.split('/').at(-1);
+assert.deepEqual(await publicWeights(fresh),[24,null,8,30]);
 assert.equal((await post('first')).status,404);
 const long = await (await post('first',fresh)).json();
 assert.ok(long.title.length <= 100 && long.title.isWellFormed());
 assert.equal(items(long.workoutId)[1].exercise_id,copied[1].exercise_id);
+assert.deepEqual(items(long.workoutId).map(row => row.target_weight),[24,null,8,30]);
 const count = () => db.prepare('SELECT COUNT(*) AS n FROM workouts').get().n;
 const before = count();
 db.exec("CREATE TEMP TRIGGER fail_copy BEFORE INSERT ON workout_items BEGIN SELECT RAISE(ABORT,'simulated write failure'); END");
@@ -114,4 +151,4 @@ assert.equal((await post('second',fresh)).status,404);
 assert.equal(count(),before,'revocation between reading the snapshot and committing creates no workout');
 assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 db.close();
-console.log('OK: import personale atomico, replay concorrente, isolamento, prescrizioni e revoca.');
+console.log('OK: import personale atomico, replay concorrente, isolamento, consenso ai carichi e revoca.');

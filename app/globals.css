@@ -242,6 +242,8 @@
 .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 
 .workout-launch { min-height: 48px; margin-bottom: 16px; }
+.workout-variant-launch { min-height: 48px; margin: 0 0 16px 8px; }
+.workout-variant-badge { color: #b7b7be; font-weight: 600; margin-bottom: 6px; }
 .workout-time-history { margin-top: 24px; }
 .workout-time-history li > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .workout-time-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }

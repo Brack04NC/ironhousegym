@@ -9,6 +9,7 @@ import {AuthError,requireGymIdentity,requireSameOrigin,type GymIdentity} from '@
 import {readLimitedJson} from '@/lib/auth-request';
 import {saveGymOperation} from '@/lib/gym-operation';
 import {workoutLapEntryId,workoutTimeNameLimit} from '@/lib/workout-session';
+import {workoutVariantSourceTitle} from '@/lib/workout-variant-title';
 export const dynamic='force-dynamic';
 class Problem extends Error{constructor(public status:number,message:string){super(message);}}
 const now=()=>new Date().toISOString(),id=()=>crypto.randomUUID();
@@ -47,16 +48,25 @@ export async function GET(req:Request){try{
  const who=await requireGymIdentity(req.headers),db=database();const initialized=!!await first(db,'SELECT id FROM gym WHERE id=?','main');
  const base={initialized,identity:{name:who.name,email:who.email},members:[],exercises:[],workouts:[],items:[],annotations:[],entries:[],adminWorkouts:[],machines:[],machineSettings:[]};
  if(!initialized)return reply(base);
- const m=await current(db,who),selected=new URL(req.url).searchParams.get('member')||m.id;if(selected!==m.id)admin(m);
+ const m=await current(db,who),selected=new URL(req.url).searchParams.get('member')||m.id;
+ const ownData=selected===m.id;
+ if(!ownData)admin(m);
  await ensureMachineCatalog(db);
  const target=await first<Member>(db,'SELECT '+publicMemberFields+' FROM members WHERE id=?',selected);if(!target)throw new Problem(404,'Iscritto non trovato.');
- const results=await db.batch([
+ const workoutItemFields=ownData?'i.*':`i.id,i.workout_id,i.exercise_id,i.machine_id,i.machine_name,i.position,
+  i.sets,i.reps,CASE WHEN w.official=1 THEN i.target_weight END AS target_weight,i.notes,i.description`;
+ const entryFields=ownData?'*':`id,member_id,kind,duration,distance,speed,exercise_id,workout_id,workout_item_id,
+  series_number,0 AS weight,reps,sets,'' AS note,performed_at,created_at`;
+ const entryScope=ownData?'':" AND kind IN ('stretch','contraction','cardio','timed_set')";
+ const [exercises,workouts,items,entries,annotations,machineSettings]=await db.batch([
   db.prepare('SELECT * FROM exercises WHERE owner_id IS NULL OR owner_id=? ORDER BY name').bind(selected),
   db.prepare('SELECT * FROM workouts WHERE member_id=? ORDER BY archived,updated_at DESC').bind(selected),
-  db.prepare('SELECT i.* FROM workout_items i JOIN workouts w ON w.id=i.workout_id WHERE w.member_id=? ORDER BY i.position').bind(selected),
-  db.prepare('SELECT * FROM annotations WHERE member_id=?').bind(selected),
-  db.prepare('SELECT * FROM entries WHERE member_id=? ORDER BY performed_at DESC,created_at DESC').bind(selected),
-  db.prepare('SELECT * FROM machine_settings WHERE member_id=?').bind(selected),
+  db.prepare(`SELECT ${workoutItemFields} FROM workout_items i JOIN workouts w ON w.id=i.workout_id WHERE w.member_id=? ORDER BY i.position`).bind(selected),
+  db.prepare(`SELECT ${entryFields} FROM entries WHERE member_id=?${entryScope} ORDER BY performed_at DESC,created_at DESC`).bind(selected),
+  ...(ownData?[
+   db.prepare('SELECT * FROM annotations WHERE member_id=?').bind(selected),
+   db.prepare('SELECT * FROM machine_settings WHERE member_id=?').bind(selected),
+  ]:[]),
  ]);
  const ms=m.role==='admin'?await rows(db,`SELECT m.id,m.name,m.email,m.role,m.status,m.created_at,m.subscription_type,
   (SELECT COUNT(*) FROM workouts w WHERE w.member_id=m.id AND w.official=1 AND w.archived=0) workout_count,
@@ -70,7 +80,7 @@ export async function GET(req:Request){try{
    ORDER BY i.created_at DESC,i.rowid DESC LIMIT 1) last_invitation_status
   FROM members m ORDER BY m.created_at DESC`):[];
  const all=m.role==='admin'?await rows(db,'SELECT w.*,m.name member_name FROM workouts w JOIN members m ON m.id=w.member_id WHERE w.official=1 ORDER BY w.archived,w.updated_at DESC'):[];
- return reply({...base,member:m,selectedMember:target,members:ms,machines:(await rows<MachineRow>(db,'SELECT * FROM machines ORDER BY name')).map(machineFromRow),exercises:results[0].results,workouts:results[1].results,items:results[2].results,annotations:results[3].results,entries:results[4].results,machineSettings:(results[5].results as (Omit<MachineSettings,'fields'>&{fields_json:string})[]).map(s=>({...s,fields:JSON.parse(s.fields_json)})),adminWorkouts:all});
+ return reply({...base,member:m,selectedMember:target,members:ms,machines:(await rows<MachineRow>(db,'SELECT * FROM machines ORDER BY name')).map(machineFromRow),exercises:exercises.results,workouts:workouts.results,items:items.results,annotations:annotations?.results??[],entries:entries.results,machineSettings:((machineSettings?.results??[]) as (Omit<MachineSettings,'fields'>&{fields_json:string})[]).map(s=>({...s,fields:JSON.parse(s.fields_json)})),adminWorkouts:all});
 }catch(e){return failure(e);}}
 export async function POST(req:Request){try{
  const origin=req.headers.get('origin');if(origin&&origin!==new URL(req.url).origin)throw new Problem(403,'Origine della richiesta non consentita.');
@@ -190,10 +200,22 @@ export async function POST(req:Request){try{
   return reply({ok:true,id:eid},p.id?200:201);
  }
  if(action==='workout'){
-  const p=z.object({id:clean.optional(),version:z.number().int().optional(),memberId:clean,official:z.boolean(),title:clean.min(2).max(100),description:text.default(''),items:z.array(z.object({id:clean.optional(),exerciseId:clean,machineId:clean.min(1).nullable().optional(),sets:z.number().int().min(1).max(100),reps:clean.min(1).max(40),weight:weight.nullable(),notes:text.default(''),description:text.default('')})).min(1,'Aggiungi almeno un esercizio.').max(60)}).parse(body);
+  const p=z.object({id:clean.optional(),version:z.number().int().optional(),memberId:clean,official:z.boolean(),title:clean.min(2).max(100),description:text.default(''),
+   variantOfWorkoutId:clean.min(1).max(100).optional(),useDefaultVariantTitle:z.boolean().optional(),
+   items:z.array(z.object({id:clean.optional(),exerciseId:clean,machineId:clean.min(1).nullable().optional(),sets:z.number().int().min(1).max(100),reps:clean.min(1).max(40),weight:weight.nullable(),notes:text.default(''),description:text.default('')})).min(1,'Aggiungi almeno un esercizio.').max(60)}).parse(body);
   if(p.official)admin(m);if(!p.official&&p.memberId!==m.id)throw new Problem(403,'Le schede personali possono essere create solo per te.');
+  if(p.variantOfWorkoutId&&(p.id||p.official||p.version!==undefined||!operationId)){
+   throw new Problem(400,'Una variante deve essere una nuova scheda personale con un identificativo di operazione.');
+  }
+  if(p.useDefaultVariantTitle&&!p.variantOfWorkoutId)throw new Problem(400,'Seleziona la scheda ufficiale di origine.');
   return await saveGymOperation(db,m.id,operationId,'workout',p,async commit=>{
-   if(!await first(db,'SELECT id FROM members WHERE id=?',p.memberId))throw new Problem(404,'Iscritto non trovato.');
+   const recipient=await first<{status:string}>(db,'SELECT status FROM members WHERE id=?',p.memberId);
+   if(!recipient)throw new Problem(404,'Iscritto non trovato.');
+   if(p.official&&!p.id&&recipient.status!=='active')throw new Problem(409,'Seleziona un iscritto attivo.');
+   const variantSource=p.variantOfWorkoutId
+    ? await first<{title:string}>(db,'SELECT title FROM workouts WHERE id=? AND member_id=? AND official=1 AND archived=0',p.variantOfWorkoutId,m.id)
+    : null;
+   if(p.variantOfWorkoutId&&!variantSource)throw new Problem(404,'Scheda ufficiale attiva non disponibile.');
    let version=1;if(p.id){const w=await permittedWorkout(db,m,p.id,true);if(w.member_id!==p.memberId||Boolean(w.official)!==p.official)throw new Problem(400,'Non è possibile cambiare proprietario o tipo di una scheda.');if(w.archived)throw new Problem(400,'Ripristina la scheda prima di modificarla.');if(p.version!==w.version)throw new Problem(409,'La scheda è stata aggiornata. Ricarica prima di modificarla.');version=w.version+1;}
    const allowed=await rows<Exercise>(db,'SELECT * FROM exercises WHERE (owner_id IS NULL OR owner_id=?) AND (archived=0 OR id IN (SELECT exercise_id FROM workout_items WHERE workout_id=?))',p.memberId,p.id||''),set=new Set(allowed.map(e=>e.id)),exerciseMap=new Map(allowed.map(e=>[e.id,e]));if(p.items.some(i=>!set.has(i.exerciseId)))throw new Problem(400,'Uno degli esercizi non è disponibile per questo iscritto.');
    const wid=p.id||operationId||id(),date=now(),mutationId=id(),old=p.id?await rows<{id:string;exercise_id:string;machine_id:string|null;machine_name:string}>(db,'SELECT id,exercise_id,machine_id,machine_name FROM workout_items WHERE workout_id=?',wid):[],oldMap=new Map(old.map(x=>[x.id,x.exercise_id]));
@@ -209,7 +231,23 @@ export async function POST(req:Request){try{
    });
    const statements:D1PreparedStatement[]=[];
    if(p.id)statements.push(db.prepare('UPDATE workouts SET title=?,description=?,version=?,updated_at=?,mutation_id=? WHERE id=? AND version=?').bind(p.title,p.description,version,date,mutationId,wid,p.version!));
-   else statements.push(db.prepare('INSERT INTO workouts (id,member_id,creator_id,title,description,official,archived,version,created_at,updated_at,mutation_id) VALUES (?,?,?,?,?,?,0,1,?,?,?) ON CONFLICT(id) DO NOTHING').bind(wid,p.memberId,m.id,p.title,p.description,p.official?1:0,date,date,mutationId));
+   else if(variantSource)statements.push(db.prepare(`
+    INSERT INTO workouts (id,member_id,creator_id,title,description,official,archived,version,created_at,updated_at,mutation_id,variant_of_workout_id,variant_number)
+    SELECT ?,source.member_id,?,
+      CASE WHEN ? THEN printf('Variante %d - %s',ordinal.number,?) ELSE ? END,
+      ?,0,0,1,?,?,?,source.id,ordinal.number
+    FROM workouts source
+    JOIN members athlete ON athlete.id=source.member_id AND athlete.status='active'
+    JOIN (SELECT COALESCE(MAX(variant_number),0)+1 AS number FROM workouts WHERE variant_of_workout_id=?) ordinal
+    WHERE source.id=? AND source.member_id=? AND source.official=1 AND source.archived=0
+    ON CONFLICT(id) DO NOTHING
+   `).bind(wid,m.id,p.useDefaultVariantTitle?1:0,workoutVariantSourceTitle(variantSource.title),p.title,p.description,date,date,mutationId,
+    p.variantOfWorkoutId,p.variantOfWorkoutId,m.id));
+   else statements.push(db.prepare(`
+    INSERT INTO workouts (id,member_id,creator_id,title,description,official,archived,version,created_at,updated_at,mutation_id)
+    SELECT ?,recipient.id,?,?,?,?,0,1,?,?,? FROM members recipient
+    WHERE recipient.id=? AND (recipient.status='active' OR ?=0) ON CONFLICT(id) DO NOTHING
+   `).bind(wid,m.id,p.title,p.description,p.official?1:0,date,date,mutationId,p.memberId,p.official?1:0));
    for(const o of old)if(!p.items.some(i=>i.id===o.id))statements.push(db.prepare('DELETE FROM workout_items WHERE id=? AND EXISTS (SELECT id FROM workouts WHERE id=? AND version=? AND updated_at=? AND mutation_id=?)').bind(o.id,wid,version,date,mutationId));
    const itemIds=itemsWithMachines.map(i=>i.id||id());
    itemsWithMachines.forEach((i,index)=>{
@@ -257,7 +295,7 @@ export async function POST(req:Request){try{
     return commit([insert],{ok:true,id:entryId},201,{entryId});
    }else if(p.workoutId){const w=await permittedWorkout(db,m,p.workoutId);if(w.member_id!==m.id||w.archived)throw new Problem(403,'Seleziona una tua scheda attiva.');if(!await first(db,'SELECT id FROM workout_items WHERE workout_id=? AND exercise_id=?',p.workoutId,p.exerciseId))throw new Problem(400,'L’esercizio non appartiene alla scheda.');}
    const entryId=id();
-   const statements=[db.prepare('INSERT INTO entries (id,member_id,exercise_id,workout_id,weight,reps,sets,note,performed_at,created_at,kind,duration,distance,speed) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(entryId,m.id,p.exerciseId,p.workoutId,p.weight,p.reps,p.sets,p.note,p.date,now(),p.kind,p.kind==='weight'?null:p.duration!,p.kind==='cardio'?p.distance??null:null,p.kind==='cardio'?p.speed??null:null)];
+   const statements=[db.prepare('INSERT INTO entries (id,member_id,exercise_id,workout_id,weight,reps,sets,note,performed_at,created_at,kind,duration,distance,speed,workout_item_id) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)').bind(entryId,m.id,p.exerciseId,p.workoutId,p.weight,p.reps,p.sets,p.note,p.date,now(),p.kind,p.kind==='weight'?null:p.duration!,p.kind==='cardio'?p.distance??null:null,p.kind==='cardio'?p.speed??null:null,p.kind==='weight'?p.itemId??null:null)];
    if(p.itemId&&p.kind==='weight'){if(!await first(db,'SELECT i.id FROM workout_items i JOIN workouts w ON w.id=i.workout_id WHERE i.id=? AND i.exercise_id=? AND w.id=? AND w.member_id=?',p.itemId,p.exerciseId,p.workoutId,m.id))throw new Problem(400,'Esercizio della scheda non valido.');statements.push(db.prepare('INSERT INTO annotations (member_id,item_id,weight,note,updated_at) VALUES (?,?,?,?,?) ON CONFLICT(member_id,item_id) DO UPDATE SET weight=excluded.weight,note=excluded.note,updated_at=excluded.updated_at').bind(m.id,p.itemId,p.weight,p.note,now()));}
    return commit(statements,{ok:true,id:entryId},201);
   });

@@ -127,7 +127,14 @@ try{
  await request(admin,{action:'machine-settings',memberId:al.member.id,machineId:rowing.id,version:1,fields:[]},403);
  await request(admin,{action:'machine',id:rowing.id,name:rowing.name,muscle:rowing.muscle,description:rowing.description,status:'available',settings:[{...template[0],value:'4'},template[1]]});
  al=await request(alice,null);assert.equal(al.machineSettings.find(s=>s.machine_id===rowing.id).fields.find(f=>f.id==='seat').value,'5');assert.equal(al.machines.find(m=>m.id===rowing.id).settings[0].value,'4');
- const adminTarget=await request(admin,null,200,al.member.id);assert.equal(adminTarget.machineSettings.find(s=>s.machine_id===rowing.id).fields.find(f=>f.id==='personal-mono').value,'yes');
+ const adminTarget=await request(admin,null,200,al.member.id);
+ assert.deepEqual(adminTarget.machineSettings,[]);
+ assert.deepEqual(adminTarget.annotations,[]);
+ assert.deepEqual(adminTarget.entries,[]);
+ assert.equal(adminTarget.items.find(i=>i.workout_id===created.id).target_weight,40);
+ assert.equal(adminTarget.items.find(i=>i.workout_id===personal.id).target_weight,null);
+ assert.equal(adminTarget.machines.find(m=>m.id===rowing.id).settings[0].value,'4');
+ assert.equal(adminTarget.members.find(m=>m.id===al.member.id).entry_count,al.entries.length);
  await request(alice,{action:'machine-settings',machineId:rowing.id,version:0,fields:[]},409);
  await request(alice,{action:'machine-settings',machineId:rowing.id,version:1,fields:[{...template[0],value:'abc'}]},400);
  await request(alice,{action:'machine-settings',machineId:rowing.id,version:1,fields:[{id:'personal-mono',label:'Mono',type:'boolean',value:'perhaps'}]},400);
@@ -168,8 +175,12 @@ try{
  await request(admin,{action:'exercise',name:'Catalogo unico',muscle:'Core',description:'Palestra',shared:true},201);
  await request(admin,{action:'exercise',name:'catalogo UNICO',muscle:'Core',description:' palestra ',shared:true},409);
  await request(admin,{action:'exercise',id:'bench',name:'Catalogo unico',muscle:'Core',description:'Palestra',shared:true},409);
- const cardioLog={action:'entry',kind:'cardio',exerciseId:'cardio-treadmill',workoutId:null,weight:0,reps:1,sets:1,note:'Velocità macchinario',date,duration:900,speed:8.5};
+ const cardioLog={action:'entry',kind:'cardio',exerciseId:'cardio-treadmill',workoutId:null,weight:77,reps:1,sets:1,note:'Velocità macchinario',date,duration:900,speed:8.5};
  await request(alice,cardioLog,201);al=await request(alice,null);assert.equal(al.entries.find(e=>e.note==='Velocità macchinario').speed,8.5);
+ const adminCardio=(await request(admin,null,200,al.member.id)).entries.find(e=>e.exercise_id===cardioLog.exerciseId);
+ assert.equal(adminCardio.speed,8.5);
+ assert.equal(adminCardio.weight,0);
+ assert.equal(adminCardio.note,'');
  await request(alice,{...cardioLog,speed:-1},400);
  await request(alice,{...cardioLog,kind:'weight',speed:8},400);
  await request(alice,{...cardioLog,speed:0},400);
@@ -215,6 +226,7 @@ try{
  ]);
  assert.deepEqual(registered,replayedEntry);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM entries WHERE note=?').get(queuedEntry.note).n,1);
+ assert.equal(db.prepare('SELECT workout_item_id FROM entries WHERE id=?').get(registered.id).workout_item_id,queuedEntry.itemId);
  await request(alice,{...queuedEntry,weight:80},409);
  const timed = {...queuedEntry,operationId:crypto.randomUUID(),kind:'timed_set',
    weight:0,reps:1,sets:1,note:'',seriesNumber:2,duration:12.4};
@@ -284,8 +296,66 @@ try{
  assert.equal(db.prepare('SELECT COUNT(*) n FROM entries WHERE id=?').get(registered.id).n,0);
  // Unrelated accounts may choose the same operation key for independent entries.
  await request(bob,{...queuedEntry,expectedMemberId:bo.member.id,workoutId:null,itemId:undefined},201);
+
+ const originalSheet=(await request(alice,null)).workouts.find(sheet=>sheet.id===w.id);
+ const variantRequest={...official,official:false,variantOfWorkoutId:w.id,useDefaultVariantTitle:true,
+   expectedMemberId:al.member.id,title:'Variante 1 - '+originalSheet.title,operationId:crypto.randomUUID(),
+   items:[{...official.items[0],weight:45,reps:'6–8'},{...official.items[0],exerciseId:'squat',weight:30}]};
+ await request(alice,{...variantRequest,operationId:undefined},400);
+ await request(alice,{...variantRequest,official:true},403);
+ await request(alice,{...variantRequest,variantOfWorkoutId:personal.id},404);
+ await request(bob,{...variantRequest,expectedMemberId:bo.member.id,memberId:bo.member.id},404);
+ await request(alice,{...variantRequest,items:[{...variantRequest.items[0],id:item.id}]},400);
+
+ // Each distinct create gets the next ordinal, and retrying an operation keeps the same sheet and item IDs.
+ const [variantA,variantB,variantReplay]=await Promise.all([
+   request(alice,variantRequest,201),
+   request(alice,{...variantRequest,operationId:crypto.randomUUID()},201),
+   request(alice,variantRequest,201),
+ ]);
+ assert.deepEqual(variantA,variantReplay);
+ const variantsState=await request(alice,null);
+ const variants=variantsState.workouts.filter(sheet=>sheet.variant_of_workout_id===w.id).sort((a,b)=>a.variant_number-b.variant_number);
+ assert.deepEqual(variants.map(sheet=>[sheet.variant_number,sheet.title,sheet.official]),[
+   [1,'Variante 1 - '+originalSheet.title,0],
+   [2,'Variante 2 - '+originalSheet.title,0],
+ ]);
+ assert.deepEqual(new Set(variants.map(sheet=>sheet.id)),new Set([variantA.id,variantB.id]));
+ assert.deepEqual(variantsState.items.filter(row=>row.workout_id===variantA.id)
+   .map(row=>[row.id,row.exercise_id,row.position,row.target_weight]),[
+   [variantA.itemIds[0],'bench',0,45],[variantA.itemIds[1],'squat',1,30],
+ ]);
+ assert.deepEqual(variantsState.workouts.find(sheet=>sheet.id===w.id),originalSheet);
+ assert.equal(variantsState.annotations.some(annotation=>variantA.itemIds.includes(annotation.item_id)),false);
+ assert.equal(variantsState.entries.some(entry=>entry.workout_id===variantA.id),false);
+
+ const variantEdit={...variantRequest,id:variantA.id,version:variantA.version,variantOfWorkoutId:undefined,
+   useDefaultVariantTitle:undefined,title:'Variante rinominata',operationId:crypto.randomUUID(),
+   items:variantRequest.items.map((row,index)=>({...row,id:variantA.itemIds[index]})).reverse()};
+ await request(alice,{...variantEdit,variantOfWorkoutId:w.id},400);
+ await request(alice,variantEdit);
+ const editedVariant=(await request(alice,null)).workouts.find(sheet=>sheet.id===variantA.id);
+ assert.equal(editedVariant.variant_of_workout_id,w.id);
+ assert.equal(editedVariant.title,'Variante rinominata');
+ await request(alice,{action:'archive',id:variantA.id,archived:true});
+ const thirdRequest={...variantRequest,operationId:crypto.randomUUID(),title:'Titolo a scelta',useDefaultVariantTitle:false};
+ const third=await request(alice,thirdRequest,201);
+ const thirdSheet=(await request(alice,null)).workouts.find(sheet=>sheet.id===third.id);
+ assert.equal(thirdSheet.variant_number,3);
+ assert.equal(thirdSheet.title,'Titolo a scelta');
+
+ const archiveRace={...variantRequest,operationId:crypto.randomUUID()};
+ binding.batch=statements=>{
+   db.prepare('UPDATE workouts SET archived=1 WHERE id=?').run(w.id);
+   return originalBatch(statements);
+ };
+ try{await request(alice,archiveRace,409);}finally{binding.batch=originalBatch;}
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM workouts WHERE id=?').get(archiveRace.operationId).n,0);
+ await request(alice,archiveRace,404);
+ assert.deepEqual(await request(alice,variantRequest,201),variantA);
+
  await request(admin,{action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'suspended'});await request(bob,null,403);await request(bob,{action:'exercise',name:'Tentativo',muscle:'Core'},403);
  await request(admin,{action:'member',id:a.member.id,name:'Admin',email:admin.email,role:'user',status:'active'},400);
  await request(admin,{action:'exercise',name:'Origine esterna',muscle:'Core'},403,'',{Origin:'https://attacker.test'});
- console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente']}));
+ console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));
 }finally{db.close();await rm(compiled,{force:true});}

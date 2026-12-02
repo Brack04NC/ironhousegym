@@ -7,7 +7,7 @@ const packages = await readdir('node_modules/.pnpm');
 const folder = packages.find(name => name.startsWith('esbuild@'));
 const {build} = await import(pathToFileURL(resolve('node_modules/.pnpm', folder, 'node_modules/esbuild/lib/main.js')).href);
 const compiled = await build({entryPoints: ['lib/offline-model.ts'], bundle: true, write: false, format: 'esm', platform: 'node'});
-const {acknowledge, deviceState, personalSnapshot, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
+const {acknowledge, deviceState, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
   await import('data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].text).toString('base64'));
 
 const owner = 'athlete';
@@ -56,6 +56,33 @@ later.body.items[0].id = 'device-first-0';
 const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later,log]});
 
 {
+  const provenance = {variant_of_workout_id: official.id, variant_number: 2};
+  const variant = {...saved, ...provenance};
+  const variantSnapshot = personalSnapshot({...snapshot, workouts:[variant]});
+  const edit = draft('variant-edit','Variante rinominata',variant.version);
+  assert.equal(variantSnapshot.workouts[0].variant_of_workout_id,provenance.variant_of_workout_id);
+  assert.equal(variantSnapshot.workouts[0].variant_number,provenance.variant_number);
+  validateOwnership(variantSnapshot,mutationSchema.parse(edit.body));
+  assert.equal(mutationSchema.safeParse({...edit.body,id:undefined,variantOfWorkoutId:official.id}).success,false,
+    'variant creation must stay online');
+
+  const local = {ownerId:owner,snapshot:variantSnapshot,queue:[edit]};
+  const optimistic = deviceState(local).data.workouts[0];
+  assert.equal(optimistic.title,'Variante rinominata');
+  assert.equal(optimistic.variant_of_workout_id,provenance.variant_of_workout_id);
+  assert.equal(optimistic.variant_number,provenance.variant_number);
+  acknowledge(local,edit,{id:variant.id,version:variant.version+1,itemIds:['variant-item']});
+  assert.deepEqual(local.snapshot.workouts[0],optimistic,'sync retains the variant badge and source');
+
+  const conflict = draft('variant-conflict','Una copia locale',variant.version);
+  conflict.error = {status:409,message:'Versione cambiata'};
+  local.queue = [conflict];
+  const {workouts} = resolveIssue(local,conflict.operationId,'copy').data;
+  assert.equal(workouts.find(w=>w.id===variant.id).variant_of_workout_id,official.id);
+  assert.equal(workouts.find(w=>w.id!==variant.id).variant_of_workout_id,undefined);
+}
+
+{
   const assignedLog=structuredClone(log);
   assignedLog.body.workoutId='official';
   assignedLog.body.itemId='official-item';
@@ -71,12 +98,14 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   const view=deviceState(a).data;
   assert.equal(view.workouts[1].official,1);
   assert.equal(view.entries.length,OFFLINE_HISTORY_LIMIT+1,'pending entries remain visible beyond history limit');
+  assert.equal(view.entries[0].workout_item_id,'official-item');
   assert.equal(view.annotations.find(i=>i.item_id==='official-item').weight,21);
   const receipt={id:'server-log'};
   acknowledge(a,assignedLog,receipt);
   assert.equal(a.queue.length,0);
   assert.equal(a.snapshot.entries.length,OFFLINE_HISTORY_LIMIT);
   assert.equal(a.snapshot.entries[0].id,'server-log');
+  assert.equal(a.snapshot.entries[0].workout_item_id,'official-item');
   assert.equal(a.snapshot.annotations[0].weight,21);
   a.snapshot.annotations[0].note='Più recente';
   a.queue.push(assignedLog);

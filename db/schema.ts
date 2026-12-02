@@ -1,5 +1,6 @@
 import { sql } from 'drizzle-orm';
 import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey } from 'drizzle-orm/sqlite-core';
+import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
 export const gym = sqliteTable('gym', { id:text('id').primaryKey(), ownerAuthId:text('owner_auth_id').notNull(), machineCatalogVersion:integer('machine_catalog_version').notNull().default(0), createdAt:text('created_at').notNull() });
 export const members = sqliteTable('members', {
  id:text('id').primaryKey(), authId:text('auth_id'), googleSubject:text('google_subject'), name:text('name').notNull(), email:text('email').notNull(), role:text('role').notNull().default('user'), status:text('status').notNull().default('active'), subscriptionType:text('subscription_type'), createdAt:text('created_at').notNull(),
@@ -38,7 +39,9 @@ export const exercises = sqliteTable('exercises', {
 },t=>[uniqueIndex('idx_exercises_identity').on(t.identityKey),index('idx_exercises_owner').on(t.ownerId)]);
 export const workouts = sqliteTable('workouts', {
  id:text('id').primaryKey(), memberId:text('member_id').notNull().references(()=>members.id), creatorId:text('creator_id').notNull().references(()=>members.id), title:text('title').notNull(), description:text('description').notNull().default(''), official:integer('official').notNull().default(0), archived:integer('archived').notNull().default(0), version:integer('version').notNull().default(1), mutationId:text('mutation_id').notNull().default(''), createdAt:text('created_at').notNull(), updatedAt:text('updated_at').notNull(),
-},t=>[index('idx_workouts_member').on(t.memberId,t.archived)]);
+ variantOfWorkoutId:text('variant_of_workout_id').references(():AnySQLiteColumn=>workouts.id),
+ variantNumber:integer('variant_number'),
+},t=>[index('idx_workouts_member').on(t.memberId,t.archived),uniqueIndex('idx_workouts_variant').on(t.variantOfWorkoutId,t.variantNumber)]);
 export const workoutItems = sqliteTable('workout_items', {
  id:text('id').primaryKey(), workoutId:text('workout_id').notNull().references(()=>workouts.id), exerciseId:text('exercise_id').notNull().references(()=>exercises.id),machineId:text('machine_id').references(()=>machines.id,{onDelete:'set null'}),machineName:text('machine_name').notNull().default(''), position:integer('position').notNull(), sets:integer('sets').notNull(), reps:text('reps').notNull(), targetWeight:real('target_weight'), notes:text('notes').notNull().default(''), description:text('description').notNull().default(''),
 },t=>[index('idx_items_workout').on(t.workoutId,t.position),index('idx_items_exercise').on(t.exerciseId)]);
@@ -68,6 +71,7 @@ export const workoutShares = sqliteTable('workout_shares', {
  workoutId:text('workout_id').notNull().references(()=>workouts.id,{onDelete:'cascade'}),
  ownerId:text('owner_id').notNull().references(()=>members.id,{onDelete:'cascade'}),
  title:text('title').notNull(), authorName:text('author_name').notNull(), snapshotJson:text('snapshot_json').notNull(),
+ includeWeights:integer('include_weights').notNull().default(0),
  createdAt:text('created_at').notNull(), revokedAt:text('revoked_at'),
 },t=>[
  uniqueIndex('idx_workout_shares_token').on(t.tokenHash),

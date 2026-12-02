@@ -21,6 +21,8 @@ from urllib.request import ProxyHandler, build_opener
 from playwright.sync_api import expect, sync_playwright
 
 from ui_navigation import check_admin_mobile, check_navigation_and_notes
+from workout_csv_browser import check_workout_csv_import
+from workout_variants_browser import check_workout_variants
 
 ROOT = Path(__file__).resolve().parents[1]
 INITIAL_TITLE = "Scheda personale offline"
@@ -830,12 +832,25 @@ def check_workout_sharing(playwright, origin, passwords):
         login(author, 3, passwords[3])
         author.get_by_role("button", name=re.compile("Cronometro di prova")).click()
         author.get_by_role("button", name="Condividi scheda").click()
+        share_weights = author.get_by_role("checkbox", name="Includi i carichi della scheda")
+        expect(share_weights).not_to_be_checked()
         author.get_by_role("button", name="Crea link pubblico").click()
         link_field = author.get_by_label("Link pubblico", exact=True)
         expect(link_field).to_have_value(re.compile(r"/scheda/[A-Za-z0-9_-]{43}$"))
-        link = link_field.input_value()
+        private_link = link_field.input_value()
 
         guest = browser.new_page(viewport={"width": 390, "height": 700})
+        guest.goto(private_link)
+        expect(guest.get_by_role("heading", name="Cronometro di prova", exact=True)).to_be_visible()
+        expect(guest.get_by_text("40 kg", exact=True)).to_have_count(0)
+        author.get_by_role("button", name="Sostituisci link").click()
+        expect(share_weights).not_to_be_checked()
+        share_weights.check()
+        author.get_by_role("button", name="Conferma sostituzione").click()
+        expect(link_field).not_to_have_value(private_link)
+        expect(link_field).to_have_value(re.compile(r"/scheda/[A-Za-z0-9_-]{43}$"))
+        link = link_field.input_value()
+
         guest.goto(link)
         expect(guest.get_by_role("heading", name="Cronometro di prova", exact=True)).to_be_visible()
         expect(guest.get_by_text("40 kg", exact=True)).to_be_visible()
@@ -987,6 +1002,10 @@ def main():
                     print("OK: impostazioni notifiche, rifiuto del permesso, attivazione, prova e disattivazione")
                     check_workout_sharing(playwright, origin, passwords)
                     print("OK: condivisione della scheda, richiesta amministratore, ritorno dal login, copia e revoca")
+                    check_workout_variants(playwright, origin, passwords)
+                    print("OK: varianti, carichi iniziali, modifica offline e riservatezza")
+                    check_workout_csv_import(playwright, origin, passwords)
+                    print("OK: importazione CSV personale e ufficiale")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

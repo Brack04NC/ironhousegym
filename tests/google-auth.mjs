@@ -17,13 +17,15 @@ legacy.exec(`INSERT INTO gym (id,owner_auth_id,created_at) VALUES ('main','old-o
   INSERT INTO entries (id,member_id,exercise_id,workout_id,weight,reps,sets,performed_at,created_at) VALUES ('pr','old-member','bench','sheet',55,8,3,'2026-01-01','2026-01-01');`);
 const preservedQueries = [
   'SELECT id,auth_id,name,email,role,status,created_at FROM members',
-  'SELECT * FROM workouts',
+  'SELECT id,member_id,creator_id,title,description,official,archived,version,created_at,updated_at,mutation_id FROM workouts',
   'SELECT id,member_id,exercise_id,workout_id,weight,reps,sets,note,performed_at,created_at,kind,duration,distance,speed FROM entries',
 ];
 const preserved = preservedQueries.map(sql => legacy.prepare(sql).all());
 for (const file of migrations.filter(x => x >= '0007')) legacy.exec(await readFile('drizzle/' + file, 'utf8'));
 assert.deepEqual(preservedQueries.map(sql => legacy.prepare(sql).all()), preserved);
 assert.equal(legacy.prepare('SELECT google_subject FROM members').get().google_subject, null);
+assert.deepEqual({...legacy.prepare('SELECT variant_of_workout_id,variant_number FROM workouts').get()},
+  {variant_of_workout_id:null,variant_number:null});
 assert.equal(legacy.prepare('SELECT workout_item_id FROM entries').get().workout_item_id, null);
 assert.equal(legacy.prepare('SELECT series_number FROM entries').get().series_number, null);
 legacy.close();

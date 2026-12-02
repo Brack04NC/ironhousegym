@@ -13,6 +13,7 @@ const item = z.object({
 const workout = z.object({
   action: z.literal('workout'), id: z.string().optional(), memberId: z.string().min(1), official: z.literal(false),
   title, description, version: z.number().int().min(1).optional(), items: z.array(item).min(1).max(60),
+  variantOfWorkoutId: z.never().optional(), useDefaultVariantTitle: z.never().optional(),
 });
 const entry = z.object({
   action: z.literal('entry'), kind: z.enum(['weight','cardio','stretch','contraction','timed_set']),
@@ -52,8 +53,10 @@ export function personalSnapshot(data: GymData): GymData | null {
   if (!member || member.role !== 'user' || member.status !== 'active' || data.selectedMember?.id !== member.id) return null;
   const self = { id: member.id, name: member.name, email: '', role: member.role, status: member.status, created_at: '' };
   const workouts = data.workouts.filter(w => w.member_id === self.id && (!w.official || !w.archived)).map(
-    ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at }) =>
-      ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at }),
+    ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
+      variant_of_workout_id, variant_number }) =>
+      ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
+        variant_of_workout_id, variant_number }),
   );
   const ids = new Set(workouts.map(w => w.id));
   const items = data.items.filter(i => ids.has(i.workout_id));
@@ -97,7 +100,8 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
       id, member_id: data.member!.id, exercise_id: body.exerciseId, workout_id: body.workoutId,
       weight: body.weight, reps: body.reps, sets: body.sets, note: body.note, performed_at: body.date,
       created_at: op.createdAt, kind: body.kind, duration: body.duration, distance: body.distance, speed: body.speed,
-      ...(body.kind === 'timed_set' ? {workout_item_id: body.itemId, series_number: body.seriesNumber} : {}),
+      ...((body.kind === 'weight' || body.kind === 'timed_set') && body.itemId ? {workout_item_id: body.itemId} : {}),
+      ...(body.kind === 'timed_set' ? {series_number: body.seriesNumber} : {}),
     }, ...data.entries.filter(e => e.id !== id)];
     // A replayed receipt can refer to an entry outside the cached history.
     // Keep an authoritative annotation saved after this local operation.
@@ -118,6 +122,7 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
     id, member_id: body.memberId, creator_id: body.memberId, title: body.title, description: body.description,
     official: 0, archived: 0, version: receipt?.version ?? (body.version ?? 0) + 1,
     created_at: previous?.created_at || op.createdAt, updated_at: op.createdAt,
+    variant_of_workout_id: previous?.variant_of_workout_id, variant_number: previous?.variant_number,
   };
   data.workouts = [w, ...data.workouts.filter(other => other.id !== id)];
   const ids = receipt?.itemIds ?? itemIds(op);
