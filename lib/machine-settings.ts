@@ -1,11 +1,52 @@
 import type {MachineField} from './gym-types';
 
+export const personalMachineFieldLimit=24;
+
+export async function machineTemplateKey(fields:MachineField[]){
+ const encoded=new TextEncoder().encode(JSON.stringify(fields.map(f=>[f.id,f.label,f.type,f.value])));
+ const digest=await crypto.subtle.digest('SHA-256',encoded);
+ return Array.from(new Uint8Array(digest),byte=>byte.toString(16).padStart(2,'0')).join('');
+}
+
+const machineFieldName=(label:string)=>label.normalize('NFKC').toLocaleLowerCase('it-IT');
+const clip=(value:string,length:number)=>value.slice(0,length).replace(/[\uD800-\uDBFF]$/u,'');
+
 // Missing overrides inherit the trainer's default. An explicit empty value stays empty.
 export function mergeMachineSettings(template:MachineField[],saved:MachineField[]=[]):MachineField[]{
  const overrides=new Map(saved.map(f=>[f.id,f]));
- const standard=template.map(f=>({...f,value:overrides.has(f.id)?overrides.get(f.id)!.value:f.value}));
+ const retired=new Set<string>();
+ const standard=template.map(field=>{
+  const override=overrides.get(field.id);
+  if(!override)return field;
+  const merged={...field,value:override.value};
+  if(validFieldValue(merged))return merged;
+  retired.add(field.id);
+  return field;
+ });
  const ids=new Set(template.map(f=>f.id));
- const personal=saved.filter(f=>!ids.has(f.id)).map(f=>({...f,id:f.id.startsWith('personal-')?f.id:'personal-'+f.id}));
+ const labels=new Set(template.map(f=>machineFieldName(f.label)));
+ const existing=saved.filter(f=>f.id.startsWith('personal-')&&!ids.has(f.id));
+ const previous=saved.filter(f=>(!ids.has(f.id)&&!f.id.startsWith('personal-'))||retired.has(f.id));
+ for(const field of existing)ids.add(field.id);
+ const personal=[...existing,...previous].map(field=>{
+  let id=field.id;
+  if(!field.id.startsWith('personal-')||retired.has(field.id)){
+   const base='personal-'+field.id;
+   id=clip(base,100);
+   for(let index=2;ids.has(id);index++){
+    const suffix='-'+index;
+    id=clip(base,100-suffix.length)+suffix;
+   }
+  }
+  ids.add(id);
+  let label=field.label;
+  for(let index=1;labels.has(machineFieldName(label));index++){
+   const suffix=index===1?' (precedente)':' (precedente '+index+')';
+   label=clip(field.label,60-suffix.length)+suffix;
+  }
+  labels.add(machineFieldName(label));
+  return {...field,id,label};
+ });
  return [...standard,...personal];
 }
 export function defaultMachineFields(name:string):MachineField[]{

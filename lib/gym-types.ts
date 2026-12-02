@@ -10,9 +10,26 @@ export type Member={id:string;name:string;email:string;role:'admin'|'user';statu
 export type Exercise={equipment?:'free'|'machine';archived?:number;id:string;owner_id:string|null;name:string;muscle:string;description:string};
 export type Workout={id:string;member_id:string;creator_id:string;title:string;description:string;official:number;archived:number;version:number;created_at:string;updated_at:string;member_name?:string;variant_of_workout_id?:string|null;variant_number?:number|null};
 export type WorkoutItem={machine_id?:string|null;machine_name?:string;id:string;workout_id:string;exercise_id:string;position:number;sets:number;reps:string;target_weight:number|null;notes:string;description:string};
-export type Annotation={member_id:string;item_id:string;weight:number|null;note:string;updated_at:string};
+export type Annotation={member_id:string;item_id:string;weight:number|null;note:string;updated_at:string;revision?:string|null;source_entry_id?:string|null;weight_updated_at?:string|null};
 export type Entry={speed?:number|null;kind?:string;duration?:number|null;distance?:number|null;id:string;member_id:string;exercise_id:string;workout_id:string|null;weight:number;reps:number;sets:number;workout_item_id?:string|null;series_number?:number|null;note:string;performed_at:string;created_at:string};
-export type GymData={initialized:boolean;identity:{name:string;email:string};member?:Member;selectedMember?:Member;members:Member[];exercises:Exercise[];workouts:Workout[];items:WorkoutItem[];annotations:Annotation[];entries:Entry[];adminWorkouts:Workout[];machines:Machine[];machineSettings:MachineSettings[]};
+export type GymData={initialized:boolean;identity:{name:string;email:string};member?:Member;selectedMember?:Member;members:Member[];exercises:Exercise[];workouts:Workout[];items:WorkoutItem[];annotations:Annotation[];entries:Entry[];adminWorkouts:Workout[];machines:Machine[];machineSettings:MachineSettings[];historySummary?:HistorySummary;adminSummary?:AdminSummary};
+export type AdminSummary={activeMembers:number;activeOfficialWorkouts:number;entries:number};
+export type AdminListCursor={time:string;id:string};
+export type AdminList<T>={items:T[];next:AdminListCursor|null;total?:number};
+export type WorkoutRecipient=Pick<Member,'id'|'name'|'email'|'status'>;
+export type ExerciseHistorySummary={id:string;entryCount:number;recent:string;record:number|null;stretch:number|null;contraction:number|null;cardio:number|null;distance:number|null};
+export type HistorySummary={
+  days:{date:string;registrations:number}[];
+  total:number;
+  exercises:ExerciseHistorySummary[];
+  recordedExerciseIds:string[];
+  recordExerciseIds:string[];
+};
+export type HistoryCursor={date:string;created:string;id:string};
+export type HistoryPage={
+  entries:Entry[]; next:HistoryCursor|null; total?:number; record?:Entry|null;
+  weightDays?:{performed_at:string;weight:number}[]; cardioEntries?:Entry[];
+};
 // Include broad categories for existing exercises and specific training groups.
 export const MUSCLES=[
  'Petto','Pettorali superiori','Pettorali inferiori',

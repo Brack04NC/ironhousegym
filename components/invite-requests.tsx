@@ -16,14 +16,14 @@ export type InviteRequest = {
   createdAt: string;
 };
 
-type RequestList = {pendingCount: number; requests: InviteRequest[]};
+type RequestList = {pendingCount: number; requests: InviteRequest[]; next?: {date: string; id: string}};
 type Props = {onAdd: (request: InviteRequest) => void; onCountChange: (count: number) => void};
 const endpoint = '/api/admin/invite-requests';
 const dateInRome = new Intl.DateTimeFormat('it-IT', {timeZone: 'Europe/Rome', dateStyle: 'medium', timeStyle: 'short'});
 
 export function InviteRequests({onAdd, onCountChange}: Props) {
   const [list, setList] = useState<RequestList>();
-  const [revision, setRevision] = useState(0);
+  const [query, setQuery] = useState<{after?: RequestList['next']}>({});
   const [loading, setLoading] = useState(true);
   const [error, setError] = useState('');
   const [selected, setSelected] = useState<InviteRequest>();
@@ -37,22 +37,26 @@ export function InviteRequests({onAdd, onCountChange}: Props) {
   function refresh() {
     setLoading(true);
     setError('');
-    setRevision(value => value + 1);
+    setQuery({});
   }
 
   useEffect(() => {
     const controller = new AbortController();
     async function load() {
       try {
-        const response = await fetch(endpoint, {cache: 'no-store', signal: controller.signal});
+        const after = query.after;
+        const url = after ? endpoint + '?' + new URLSearchParams({beforeDate:after.date,beforeId:after.id}) : endpoint;
+        const response = await fetch(url, {cache: 'no-store', signal: controller.signal});
         if (!response.ok) throw new Error();
         const data = await response.json() as RequestList;
         if (controller.signal.aborted) return;
-        setList(data);
+        setList(current => after && current ? {...data,requests:[
+          ...current.requests,
+          ...data.requests.filter(request => !current.requests.some(row => row.id === request.id)),
+        ]} : data);
         reportCount(data.pendingCount);
       } catch {
         if (controller.signal.aborted) return;
-        setList(undefined);
         setError('Impossibile caricare le richieste di invito. Riprova ad aggiornare l’elenco.');
       } finally {
         if (!controller.signal.aborted) setLoading(false);
@@ -60,7 +64,7 @@ export function InviteRequests({onAdd, onCountChange}: Props) {
     }
     void load();
     return () => controller.abort();
-  }, [revision]);
+  }, [query]);
 
   useEffect(() => () => pending.current?.abort(), []);
 
@@ -103,7 +107,7 @@ export function InviteRequests({onAdd, onCountChange}: Props) {
       <p className="mb-3 text-sm text-muted-foreground" role="status">{list.pendingCount === 0
         ? 'Nessuna richiesta di invito in attesa.'
         : list.requests.length < list.pendingCount
-          ? `Ci sono ${list.pendingCount} richieste in attesa. Qui trovi le ${list.requests.length} più recenti.`
+          ? `${list.requests.length} di ${list.pendingCount} richieste in attesa.`
           : list.pendingCount === 1 ? '1 richiesta in attesa.' : `${list.pendingCount} richieste in attesa.`}</p>
       <ul className="grid gap-3">
         {list.requests.map(request => <li key={request.id} className="panel settings-card">
@@ -119,6 +123,11 @@ export function InviteRequests({onAdd, onCountChange}: Props) {
           </div>
         </li>)}
       </ul>
+      {list.next && <button className="btn btn-outline mt-3" type="button" disabled={loading || dismissing} onClick={()=>{
+        setLoading(true);
+        setError('');
+        setQuery({after:list.next});
+      }}>Mostra altre richieste</button>}
     </>}
     <AlertDialog open={!!selected} onOpenChange={open => {if (!open && !dismissing) setSelected(undefined);}}>
       <AlertDialogContent onCloseAutoFocus={event => {

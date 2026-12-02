@@ -7,12 +7,13 @@ const esbuildFolder=(await readdir('node_modules/.pnpm')).find(x=>x.startsWith('
 const {build}=await import(pathToFileURL(resolve('node_modules/.pnpm',esbuildFolder,'node_modules/esbuild/lib/main.js')).href);
 const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON');
 for(const file of (await readdir('drizzle')).filter(x=>x.endsWith('.sql')).sort())db.exec(await readFile('drizzle/'+file,'utf8'));
+let beforeAnnotationWrite;
 class Statement{
  constructor(sql,params=[]){this.sql=sql;this.params=params;}
  bind(...params){return new Statement(this.sql,params);}
  async first(){return db.prepare(this.sql).get(...this.params)??null;}
  async all(){const result=db.prepare(this.sql).all(...this.params);return {success:true,results:result,meta:{changes:/^\s*SELECT/i.test(this.sql)?0:Number(db.prepare('SELECT changes() n').get().n)}};}
- async run(){const result=db.prepare(this.sql).run(...this.params);return {success:true,results:[],meta:{changes:Number(result.changes)}};}
+ async run(){if(beforeAnnotationWrite&&/INSERT INTO annotations/.test(this.sql)){const edit=beforeAnnotationWrite;beforeAnnotationWrite=undefined;await edit();}const result=db.prepare(this.sql).run(...this.params);return {success:true,results:[],meta:{changes:Number(result.changes)}};}
 }
 let queue=Promise.resolve();
 globalThis.__gymTestEnv={DB:{prepare:sql=>new Statement(sql),batch:statements=>{const operation=queue.then(async()=>{db.exec('BEGIN');try{const results=[];for(const s of statements)results.push(await s.all());db.exec('COMMIT');return results;}catch(e){db.exec('ROLLBACK');throw e;}});queue=operation.catch(()=>{});return operation;}}};
@@ -25,6 +26,15 @@ const admin={id:'test-admin',email:'admin@example.test'},alice={id:'test-alice',
 async function request(user,body,expected=200,memberId='',headers={}){
  const req=new Request('https://gym.test/api/gym'+(memberId?'?member='+memberId:''),{method:body?'POST':'GET',headers:{...(user?{'oai-authenticated-user-id':user.id,'oai-authenticated-user-email':user.email}:{}),...(body?{'Content-Type':'application/json'}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
  const response=await (body?api.POST(req):api.GET(req));const data=await response.json();assert.equal(response.status,expected,JSON.stringify(data));checks++;return data;
+}
+async function recentGoogleSession(memberId){
+ globalThis.__gymTestEnv.GOOGLE_CLIENT_ID='123456789-test.apps.googleusercontent.com';
+ db.prepare('UPDATE members SET google_subject=? WHERE id=?').run('google-'+memberId,memberId);
+ const token=Buffer.from(crypto.getRandomValues(new Uint8Array(32))).toString('base64url');
+ const tokenHash=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(token))).toString('hex');
+ db.prepare("INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at,provider) VALUES (?,?,?,?,'google')")
+  .run(tokenHash,memberId,Math.floor(Date.now()/1000)+3600,new Date().toISOString());
+ return {Cookie:'__Host-iron-google='+token,Origin:'https://gym.test'};
 }
 try{
  await request(null,null,401);let a=await request(admin,null);assert.equal(a.initialized,false);
@@ -61,12 +71,15 @@ try{
  await request(alice,official,403);const created=await request(admin,official,201);
  al=await request(alice,null);let w=al.workouts.find(w=>w.id===created.id),item=al.items.find(i=>i.workout_id===w.id);
  await request(alice,{...official,id:w.id,version:w.version,title:'Manomissione'},403);
- await request(alice,{action:'annotation',itemId:item.id,weight:42.5,note:'Nota atleta'});await request(bob,{action:'annotation',itemId:item.id,weight:999,note:'Manomissione'},403);
+ const initialAnnotation={action:'annotation',itemId:item.id,workoutId:w.id,exerciseId:'bench',annotationRevision:null,weight:42.5,note:'Nota atleta'};
+ await request(alice,initialAnnotation);await request(bob,{...initialAnnotation,weight:999,note:'Tentativo di modifica'},403);
  al=await request(alice,null);assert.equal(al.annotations[0].weight,42.5);assert.equal(al.items[0].notes,'Nota trainer');assert.equal(al.entries.length,0);
  const date=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  const log={action:'entry',exerciseId:'bench',workoutId:w.id,itemId:item.id,weight:45,reps:8,sets:3,note:'Progressione vera',date};
  await request(alice,{...log,date:'2026-02-30'},400);await request(alice,{...log,date:'2099-01-01'},400);await request(alice,{...log,weight:-1},400);await request(bob,log,403);
- await request(alice,log,201);await request(alice,{...log,weight:47.5},201);
+ const logAnnotationRevision=()=>db.prepare('SELECT revision FROM annotations WHERE member_id=? AND item_id=?').get(al.member.id,item.id).revision;
+ await request(alice,{...log,annotationRevision:logAnnotationRevision()},201);
+ await request(alice,{...log,annotationRevision:logAnnotationRevision(),weight:47.5},201);
  const edit={...official,id:w.id,version:w.version,items:[{...official.items[0],id:item.id,notes:'Nuova nota trainer',reps:'10–12'}]};await request(admin,edit);await request(admin,edit,409);
  al=await request(alice,null);assert.equal(al.entries.length,2);assert.equal(al.annotations[0].weight,47.5);assert.equal(al.items[0].notes,'Nuova nota trainer');
  const versioned=al.workouts.find(x=>x.id===w.id);
@@ -150,6 +163,55 @@ try{
  await request(alice,{action:'machine-settings',machineId:chest.id,version:0,fields:[]});
  await request(admin,{action:'delete-machine',id:chest.id});al=await request(alice,null);assert.equal(al.machineSettings.some(s=>s.machine_id===chest.id),false);assert.equal(al.exercises.find(e=>e.id==='chest').archived,1);
  const afterDeletion=await request(alice,null);assert.equal(afterDeletion.machines.some(m=>m.id===chest.id),false); // catalog upgrades never recreate deleted machines
+ // Updated equipment templates preserve prior personal values without raising the new-field quota.
+ const transitionTemplate=[{id:'seat',label:'Seduta',type:'number',value:'3'},{id:'support',label:'Appoggio',type:'number',value:''}];
+ const transitionBody={action:'machine',name:'Macchina con modello variabile',muscle:'Core',status:'available',settings:transitionTemplate};
+ const transitioning=await request(admin,transitionBody);
+ const personalFields=Array.from({length:24},(_,i)=>({id:`personal-test-${i}`,label:`Personale ${i}`,type:'text',value:''}));
+ const oldFields=[{...transitionTemplate[0],value:'8'},{...transitionTemplate[1],value:'6'},...personalFields];
+ const saveTransition={action:'machine-settings',machineId:transitioning.id,version:0,fields:oldFields};
+ await request(alice,saveTransition);
+ const newDefault={...transitionTemplate[0],type:'boolean',value:'yes'};
+ await request(admin,{...transitionBody,id:transitioning.id,settings:[newDefault]});
+ await request(alice,{...saveTransition,version:1},409);
+ const reconciled=[newDefault,...personalFields,{...oldFields[0],id:'personal-seat',label:'Seduta (precedente)'},{...oldFields[1],id:'personal-support'}];
+ const reconciledSave=await request(alice,{...saveTransition,version:1,fields:reconciled});
+ assert.deepEqual(reconciledSave.settings.fields,reconciled.slice(1));
+ await request(alice,{...saveTransition,version:2,fields:reconciled});
+ await request(alice,{...saveTransition,version:3,fields:[...reconciled,{id:'personal-extra',label:'Extra',type:'text',value:''}]},400);
+ const originalRun=Statement.prototype.run;
+ const nextDefault={...newDefault,value:'no'};
+ Statement.prototype.run=async function(){
+  if(this.sql.startsWith('INSERT INTO machine_settings')){
+   Statement.prototype.run=originalRun;
+   await request(admin,{...transitionBody,id:transitioning.id,settings:[nextDefault]});
+  }
+  return originalRun.call(this);
+ };
+ try{await request(alice,{...saveTransition,version:3,fields:reconciled},409);}
+ finally{Statement.prototype.run=originalRun;}
+ assert.equal((await request(alice,null)).machineSettings.find(s=>s.machine_id===transitioning.id).version,3);
+ const settingsTemplateKey=async field=>Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify([[field.id,field.label,field.type,field.value]])))).toString('hex');
+ await request(alice,{...saveTransition,version:3,fields:reconciled,templateKey:await settingsTemplateKey(newDefault)},409);
+ await request(alice,{...saveTransition,version:3,fields:[nextDefault,...reconciled.slice(1)],templateKey:await settingsTemplateKey(nextDefault)});
+ const interleaveMachineBatch=async(before,during)=>{
+  const adapter=globalThis.__gymTestEnv.DB,batch=adapter.batch;
+  adapter.batch=async statements=>{adapter.batch=batch;await before();return batch(statements);};
+  try{return await during();}finally{adapter.batch=batch;}
+ };
+ const retiringTarget=await request(admin,{action:'exercise',name:'Collegamento ritirato',muscle:'Core',shared:true},201);
+ await interleaveMachineBatch(()=>request(admin,{action:'delete-exercise',id:retiringTarget.id}),
+  ()=>request(admin,{...transitionBody,id:transitioning.id,name:'Collegamento ritirato'},409));
+ const unchangedMachine=(await request(admin,null)).machines.find(m=>m.id===transitioning.id);
+ assert.equal(unchangedMachine.exercise_id,transitioning.exerciseId);
+ const relinkTarget=await request(admin,{action:'exercise',name:'Nuovo collegamento',muscle:'Core',shared:true},201);
+ await interleaveMachineBatch(()=>request(admin,{...transitionBody,id:transitioning.id,name:'Nuovo collegamento'}),
+  ()=>request(admin,{action:'delete-machine',id:transitioning.id},409));
+ const relinked=await request(admin,null);
+ assert.equal(relinked.machines.find(m=>m.id===transitioning.id).exercise_id,relinkTarget.id);
+ assert.equal(relinked.exercises.find(e=>e.id===relinkTarget.id).archived,0);
+ await request(admin,{action:'delete-machine',id:transitioning.id});
+ assert.equal((await request(admin,null)).exercises.find(e=>e.id===relinkTarget.id).archived,1);
  await request(alice,{action:'exercise',id:'bench',name:'Tentativo',muscle:'Petto',shared:false},403);
  await request(admin,{action:'exercise',id:'bench',name:'Panca piana',muscle:'Petto',description:'Indicazioni trainer',shared:true});
  await request(admin,{action:'delete-exercise',id:'bench'},409);
@@ -275,7 +337,7 @@ try{
  const postCollision = weight => api.POST(new Request('https://gym.test/api/gym', {
    method:'POST', headers:{'Content-Type':'application/json','oai-authenticated-user-id':alice.id,
      'oai-authenticated-user-email':alice.email},
-   body:JSON.stringify({...queuedEntry,weight,operationId:collisionId,note:'collisione concorrente'})
+   body:JSON.stringify({...queuedEntry,weight,operationId:collisionId,annotationRevision:queuedEntry.operationId,note:'collisione concorrente'})
  }));
  const collision = await Promise.all([postCollision(32),postCollision(64)]);
  assert.deepEqual(collision.map(r=>r.status).sort(),[201,409]);
@@ -284,6 +346,61 @@ try{
  assert.equal(db.prepare('SELECT weight FROM annotations WHERE member_id=? AND item_id=?')
    .get(al.member.id,createdOffline.itemIds[0]).weight,committedEntries[0].weight);
  checks++;
+
+ const persistedAnnotation=()=>({...db.prepare('SELECT weight,note,updated_at,revision,source_entry_id,weight_updated_at FROM annotations WHERE member_id=? AND item_id=?')
+  .get(al.member.id,queuedEntry.itemId)});
+ const automatic=persistedAnnotation();
+ assert.equal(automatic.revision,collisionId);
+ assert.equal(automatic.updated_at,db.prepare('SELECT created_at FROM entries WHERE id=?').get(automatic.source_entry_id).created_at);
+ assert.equal(automatic.weight_updated_at,automatic.updated_at);
+ db.prepare('UPDATE annotations SET weight_updated_at=NULL WHERE member_id=? AND item_id=?').run(al.member.id,queuedEntry.itemId);
+ const noteOnly={action:'annotation',itemId:queuedEntry.itemId,exerciseId:'bench',workoutId:createdOffline.id,
+  annotationRevision:automatic.revision,weight:automatic.weight,note:'Appunto aggiornato senza cambiare peso'};
+ await request(alice,noteOnly);
+ const amended=persistedAnnotation();
+ assert.equal(amended.weight_updated_at,automatic.updated_at);
+ assert.equal(amended.source_entry_id,automatic.source_entry_id);
+ assert.equal(amended.note,noteOnly.note);
+ assert.notEqual(amended.revision,automatic.revision);
+ // Existing annotations can predate explicit source and revision tracking.
+ db.prepare(`UPDATE annotations SET weight_updated_at=NULL,source_entry_id=NULL,revision=NULL,note=?,updated_at=?
+  WHERE member_id=? AND item_id=?`).run(automatic.note,automatic.updated_at,al.member.id,queuedEntry.itemId);
+ await request(alice,{...noteOnly,annotationRevision:automatic.updated_at});
+ const repaired=persistedAnnotation();
+ assert.equal(repaired.source_entry_id,automatic.source_entry_id);
+ assert.equal(repaired.weight_updated_at,automatic.updated_at);
+ const annotationRequest={action:'annotation',itemId:queuedEntry.itemId,exerciseId:'bench',workoutId:createdOffline.id,
+  annotationRevision:repaired.revision,weight:81,note:'Appunto aggiornato da un secondo dispositivo'};
+ await request(alice,annotationRequest);
+ const manual=persistedAnnotation();
+ assert.equal(manual.source_entry_id,null);
+ assert.equal(manual.weight_updated_at,manual.updated_at);
+ await request(alice,{...annotationRequest,note:'Modulo rimasto aperto'},409);
+ await request(alice,{action:'annotation',itemId:queuedEntry.itemId,weight:12,note:'Modulo della versione precedente'},409);
+ const delayed={...queuedEntry,annotationRevision:automatic.revision,operationId:crypto.randomUUID()};
+ const delayedReceipt=await request(alice,delayed,201);
+ assert.equal(db.prepare('SELECT note FROM entries WHERE id=?').get(delayedReceipt.id).note,delayed.note);
+ assert.deepEqual(await request(alice,delayed,201),delayedReceipt);
+ await request(alice,{...delayed,annotationRevision:undefined,operationId:crypto.randomUUID()},201);
+ await request(alice,{...delayed,annotationRevision:undefined,operationId:undefined},201);
+ assert.deepEqual(persistedAnnotation(),manual);
+
+ const guardedSheet=await request(admin,{...official,title:'Scheda per modifica concorrente'},201);
+ const guardedItem=guardedSheet.itemIds[0];
+ const guardedEntry={...queuedEntry,workoutId:guardedSheet.id,itemId:guardedItem,operationId:crypto.randomUUID(),annotationRevision:null};
+ const trainerChangesExercise={...official,id:guardedSheet.id,version:guardedSheet.version,items:[{...official.items[0],id:guardedItem,exerciseId:'squat'}]};
+ binding.batch=async statements=>{
+  binding.batch=originalBatch;
+  await request(admin,trainerChangesExercise);
+  return originalBatch(statements);
+ };
+ try{await request(alice,guardedEntry,409);}finally{binding.batch=originalBatch;}
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM entries WHERE workout_id=?').get(guardedSheet.id).n,0);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM gym_operations WHERE operation_id=?').get(guardedEntry.operationId).n,0);
+ const oldForm={action:'annotation',itemId:guardedItem,exerciseId:'squat',workoutId:guardedSheet.id,annotationRevision:null,weight:43,note:'Vecchia form'};
+ beforeAnnotationWrite=()=>request(admin,{action:'archive',id:guardedSheet.id,archived:true});
+ await request(alice,oldForm,409);
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM annotations WHERE item_id=?').get(guardedItem).n,0);
 
  await request(alice,{...queuedEntry,operationId:'non-un-uuid'},400);
  await request(alice,{...queuedEntry,expectedMemberId:undefined},400);
@@ -354,7 +471,91 @@ try{
  await request(alice,archiveRace,404);
  assert.deepEqual(await request(alice,variantRequest,201),variantA);
 
- await request(admin,{action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'suspended'});await request(bob,null,403);await request(bob,{action:'exercise',name:'Tentativo',muscle:'Core'},403);
+ const memberInsert=db.prepare('INSERT INTO members(id,name,email,role,status,created_at,subscription_type) VALUES (?,?,?,?,?,?,?)');
+ const officialInsert=db.prepare('INSERT INTO workouts(id,member_id,creator_id,title,official,archived,created_at,updated_at) VALUES (?,?,?,?,?,?,?,?)');
+ const equalTime='2024-01-01T10:00:00.000Z';
+ for(let index=0;index<46;index++){
+  const suffix=String(index).padStart(2,'0'),fixtureId='page-member-'+suffix;
+  memberInsert.run(fixtureId,index===1?'ÀTLETA SPECIAL':'Atleta pagina '+suffix,'pagina'+suffix+'@example.test','user',
+   index===45?'suspended':'active',equalTime,index===2?'Piano 100%':'Piano storico');
+  officialInsert.run('page-official-'+suffix,fixtureId,a.member.id,'Scheda paginata '+suffix,1,index===45?1:0,equalTime,equalTime);
+ }
+ async function administration(params,user=admin,status=200){
+  const headers=user?{'oai-authenticated-user-id':user.id,'oai-authenticated-user-email':user.email}:{};
+  const response=await api.GET(new Request('https://gym.test/api/gym?'+new URLSearchParams(params),{headers}));
+  const data=await response.json();
+  assert.equal(response.status,status,JSON.stringify(data));
+  assert.match(response.headers.get('cache-control'),/no-store/);
+  return data;
+ }
+ const dashboard=await administration({compact:'1',admin:'1'});
+ assert.equal(dashboard.members.length,5);
+ assert.equal(dashboard.adminWorkouts.length,3);
+ assert.ok(dashboard.adminWorkouts.every(row=>!row.archived));
+ assert.deepEqual(dashboard.adminSummary,{
+  activeMembers:db.prepare("SELECT COUNT(*) n FROM members WHERE status='active'").get().n,
+  activeOfficialWorkouts:db.prepare('SELECT COUNT(*) n FROM workouts WHERE official=1 AND archived=0').get().n,
+  entries:db.prepare('SELECT COUNT(*) n FROM entries').get().n,
+ });
+ const compactAthlete=await administration({compact:'1',admin:'1'},alice);
+ assert.deepEqual(compactAthlete.members,[]);
+ assert.equal(compactAthlete.adminSummary,undefined);
+ const legacyDashboard=await administration({});
+ assert.ok(legacyDashboard.members.length>40&&legacyDashboard.adminWorkouts.length>40);
+ for(const [adminList,legacyRows] of [['members',legacyDashboard.members],['official',legacyDashboard.adminWorkouts.filter(row=>!row.archived)]]){
+  const firstPage=await administration({adminList});
+  assert.equal(firstPage.items.length,40);
+  assert.equal(firstPage.total,legacyRows.length);
+  const secondPage=await administration({adminList,beforeTime:firstPage.next.time,beforeId:firstPage.next.id});
+  assert.equal(secondPage.next,null);
+  assert.deepEqual([...firstPage.items,...secondPage.items].map(row=>row.id),legacyRows.map(row=>row.id));
+ }
+ const archivedOfficial=await administration({adminList:'official',archived:'1',query:'paginata'});
+ assert.deepEqual(archivedOfficial.items.map(row=>row.id),['page-official-45']);
+ const byTitleOrName=await administration({adminList:'official',query:'àtleta special'});
+ assert.deepEqual(byTitleOrName.items.map(row=>row.id),['page-official-01']);
+ const bySubscription=await administration({adminList:'members',query:'100%'});
+ assert.deepEqual(bySubscription.items.map(row=>row.id),['page-member-02']);
+ const {recipients}=await administration({adminList:'recipients'});
+ assert.ok(recipients.length>40&&recipients.every(row=>row.status==='active'));
+ assert.deepEqual(Object.keys(recipients[0]).sort(),['email','id','name','status']);
+ const recipientLookup=await administration({adminList:'recipients',email:'  PAGINA45@example.test '});
+ assert.equal(recipientLookup.member.id,'page-member-45');
+ assert.equal(recipientLookup.member.status,'suspended');
+ assert.equal((await administration({adminList:'recipients',email:'missing@example.test'})).member,null);
+ await administration({adminList:'members',beforeTime:equalTime},admin,400);
+ await administration({adminList:'official'},alice,403);
+ await administration({adminList:'recipients'},alice,403);
+ await administration({adminList:'members'},null,401);
+ checks++;
+
+ const adminStepUp=await recentGoogleSession(a.member.id);
+ await request(null,{action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'suspended'},200,'',adminStepUp);await request(bob,null,403);await request(bob,{action:'exercise',name:'Tentativo',muscle:'Core'},403);
+ const secondAdmin=await request(null,{action:'member',name:'Secondo amministratore',email:'secondadmin@example.test',role:'admin',status:'active'},200,'',adminStepUp);
+ const secondStepUp=await recentGoogleSession(secondAdmin.id);
+ const demote=(headers,id,name,email)=>api.POST(new Request('https://gym.test/api/gym',{method:'POST',
+  headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({action:'member',id,name,email,role:'user',status:'active'})}));
+ let commits=0,release;
+ const bothReady=new Promise(resolve=>{release=resolve;});
+ binding.batch=async statements=>{
+  if(statements.some(statement=>statement.sql.includes('UPDATE members SET name='))){
+   if(++commits===2)release();
+   await bothReady;
+  }
+  return originalBatch(statements);
+ };
+ try{
+  const concurrentUpdates=[
+   demote(adminStepUp,secondAdmin.id,'Secondo amministratore','secondadmin@example.test'),
+   demote(secondStepUp,a.member.id,a.member.name,admin.email),
+  ];
+  const results=await Promise.all(concurrentUpdates.map(update=>update.finally(release)));
+  assert.deepEqual(results.map(result=>result.status).sort(),[200,409]);
+ }finally{binding.batch=originalBatch;}
+ assert.equal(commits,2);
+ assert.equal(db.prepare("SELECT COUNT(*) n FROM members WHERE role='admin' AND status='active'").get().n,1);
+ assert.deepEqual({...db.prepare("SELECT previous_role,new_role FROM member_access_audit WHERE previous_role='admin' AND new_role='user'").get()},
+  {previous_role:'admin',new_role:'user'});
  await request(admin,{action:'member',id:a.member.id,name:'Admin',email:admin.email,role:'user',status:'active'},400);
  await request(admin,{action:'exercise',name:'Origine esterna',muscle:'Core'},403,'',{Origin:'https://attacker.test'});
  console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));

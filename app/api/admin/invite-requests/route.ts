@@ -21,8 +21,14 @@ export async function GET(req: Request) {
       throw new AuthError(403, 'Origine della richiesta non consentita.');
     }
     await requireInvitationAdmin(req.headers);
-    if (new URL(req.url).searchParams.get('count') === '1') return authReply(await pendingInviteCount());
-    return authReply(await getPendingInviteRequests());
+    const params = new URL(req.url).searchParams;
+    if (params.get('count') === '1') return authReply(await pendingInviteCount());
+    const after = params.has('beforeDate') || params.has('beforeId')
+      ? z.object({date:z.iso.datetime(),id:z.string().uuid()}).parse({
+        date:params.get('beforeDate'), id:params.get('beforeId'),
+      })
+      : undefined;
+    return authReply(await getPendingInviteRequests(after));
   } catch (error) {
     return failure(error);
   }

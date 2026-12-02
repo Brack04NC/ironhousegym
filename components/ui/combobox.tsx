@@ -79,7 +79,7 @@ function ComboboxInput({
             className="group-has-data-[slot=combobox-clear]/input-group:hidden data-pressed:bg-transparent"
             disabled={disabled}
           >
-            <ComboboxTrigger />
+            <ComboboxTrigger aria-label="Mostra le opzioni" />
           </InputGroupButton>
         )}
         {showClear && <ComboboxClear disabled={disabled} />}

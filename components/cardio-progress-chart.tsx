@@ -8,7 +8,7 @@ import {CARDIO_METRICS,cardioChartPoints,cardioSpeed,type CardioMetric} from '@/
 import type {Entry} from '@/lib/gym-types';
 const number=(value:number)=>new Intl.NumberFormat('it-IT',{maximumFractionDigits:2}).format(value);
 const day=(value:string,full=false)=>new Date(value+'T12:00:00').toLocaleDateString('it-IT',full?{day:'2-digit',month:'short',year:'numeric'}:{day:'2-digit',month:'2-digit'});
-export function CardioProgressChart({entries}:{entries:Entry[]}){
+export function CardioProgressChart({entries,limited=false}:{entries:Entry[];limited?:boolean}){
  const [metric,setMetric]=useState<CardioMetric>(()=>entries.some(e=>cardioSpeed(e)!=null)?'speed':'duration');
  const info=CARDIO_METRICS.find(m=>m.value===metric)!;
  const points=cardioChartPoints(entries,metric),available=points.filter(p=>p.value!=null);
@@ -22,6 +22,6 @@ export function CardioProgressChart({entries}:{entries:Entry[]}){
    <ChartTooltip cursor={{stroke:'#a9b0bd',strokeDasharray:'4 4'}} content={<ChartTooltipContent className="cardio-chart-tooltip" labelFormatter={(_label,payload)=>payload[0]?.payload?.date?day(payload[0].payload.date,true):''} formatter={(value,_name,item)=><div><strong>{number(Number(value))} {info.unit}</strong>{metric==='speed'&&<small>{item.payload.source}</small>}</div>}/ >}/>
    <Line type="linear" dataKey="value" stroke="var(--color-value)" strokeWidth={2.5} dot={{r:4,fill:'#ed4141',stroke:'#1d2027',strokeWidth:2}} activeDot={{r:6}} connectNulls={false} isAnimationActive={false}/>
   </LineChart>
- </ChartContainer><p className="cardio-chart-note">Ogni punto rappresenta una registrazione. {metric==='speed'?'La velocità usa il valore inserito; se manca, mostra la media calcolata da distanza e durata.':''}</p></>:<div className="chart-empty"><Activity size={28}/><p>{points.length?metric==='speed'?'Registra una velocità oppure distanza e durata per visualizzare i km/h.':`Registra la ${info.label.toLowerCase()} per visualizzare il grafico.`:'Registra il primo allenamento cardio per iniziare a vedere la progressione.'}</p></div>}
+ </ChartContainer><p className="cardio-chart-note">Ogni punto rappresenta una registrazione. {limited?'Il grafico mostra le ultime 100 registrazioni cardio. ':''}{metric==='speed'?'La velocità usa il valore inserito; se manca, mostra la media calcolata da distanza e durata.':''}</p></>:<div className="chart-empty"><Activity size={28}/><p>{points.length?metric==='speed'?'Registra una velocità oppure distanza e durata per visualizzare i km/h.':`Registra la ${info.label.toLowerCase()} per visualizzare il grafico.`:'Registra il primo allenamento cardio per iniziare a vedere la progressione.'}</p></div>}
  </section>;
 }

@@ -7,9 +7,17 @@ export type { OfflineState } from './offline-model';
 
 const storeName = 'athlete';
 const activeKey = 'active';
+const recoveryOwnerKey = 'offline-recovery-owner';
 const accountKey = (owner: string) => 'member:' + owner;
 const disabledKey = (owner: string) => 'offline-disabled:' + owner;
+const preferenceKey = (owner: string) => 'offline-device:' + owner;
+const migrationKey = 'offline-device-choice-v1';
+const copyMaxAge = 7 * 24 * 60 * 60 * 1000;
 let connection: Promise<IDBDatabase> | undefined;
+let migration: Promise<void> | undefined;
+
+type StoredAccount = Omit<Account, 'snapshot'> & {snapshot?: GymData};
+export type OfflineCopy = {copyEnabled: boolean; state: OfflineState | null; pendingRecovery: number};
 
 function openStore(): Promise<IDBDatabase> {
   if (!connection) {
@@ -66,23 +74,26 @@ export class ChangedWorkoutSession extends Error {
 }
 
 export function readWorkoutSession(owner: string, workoutId: string): Promise<WorkoutSession | undefined> {
-  return transaction('readonly', store => request(store.get(workoutSessionKey(owner, workoutId))));
+  return readWorkoutCheckpoint(owner, workoutId).then(({session}) => session);
 }
 
-export function readWorkoutCheckpoint(owner: string, workoutId: string) {
+export async function readWorkoutCheckpoint(owner: string, workoutId: string) {
+  await migrateDeviceChoices();
   return transaction('readonly', async store => {
-    const [session, generation, disabled] = await Promise.all([
+    const [saved, generation, enabled] = await Promise.all([
       request<SavedSession | undefined>(store.get(workoutSessionKey(owner, workoutId))),
       request<number | undefined>(store.get(workoutGenerationKey(owner))),
-      request<boolean | undefined>(store.get(disabledKey(owner))),
+      copyEnabled(store, owner),
     ]);
-    return {session, copyDisabled: !!disabled, version: {generation: generation ?? 0, revision: session?.revision ?? 0, sessionId: session?.id}};
+    const session = enabled ? saved : undefined;
+    return {session, copyDisabled: !enabled, version: {generation: generation ?? 0, revision: session?.revision ?? 0, sessionId: session?.id}};
   });
 }
 
 // A reopened, removed or concurrently updated session cannot be replaced by an old tab.
 export function writeWorkoutCheckpoint(owner: string, workoutId: string, expected: SessionVersion, session?: WorkoutSession): Promise<SessionVersion> {
   return transaction('readwrite', async store => {
+    if (!await copyEnabled(store, owner)) throw new ChangedWorkoutSession();
     const key = workoutSessionKey(owner, workoutId);
     const [saved, generation] = await Promise.all([
       request<SavedSession | undefined>(store.get(key)),
@@ -106,6 +117,58 @@ async function clearWorkoutSessions(store: IDBObjectStore, owner: string) {
   store.delete(workoutSessionRange(owner));
 }
 
+async function copyEnabled(store: IDBObjectStore, owner: string) {
+  return await request(store.get(preferenceKey(owner))) === 'personal' && !await request(store.get(disabledKey(owner)));
+}
+
+function recordsIn(prefix: string) {
+  return IDBKeyRange.bound(prefix, prefix + '\uffff');
+}
+
+// Old clients have no device choice. Remove their copies while preserving
+// operation IDs, ordering and any lap whose confirmation was interrupted.
+function migrateDeviceChoices(): Promise<void> {
+  migration ??= transaction('readwrite', async store => {
+    if (await request(store.get(migrationKey))) return;
+    const accountKeys = await request(store.getAllKeys(recordsIn('member:')));
+    const sessionKeys = await request(store.getAllKeys(recordsIn('training:')));
+    const owners = new Set(accountKeys.map(key => String(key).slice('member:'.length)));
+    for (const key of sessionKeys) owners.add(String(key).split(':')[1]);
+    for (const owner of owners) {
+      if (await copyEnabled(store, owner)) continue;
+      await quarantine(store, owner);
+      // Clients still open on the previous build understand this opt-out key.
+      store.put(true, disabledKey(owner));
+    }
+    store.put(true, migrationKey);
+  }).catch(error => { migration = undefined; throw error; });
+  return migration;
+}
+
+async function quarantine(store: IDBObjectStore, owner: string) {
+  const saved = await request<StoredAccount | undefined>(store.get(accountKey(owner)));
+  const queue = saved?.queue ?? [];
+  const sessionKeys = await request(store.getAllKeys(workoutSessionRange(owner)));
+  for (const key of sessionKeys) {
+    const session = await request<SavedSession | undefined>(store.get(key));
+    const lap = session?.pending;
+    if (!lap || queue.some(op => op.operationId === lap.id) ||
+        saved?.snapshot?.entries.some(entry => entry.id === workoutLapEntryId(owner, lap.id))) continue;
+    const workout = String(key).slice(workoutSessionPrefix(owner).length);
+    const alias = saved?.itemAliases?.[lap.itemId];
+    const body = mutationSchema.safeParse({
+      action: 'entry', kind: 'timed_set', workoutId: workout, exerciseId: lap.exerciseId,
+      itemId: alias?.workoutId === workout ? alias.itemId : lap.itemId, seriesNumber: lap.series,
+      duration: lap.seconds, weight: 0, reps: 1, sets: 1, note: '', date: lap.date,
+    });
+    if (body.success) queue.push({operationId: lap.id, body: body.data, createdAt: new Date().toISOString()});
+  }
+  if (queue.length) store.put({ownerId: owner, queue, itemAliases: saved?.itemAliases} satisfies StoredAccount, accountKey(owner));
+  else store.delete(accountKey(owner));
+  if (sessionKeys.length) await clearWorkoutSessions(store, owner);
+  await lockOwners(store, owner);
+}
+
 export function removeWorkoutSessions(owner: string): Promise<void> {
   return transaction('readwrite', store => clearWorkoutSessions(store, owner));
 }
@@ -114,77 +177,109 @@ class ChangedAccount extends Error {
   constructor() { super('Accedi di nuovo con lo stesso account per sincronizzare i dati del dispositivo.'); }
 }
 
-async function current(store: IDBObjectStore, owner?: string): Promise<Account | undefined> {
+async function current(store: IDBObjectStore, owner?: string): Promise<StoredAccount | undefined> {
   const active: string | undefined = await request(store.get(activeKey));
-  if (owner && active !== owner) throw new ChangedAccount();
-  if (active) return request(store.get(accountKey(active)));
+  if (!owner) return active ? request(store.get(accountKey(active))) : undefined;
+  if (active !== owner && await request(store.get(recoveryOwnerKey)) !== owner) throw new ChangedAccount();
+  return request(store.get(accountKey(owner)));
 }
-async function update<T>(owner: string, change: (account: Account) => T): Promise<T> {
+
+async function lockOwners(store: IDBObjectStore, owner?: string) {
+  for (const key of [activeKey, recoveryOwnerKey]) {
+    if (!owner || await request(store.get(key)) === owner) store.delete(key);
+  }
+}
+async function update<T>(owner: string, change: (account: Account) => T, verifiedSnapshot?: GymData, requireCopy = false): Promise<T> {
   return transaction('readwrite', async store => {
-    const account = await current(store, owner);
-    if (!account) throw new ChangedAccount();
+    const saved = await current(store, owner);
+    const enabled = await copyEnabled(store, owner);
+    const snapshot = saved?.snapshot ?? verifiedSnapshot;
+    if (!saved || !snapshot || (requireCopy && !enabled)) throw new ChangedAccount();
+    const account: Account = {...saved, snapshot};
     const result = change(account);
-    store.put(account, accountKey(owner));
+    if (enabled) store.put(account, accountKey(owner));
+    else if (account.queue.length) store.put({ownerId: owner, queue: account.queue, itemAliases: account.itemAliases} satisfies StoredAccount, accountKey(owner));
+    else store.delete(accountKey(owner));
     return result;
   });
 }
 
-export function readOffline(expectedOwner?: string): Promise<OfflineState | null> {
-  return transaction('readonly', async store => {
+export async function readOffline(expectedOwner?: string): Promise<OfflineState | null> {
+  await migrateDeviceChoices();
+  return transaction('readwrite', async store => {
     const account = await current(store);
     if (expectedOwner && account?.ownerId !== expectedOwner) return null;
-    return account ? deviceState(account) : null;
+    if (!account?.snapshot) return null;
+    const {snapshot, ownerId} = account;
+    if (!await copyEnabled(store, ownerId) || !account.savedAt || !(Date.now() - Date.parse(account.savedAt) < copyMaxAge)) {
+      await quarantine(store, ownerId);
+      return null;
+    }
+    return deviceState({...account, snapshot});
   });
 }
 
-export function offlineCopyEnabled(owner: string): Promise<boolean> {
-  return transaction('readonly', async store => !await request(store.get(disabledKey(owner))));
-}
-
-export function setOfflineCopyEnabled(owner: string, enabled: boolean): Promise<void> {
-  return transaction('readwrite', async store => {
+export async function setOfflineCopyEnabled(owner: string, enabled: boolean, discard = false): Promise<void> {
+  await migrateDeviceChoices();
+  return withSyncLock(owner, () => transaction('readwrite', async store => {
     if (enabled) {
+      store.put('personal', preferenceKey(owner));
       store.delete(disabledKey(owner));
       return;
     }
-    const account: Account | undefined = await request(store.get(accountKey(owner)));
-    if (account?.queue.length) throw new Error('Sincronizza o risolvi le modifiche in attesa prima di rimuovere la copia.');
+    const account = await request<StoredAccount | undefined>(store.get(accountKey(owner)));
+    if (account?.queue.length && !discard) throw new Error('Sincronizza o risolvi le modifiche in attesa prima di rimuovere la copia.');
     const sessions = await request<SavedSession[]>(store.getAll(workoutSessionRange(owner)));
-    if (sessions.some(session => !!session.pending)) throw new Error('Hai un parziale in attesa. Riprova dalla scheda o termina la sessione prima di rimuovere la copia.');
-    if (await request(store.get(activeKey)) === owner) store.delete(activeKey);
+    if (!discard && sessions.some(session => !!session.pending)) throw new Error('Hai un parziale in attesa. Riprova dalla scheda o termina la sessione prima di rimuovere la copia.');
+    await lockOwners(store, owner);
     await clearWorkoutSessions(store, owner);
     store.delete(accountKey(owner));
+    store.put('shared', preferenceKey(owner));
     store.put(true, disabledKey(owner));
-  });
+  }));
 }
-export function lockOffline(expectedOwner?: string): Promise<void> {
-  return transaction('readwrite', async store => {
-    if (!expectedOwner || await request(store.get(activeKey)) === expectedOwner) store.delete(activeKey);
-  });
+export async function lockOffline(expectedOwner?: string): Promise<void> {
+  await migrateDeviceChoices();
+  return transaction('readwrite', store => lockOwners(store, expectedOwner));
 }
 export function forgetOffline(owner: string): Promise<void> {
   return transaction('readwrite', async store => {
-    if (await request(store.get(activeKey)) === owner) store.delete(activeKey);
+    await lockOwners(store, owner);
     store.delete(accountKey(owner));
   });
 }
 
 // Only call with a just-authenticated GET /api/gym response. An admin or a
 // signed-out response locks device access without exposing a dormant queue.
-export async function saveOfflineSnapshot(data: GymData): Promise<OfflineState | null> {
+export async function saveOfflineSnapshot(data: GymData): Promise<OfflineCopy> {
+  await migrateDeviceChoices();
   const snapshot = personalSnapshot(data);
-  if (!snapshot) { await lockOffline(); return null; }
+  if (!snapshot) { await lockOffline(); return {copyEnabled: false, state: null, pendingRecovery: 0}; }
   const owner = snapshot.member!.id;
   return transaction('readwrite', async store => {
-    if (await request(store.get(disabledKey(owner)))) {
+    const enabled = await copyEnabled(store, owner);
+    if (!enabled) {
+      await quarantine(store, owner);
+      const saved = await request<StoredAccount | undefined>(store.get(accountKey(owner)));
       store.delete(activeKey);
-      return null;
+      store.delete(recoveryOwnerKey);
+      store.put(true, disabledKey(owner));
+      if (saved?.queue.length) store.put(owner, recoveryOwnerKey);
+      return {copyEnabled: false, state: saved ? deviceState({...saved, snapshot}) : null, pendingRecovery: saved?.queue.length ?? 0};
     }
-    const saved: Account | undefined = await request(store.get(accountKey(owner)));
+    const saved = await request<StoredAccount | undefined>(store.get(accountKey(owner)));
     const account: Account = { ownerId: owner, snapshot, queue: saved?.queue ?? [], itemAliases: saved?.itemAliases, savedAt: new Date().toISOString() };
     store.put(account, accountKey(owner));
     store.put(owner, activeKey);
-    return deviceState(account);
+    store.delete(recoveryOwnerKey);
+    return {copyEnabled: true, state: deviceState(account), pendingRecovery: 0};
+  });
+}
+
+export async function exportOfflineQueue(owner: string) {
+  return transaction('readonly', async store => {
+    const saved = await current(store, owner);
+    return {version: 1, exportedAt: new Date().toISOString(), operations: saved?.queue ?? []};
   });
 }
 
@@ -227,11 +322,11 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     account.queue.push(op);
     if (op.body.action === 'rename-time') return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
     return { id: op.body.action === 'workout' ? workoutId(op)! : op.operationId, state: deviceState(account) };
-  });
+  }, undefined, true);
 }
 
 async function serverSnapshot(owner: string) {
-  const response = await fetch('/api/gym', { credentials: 'same-origin', cache: 'no-store' });
+  const response = await fetch('/api/gym?compact=1&snapshot=1', { credentials: 'same-origin', cache: 'no-store' });
   if (response.status === 401 || response.status === 403) {
     await lockOffline(owner);
     throw new ChangedAccount();
@@ -245,7 +340,7 @@ async function serverSnapshot(owner: string) {
   return snapshot;
 }
 
-function nextOperation(account: Account): Operation | undefined {
+function nextOperation(account: StoredAccount): Operation | undefined {
   // Keep dependent operations behind their rejected workout. Unrelated
   // workouts and standalone logs can still advance.
   const blocked = new Set<string>();
@@ -260,11 +355,12 @@ function nextOperation(account: Account): Operation | undefined {
 }
 
 async function drain(owner: string): Promise<OfflineState | null> {
-  const snapshot = await serverSnapshot(owner);
+  let snapshot = await serverSnapshot(owner);
+  let result: OfflineState | null = null;
   await update(owner, account => {
     account.snapshot = snapshot;
     account.savedAt = new Date().toISOString();
-  });
+  }, snapshot);
   for (;;) {
     const op = await transaction('readonly', async store => {
       const account = await current(store, owner);
@@ -272,7 +368,7 @@ async function drain(owner: string): Promise<OfflineState | null> {
     });
     if (!op) return transaction('readonly', async store => {
       const account = await current(store, owner);
-      return account ? deviceState(account) : null;
+      return account ? deviceState({...account, snapshot: account.snapshot ?? snapshot}) : result;
     });
     const response = await fetch('/api/gym', {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
@@ -294,9 +390,10 @@ async function drain(owner: string): Promise<OfflineState | null> {
       const latest = response.status === 409 ? await serverSnapshot(owner) : undefined;
       await update(owner, account => {
         if (latest) account.snapshot = latest;
+        snapshot = account.snapshot;
         const pending = account.queue.find(o => o.operationId === op.operationId);
         if (pending) pending.error = { message: failure.data?.error || 'Il server ha rifiutato la modifica.', status: response.status };
-      });
+      }, snapshot);
       continue;
     }
     const ids = itemIds(op);
@@ -307,26 +404,30 @@ async function drain(owner: string): Promise<OfflineState | null> {
       (!receipt.data.version || receipt.data.itemIds?.length !== ids.length))) {
       throw new Error('Conferma del server incompleta. La modifica resta in attesa.');
     }
-    const result = receipt.data;
     // Store the receipt's real identifiers and dequeue atomically. If the
     // browser closes before commit, replay sends the same operationId and body.
     await update(owner, account => {
-      acknowledge(account, op, result);
-    });
+      acknowledge(account, op, receipt.data);
+      snapshot = account.snapshot;
+      result = deviceState(account);
+    }, snapshot);
   }
 }
 
 const inFlight = new Map<string, Promise<OfflineState | null>>();
+async function withSyncLock<T>(owner: string, work: () => Promise<T>): Promise<T> {
+  return typeof navigator.locks?.request === 'function' ? await navigator.locks.request('iron-house-sync:' + owner, work) : work();
+}
+
 export function syncOffline(owner: string) {
   const pending = inFlight.get(owner);
   if (pending) return pending;
-  const work = (async () => typeof navigator.locks?.request === 'function'
-    ? navigator.locks.request('iron-house-sync:' + owner, () => drain(owner))
-    : drain(owner))();
+  const work = withSyncLock(owner, () => drain(owner));
   inFlight.set(owner, work);
   return work.finally(() => { inFlight.delete(owner); });
 }
 
-export function resolveOffline(owner: string, operationId: string, choice: ConflictChoice) {
-  return update(owner, account => resolveIssue(account, operationId, choice));
+export async function resolveOffline(owner: string, operationId: string, choice: ConflictChoice) {
+  const saved = await readOffline(owner);
+  return update(owner, account => resolveIssue(account, operationId, choice), saved ? undefined : await serverSnapshot(owner));
 }

@@ -1,5 +1,5 @@
 type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]};
-type GuardedWrite = {workoutId: string; mutationId: string} | {entryId: string; rename?: true};
+type GuardedWrite = {workoutId: string; mutationId: string} | {entryId: string; rename?: true; assignment?: true};
 type Commit = (
   statements: D1PreparedStatement[],
   result: SavedResult,
@@ -57,7 +57,9 @@ export async function saveGymOperation(
       if (write && !results[0].meta.changes) {
         const concurrent = await replay();
         const error = 'entryId' in write
-          ? write.rename ? 'Il tempo non è più disponibile.' : 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
+          ? write.rename ? 'Il tempo non è più disponibile.'
+            : write.assignment ? 'La scheda, l’esercizio o l’accesso sono cambiati. Ricarica prima di riprovare.'
+            : 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
           : 'La scheda è stata aggiornata. Ricarica prima di modificarla.';
         return concurrent || response({error}, 409);
       }

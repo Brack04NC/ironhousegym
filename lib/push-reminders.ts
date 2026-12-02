@@ -87,6 +87,15 @@ export async function sendReminder(device: ReminderDevice, message: Reminder, va
   }
 }
 
+export const pushSessionIsActive = `EXISTS (
+  SELECT 1 FROM google_sessions s
+  WHERE s.token_hash=p.session_hash AND s.member_id=p.member_id AND s.expires_at>unixepoch()
+)`;
+
+export async function removeInactivePushSubscriptions(db: D1Database) {
+  await db.prepare(`DELETE FROM push_subscriptions AS p WHERE NOT ${pushSessionIsActive}`).run();
+}
+
 export async function notifyAdminInviteRequests(env: Cloudflare.Env) {
   const db = env.DB;
   const vapid = pushVapid(env);
@@ -94,7 +103,7 @@ export async function notifyAdminInviteRequests(env: Cloudflare.Env) {
   const {results} = await db.prepare(`
     SELECT p.endpoint,p.member_id,p.session_hash,p.auth,p.p256dh,p.morning,p.evening
     FROM push_subscriptions p JOIN members m ON m.id=p.member_id
-    WHERE m.status='active' AND m.role='admin' AND p.invite_requests=1
+    WHERE m.status='active' AND m.role='admin' AND p.invite_requests=1 AND ${pushSessionIsActive}
   `).all<ReminderDevice>();
   const expired: D1PreparedStatement[] = [];
   for (let index = 0; index < results.length; index += 5) {
@@ -121,14 +130,17 @@ export async function dispatchReminders(env: Cloudflare.Env, time: number) {
     UPDATE push_subscriptions SET last_attempt=?
     WHERE endpoint IN (
       SELECT p.endpoint FROM push_subscriptions p JOIN members m ON m.id=p.member_id
-      WHERE m.status='active' AND p.${kind}=1 AND coalesce(p.${delivered},'')<? AND p.last_attempt<?
+      WHERE m.status='active' AND p.${kind}=1 AND ${pushSessionIsActive}
+        AND coalesce(p.${delivered},'')<? AND p.last_attempt<?
       ORDER BY p.last_attempt,p.endpoint LIMIT 30
     ) RETURNING endpoint,member_id,session_hash,auth,p256dh,morning,evening
   `).bind(attempt, date, attempt).all<ReminderDevice>();
   const writes: D1PreparedStatement[] = [];
+  const counts = {sent:0, gone:0, retry:0};
   for (let index = 0; index < result.results.length; index += 5) {
     await Promise.all(result.results.slice(index,index + 5).map(async device => {
       const status = await sendReminder(device, reminder, vapid);
+      counts[status]++;
       if (status === 'retry') return;
       const statement = status === 'gone' ? 'DELETE FROM push_subscriptions'
         : `UPDATE push_subscriptions SET ${delivered}=?`;
@@ -138,4 +150,15 @@ export async function dispatchReminders(env: Cloudflare.Env, time: number) {
     }));
   }
   if (writes.length) await db.batch(writes);
+  const remaining = await db.prepare(`
+    SELECT COUNT(*) AS count FROM push_subscriptions p JOIN members m ON m.id=p.member_id
+    WHERE m.status='active' AND p.${kind}=1 AND ${pushSessionIsActive}
+      AND coalesce(p.${delivered},'')<?
+  `).bind(date).first<{count:number}>();
+  const backlog = remaining?.count ?? 0;
+  const lastTick = Math.floor(time / 60_000) % 60 === 55;
+  const summary = {event:'iron.reminders.dispatch',kind,scheduledAt:new Date(time).toISOString(),
+    attempted:result.results.length,...counts,backlog,lastTick};
+  if((lastTick&&backlog)||counts.retry)console.warn(summary);
+  else console.info(summary);
 }

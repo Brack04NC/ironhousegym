@@ -86,6 +86,7 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   const assignedLog=structuredClone(log);
   assignedLog.body.workoutId='official';
   assignedLog.body.itemId='official-item';
+  assignedLog.body.annotationRevision=annotation.updated_at;
   const a=structuredClone({ownerId:owner,snapshot,queue:[assignedLog]});
   assert.equal(deviceState(a).savedAt,undefined,'old snapshots have no known refresh time');
   a.savedAt='2026-01-03T10:00:00.000Z';
@@ -100,6 +101,7 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(view.entries.length,OFFLINE_HISTORY_LIMIT+1,'pending entries remain visible beyond history limit');
   assert.equal(view.entries[0].workout_item_id,'official-item');
   assert.equal(view.annotations.find(i=>i.item_id==='official-item').weight,21);
+  assert.equal(view.annotations.find(i=>i.item_id==='official-item').revision,assignedLog.operationId);
   const receipt={id:'server-log'};
   acknowledge(a,assignedLog,receipt);
   assert.equal(a.queue.length,0);
@@ -122,14 +124,17 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   const marchAnnotation = {...annotation,weight:60,note:'Nota di marzo',updated_at:'2026-03-01T10:00:00.000Z'};
   a.snapshot.annotations = [marchAnnotation];
   a.snapshot.entries = a.snapshot.entries.map(e => ({...e,performed_at:'2026-03-01'}));
-  assert.deepEqual(deviceState(a).data.annotations,[marchAnnotation]);
+  const projected = deviceState(a).data;
+  assert.deepEqual(projected.annotations,[marchAnnotation]);
+  assert.equal(projected.entries.at(-1).id,januaryLog.operationId,'backdated pending entries stay below newer entries');
   acknowledge(a,januaryLog,{id:'confirmed-old'});
   assert.equal(a.queue.length,0);
   assert.equal(a.snapshot.entries.length,OFFLINE_HISTORY_LIMIT);
   assert.equal(a.snapshot.entries.some(e=>e.id==='confirmed-old'),false);
   assert.deepEqual(a.snapshot.annotations,[marchAnnotation],'old receipt outside recent history preserves newer annotation');
 
-  const newLog = {...januaryLog,operationId:'new-backdated',createdAt:'2026-04-01T10:00:00.000Z'};
+  const newLog = {...januaryLog,operationId:'new-backdated',createdAt:'2026-04-01T10:00:00.000Z',
+    body:{...januaryLog.body,annotationRevision:marchAnnotation.updated_at}};
   a.queue.push(newLog);
   acknowledge(a,newLog,{id:'new-entry'});
   assert.equal(a.snapshot.annotations[0].weight,50,'new recording updates the annotation even for an old workout date');

@@ -1,29 +1,31 @@
 'use client';
 import {flushSync} from 'react-dom';
 import {mayLeaveGymView,useGymNavigation} from '@/hooks/use-gym-navigation';
+import {useGymHistory} from '@/hooks/use-gym-history';
+import {fetchAdminList,useGymAdminList,useWorkoutRecipients} from '@/hooks/use-gym-admin-list';
 import {lazy,Suspense,useState,useEffect,useRef,useCallback,useMemo,type ReactNode,type Ref} from 'react';
 import {Dumbbell,LayoutDashboard,ClipboardList,TrendingUp,Trophy,Plus,Users,Search,ChevronRight,ChevronLeft,CalendarDays,ArrowUpRight,Check,LockKeyhole,Save,Pencil,Trash2,Archive,RotateCcw,Activity,LogOut,ChevronUp,ChevronDown,ChartColumnIncreasing,LoaderCircle,ShieldCheck,Settings,Play,Bell,X} from 'lucide-react';
 import {SidebarProvider,Sidebar,SidebarHeader,SidebarContent,SidebarFooter,SidebarMenu,SidebarMenuItem,SidebarMenuButton,SidebarTrigger,useSidebar} from '@/components/ui/sidebar';
 import {Dialog,DialogContent,DialogHeader,DialogTitle,DialogDescription} from '@/components/ui/dialog';
 import {AlertDialog,AlertDialogContent,AlertDialogHeader,AlertDialogTitle,AlertDialogDescription,AlertDialogFooter,AlertDialogCancel,AlertDialogAction} from '@/components/ui/alert-dialog';
-import {Tabs,TabsList,TabsTrigger} from '@/components/ui/tabs';
+import {Tabs,TabsContent,TabsList,TabsTrigger} from '@/components/ui/tabs';
 import {Select,SelectContent,SelectGroup,SelectItem,SelectTrigger,SelectValue} from '@/components/ui/select';
 import {Table,TableHeader,TableBody,TableRow,TableHead,TableCell} from '@/components/ui/table';
 import {Checkbox} from '@/components/ui/checkbox';
 import {Skeleton} from '@/components/ui/skeleton';
 import {Empty,EmptyHeader,EmptyTitle,EmptyDescription,EmptyMedia} from '@/components/ui/empty';
 import {Toaster,toast} from 'sonner';
-import type {GymData,Member,Workout,WorkoutItem,Exercise,Entry,Machine,MachineField,MachineSettings} from '@/lib/gym-types';
+import type {GymData,Member,Workout,WorkoutItem,Exercise,Entry,Annotation,Machine,MachineField,MachineSettings,ExerciseHistorySummary} from '@/lib/gym-types';
 import {INVITATION_STATUS_LABELS,MUSCLES,MUSCLE_GROUPS,matchesMuscle} from '@/lib/gym-types';
 import {exerciseList,EXERCISE_ORDERS,type ExerciseOrder} from '@/lib/exercise-list';
-import {REGISTRATION_TYPES,historyEntries,cardioSpeed,exerciseIdentity,trainingDays} from '@/lib/gym-progress';
+import {REGISTRATION_TYPES,historyEntries,cardioSpeed,exerciseIdentity,trainingDays,compareEntriesNewest,parseGymTimestamp} from '@/lib/gym-progress';
 import {GymBrand as Brand} from '@/components/gym-brand';
 import {GymLogin,useActivationLink} from '@/components/gym-login';
 import {ExercisePicker} from '@/components/exercise-picker';
-import {PasswordAccountDialog} from '@/components/password-access';
+import {MemberAccessConfirmation,PasswordAccountDialog} from '@/components/password-access';
 import {AdminAdoption} from '@/components/admin-adoption';
 import {MachineTemplateEditor,MachineSettingsPanel} from '@/components/machine-settings';
-import {defaultMachineFields,mergeMachineSettings} from '@/lib/machine-settings';
+import {defaultMachineFields,machineTemplateKey,mergeMachineSettings} from '@/lib/machine-settings';
 import {useOfflineGym} from '@/hooks/use-offline-gym';
 import {OfflineStatus} from '@/components/offline-status';
 import {Avatar,AvatarImage,AvatarFallback} from '@/components/ui/avatar';
@@ -50,14 +52,33 @@ type WorkoutDraft={
  variant?:{sourceId:string;operationId:string;defaultTitle:string};
  importedPrivateExercises?:Exercise[];
 };
-type LogDraft={kind:string;duration:string;distance:string;speed:string;exerciseId:string;workoutId:string;itemId?:string;weight:string;reps:string;sets:string;note:string;date:string};
+type PersonalDraft={weight?:string;note?:string;revision:string|null};
+type CardLogDraft=PersonalDraft&{onLogged:(weight:string,note:string)=>void};
+type LogDraft={kind:string;duration:string;distance:string;speed:string;exerciseId:string;workoutId:string;itemId?:string;weight:string;reps:string;sets:string;note:string;date:string;annotationRevision?:string|null;onLogged?:CardLogDraft['onLogged']};
 type Confirm={title:string;description:string;run:()=>Promise<void>};
 const kg=(n:number|null|undefined)=>n==null?'—':new Intl.NumberFormat('it-IT',{maximumFractionDigits:2}).format(n);
 const date=(s:string)=>new Date(s.length===10?s+'T12:00:00':s).toLocaleDateString('it-IT',{day:'2-digit',month:'short',year:'numeric'});
-const today=()=>new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
+const romeDate=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'});
+const today=()=>romeDate.format(new Date());
 const entryLabel=(e:Entry)=>e.kind==='timed_set'?formatWorkoutTime((e.duration??0)*1000,true):e.kind==='cardio'?`${kg((e.duration??0)/60)} min${e.distance?' · '+kg(e.distance)+' km':''}`:e.kind==='stretch'||e.kind==='contraction'?`${kg(e.duration)} s`:kg(e.weight)+' kg';
 const initials=(s:string)=>s.split(/\s+/).slice(0,2).map(x=>x[0]).join('').toUpperCase();
 const numeric=(s:string)=>Number(s.replace(',','.'));
+function variantLoad(item:WorkoutItem,annotation:Annotation|undefined,history:Entry[]){
+ const latest=history[0];
+ if(annotation?.weight==null)return latest?.weight??item.target_weight;
+ if(!latest)return annotation.weight;
+ const annotatedAt=parseGymTimestamp(annotation.weight_updated_at??annotation.updated_at);
+ // Earlier versions stored adjacent timestamps for the entry and its annotation.
+ const fromLog=annotation.source_entry_id||(!annotation.revision&&history.some(entry=>{
+  const delay=annotatedAt-parseGymTimestamp(entry.created_at);
+  return entry.workout_item_id===item.id&&entry.weight===annotation.weight&&entry.note===annotation.note&&delay>=0&&delay<=10;
+ }));
+ if(fromLog||!Number.isFinite(annotatedAt))return latest.weight;
+ const annotatedOn=romeDate.format(annotatedAt);
+ const newer=latest.performed_at>annotatedOn||
+  (latest.performed_at===annotatedOn&&parseGymTimestamp(latest.created_at)>annotatedAt);
+ return newer?latest.weight:annotation.weight;
+}
 function Field({label,children,hint}:{label:string;children:ReactNode;hint?:string}){return <label className="field"><span>{label}</span>{children}{hint&&<small>{hint}</small>}</label>;}
 function MuscleFilter({value,onChange,exercises}:{value:string;onChange:(value:string)=>void;exercises:Exercise[]}){
  const count=(category:string)=>exercises.filter(e=>matchesMuscle(e.muscle,category)).length;
@@ -67,20 +88,84 @@ function Pick({value,onChange,options,placeholder='Seleziona'}:{value:string;onC
 function EmptyState({title,description,action}:{title:string;description:string;action?:ReactNode}){return <Empty className="empty-state"><EmptyHeader><EmptyMedia variant="icon"><Dumbbell/></EmptyMedia><EmptyTitle>{title}</EmptyTitle><EmptyDescription>{description}</EmptyDescription></EmptyHeader>{action}</Empty>;}
 function SideNav({view,mode,name,email,photoUrl,onView,onMode,isAdmin,onLogout,offline,inviteCount}:{view:string;mode:string;name:string;email:string;photoUrl?:string;onView:(v:string)=>void;onMode:(v:string)=>void;isAdmin:boolean;onLogout:()=>void;offline:boolean;inviteCount:number}){
  const {setOpenMobile}=useSidebar();const nav=mode==='admin'?[['home','Panoramica',LayoutDashboard],['members','Iscritti',Users],['notifications','Notifiche',Bell],['official','Schede ufficiali',ClipboardList],['catalog','Gestione esercizi',Dumbbell],['machines','Macchinari',Activity],['settings','Impostazioni',Settings]] as const:[['home','Panoramica',LayoutDashboard],['workouts','Le mie schede',ClipboardList],['statistics','Statistiche',ChartColumnIncreasing],['exercises','Esercizi e record',TrendingUp],['catalog','Catalogo esercizi',Dumbbell],['settings','Impostazioni',Settings]] as const;
- return <Sidebar className="app-sidebar"><SidebarHeader className="side-head"><Brand/></SidebarHeader><SidebarContent className="side-content"><div className="nav-label">{mode==='admin'?'GESTIONE PALESTRA':'IL TUO ALLENAMENTO'}</div><SidebarMenu>{nav.map(([key,label,Icon])=><SidebarMenuItem key={key}><SidebarMenuButton isActive={view===key||(key==='workouts'&&view==='workout')||(key==='exercises'&&['exercise','records','record'].includes(view))} className="nav-button" onClick={()=>{onView(key);setOpenMobile(false);}}><Icon size={19}/><span>{label}</span>{key==='notifications'&&inviteCount>0&&<span className="nav-invite-count" aria-label={inviteCount+' richieste di invito in attesa'}>{inviteCount>99?'99+':inviteCount}</span>}{view===key&&<span className="nav-mark"/>}</SidebarMenuButton></SidebarMenuItem>)}</SidebarMenu></SidebarContent><SidebarFooter className="side-foot">{isAdmin&&!offline&&<div className="mode-control"><span>AREA</span><Tabs value={mode} onValueChange={onMode}><TabsList className="mode-tabs"><TabsTrigger value="user">Atleta</TabsTrigger><TabsTrigger value="admin">Admin</TabsTrigger></TabsList></Tabs></div>}<div className="profile"><Avatar className="avatar" aria-hidden="true">{photoUrl&&<AvatarImage src={photoUrl} alt="" className="object-cover"/>}<AvatarFallback className="bg-transparent text-current">{initials(name)}</AvatarFallback></Avatar><div><strong>{name}</strong><span>{mode==='admin'?'Amministratore':'Atleta Iron House'}</span></div><button type="button" onClick={onLogout} aria-label={offline?'Chiudi accesso offline':'Esci dall’account '+email}><LogOut size={17}/></button></div></SidebarFooter></Sidebar>;
+ return <Sidebar className="app-sidebar" role="complementary" aria-label="Area utente">
+  <SidebarHeader className="side-head"><Brand/></SidebarHeader>
+  <SidebarContent className="side-content"><nav aria-label="Navigazione principale">
+   <div className="nav-label">{mode==='admin'?'GESTIONE PALESTRA':'IL TUO ALLENAMENTO'}</div>
+   <SidebarMenu>{nav.map(([key,label,Icon])=>{
+    const active=view===key||(key==='workouts'&&view==='workout')||(key==='exercises'&&['exercise','records','record'].includes(view));
+    return <SidebarMenuItem key={key}><SidebarMenuButton isActive={active} aria-current={active?'page':undefined}
+     className="nav-button" onClick={()=>{onView(key);setOpenMobile(false);}}>
+     <Icon size={19} aria-hidden="true"/><span>{label}</span>
+     {key==='notifications'&&inviteCount>0&&<span className="nav-invite-count" aria-label={inviteCount+' richieste di invito in attesa'}>{inviteCount>99?'99+':inviteCount}</span>}
+     {view===key&&<span className="nav-mark"/>}
+    </SidebarMenuButton></SidebarMenuItem>;
+   })}</SidebarMenu>
+  </nav></SidebarContent>
+  <SidebarFooter className="side-foot">
+   {isAdmin&&!offline&&<div className="mode-control"><span>AREA</span>
+    <div className="mode-options" role="group" aria-label="Area di lavoro">
+     <button type="button" aria-pressed={mode==='user'} onClick={()=>{onMode('user');setOpenMobile(false);}}>Atleta</button>
+     <button type="button" aria-pressed={mode==='admin'} onClick={()=>{onMode('admin');setOpenMobile(false);}}>Admin</button>
+    </div>
+   </div>}
+   <div className="profile"><Avatar className="avatar" aria-hidden="true">
+    {photoUrl&&<AvatarImage src={photoUrl} alt="" className="object-cover"/>}<AvatarFallback className="bg-transparent text-current">{initials(name)}</AvatarFallback>
+   </Avatar><div><strong>{name}</strong><span>{mode==='admin'?'Amministratore':'Atleta Iron House'}</span></div>
+   <button type="button" onClick={onLogout} aria-label={offline?'Chiudi accesso offline':'Esci dall’account '+email}><LogOut size={17}/></button></div>
+  </SidebarFooter>
+ </Sidebar>;
 }
-function TimedRecords({entries,compact=false}:{entries:Entry[];compact?:boolean}){
+function TimedRecords({entries,compact=false,summary}:{entries:Entry[];compact?:boolean;summary?:ExerciseHistorySummary}){
  const groups=[['stretch','Allungamento','s'],['contraction','Contrazione','s'],['cardio','Durata cardio','min']] as const;
- const rows:{label:string;value:number;unit:string}[]=groups.flatMap(([kind,label,unit])=>{const values=entries.filter(e=>e.kind===kind&&e.duration!=null);return values.length?[{label,value:Math.max(...values.map(e=>e.duration!))/(kind==='cardio'?60:1),unit}]:[];});
- const distances=entries.filter(e=>e.kind==='cardio'&&e.distance!=null);if(distances.length)rows.push({label:'Distanza cardio',value:Math.max(...distances.map(e=>e.distance!)),unit:'km'});
+ function maximum(kind:string,key:'duration'|'distance',start:number|null){
+  return entries.reduce((best,row)=>{
+   const value=row.kind===kind?row[key]:null;
+   return value==null?best:Math.max(best??value,value);
+  },start);
+ }
+ const rows:{label:string;value:number;unit:string}[]=groups.flatMap(([kind,label,unit])=>{
+  const value=maximum(kind,'duration',summary?.[kind]??null);
+  return value==null?[]:[{label,value:value/(kind==='cardio'?60:1),unit}];
+ });
+ const distance=maximum('cardio','distance',summary?.distance??null);
+ if(distance!==null)rows.push({label:'Distanza cardio',value:distance,unit:'km'});
  if(!rows.length)return null;return <div className={compact?'timed-records compact':'timed-records'}>{rows.map(r=><div key={r.label}><span>{r.label}</span><strong>{kg(r.value)} {r.unit}</strong></div>)}</div>;
 }
 function EntryHistory({entries,cardioOnly,workouts,recordId,onDelete}:{entries:Entry[];cardioOnly:boolean;workouts:Map<string,Workout>;recordId?:string;onDelete?:(entry:Entry)=>void}){
  if(!entries.length)return <EmptyState title="Nessuna registrazione di questo tipo" description="Scegli un altro tipo oppure registra una nuova prestazione."/>;
  const showSpeed=cardioOnly||entries.some(e=>e.kind==='cardio');
- return <div className="table-panel"><Table><TableHeader><TableRow><TableHead>Data</TableHead>{cardioOnly?<><TableHead>Durata (min)</TableHead><TableHead>Distanza (km)</TableHead></>:<><TableHead>Prestazione</TableHead><TableHead>Tipo / serie</TableHead></>}{showSpeed&&<TableHead>Velocità (km/h)</TableHead>}<TableHead>Scheda</TableHead><TableHead>Note</TableHead>{onDelete&&<TableHead><span className="sr-only">Azioni</span></TableHead>}</TableRow></TableHeader><TableBody>{entries.map(e=><TableRow key={e.id}><TableCell>{date(e.performed_at)}</TableCell>{cardioOnly?<><TableCell>{kg(e.duration==null?null:e.duration/60)}</TableCell><TableCell>{kg(e.distance)}</TableCell></>:<><TableCell className="weight-cell">{entryLabel(e)}{e.id===recordId&&<Trophy size={13}/>}</TableCell><TableCell>{e.kind==='timed_set'?'Tempo · serie '+e.series_number:e.kind==='cardio'?'Cardio':e.kind==='stretch'?'Allungamento · '+e.sets+' serie':e.kind==='contraction'?'Contrazione · '+e.sets+' serie':e.sets+' × '+e.reps}</TableCell></>}{showSpeed&&<TableCell><strong>{kg(cardioSpeed(e))}</strong>{cardioSpeed(e)!=null&&<small className="speed-source">{e.speed!=null?'Registrata':'Media calcolata'}</small>}</TableCell>}<TableCell>{e.workout_id?workouts.get(e.workout_id)?.title||'Scheda archiviata':'Registrazione libera'}</TableCell><TableCell className="note-cell">{e.note||'—'}</TableCell>{onDelete&&<TableCell><button className="icon-button" aria-label={'Elimina registrazione del '+date(e.performed_at)} onClick={()=>onDelete(e)}><Trash2 size={16}/></button></TableCell>}</TableRow>)}</TableBody></Table></div>;
+ const headers=['Data',...(cardioOnly?['Durata (min)','Distanza (km)']:['Prestazione','Tipo / serie']),
+  ...(showSpeed?['Velocità (km/h)']:[]),'Scheda','Note'];
+ return <div className="table-panel entry-history"><Table role="table" aria-label="Storico delle progressioni">
+  <TableHeader role="rowgroup"><TableRow role="row">
+   {headers.map(label=><TableHead key={label} role="columnheader" scope="col">{label}</TableHead>)}
+   {onDelete&&<TableHead role="columnheader" scope="col"><span className="sr-only">Azioni</span></TableHead>}
+  </TableRow></TableHeader>
+  <TableBody role="rowgroup">{entries.map(entry=>{
+   const day=date(entry.performed_at),speed=cardioSpeed(entry);
+   const type=entry.kind==='timed_set'?'Tempo · serie '+entry.series_number:entry.kind==='cardio'?'Cardio':
+    entry.kind==='stretch'?'Allungamento · '+entry.sets+' serie':entry.kind==='contraction'?'Contrazione · '+entry.sets+' serie':entry.sets+' × '+entry.reps;
+   return <TableRow role="row" key={entry.id}>
+    <HistoryCell label="Data">{day}</HistoryCell>
+    {cardioOnly?<><HistoryCell label="Durata (min)">{kg(entry.duration==null?null:entry.duration/60)}</HistoryCell>
+     <HistoryCell label="Distanza (km)">{kg(entry.distance)}</HistoryCell></>:<>
+     <HistoryCell label="Prestazione" className="weight-cell">{entryLabel(entry)}{entry.id===recordId&&<Trophy size={13} aria-hidden="true"/>}</HistoryCell>
+     <HistoryCell label="Tipo / serie">{type}</HistoryCell>
+    </>}
+    {showSpeed&&<HistoryCell label="Velocità (km/h)"><strong>{kg(speed)}</strong>{speed!=null&&<small className="speed-source">{entry.speed!=null?'Registrata':'Media calcolata'}</small>}</HistoryCell>}
+    <HistoryCell label="Scheda">{entry.workout_id?workouts.get(entry.workout_id)?.title||'Scheda archiviata':'Registrazione libera'}</HistoryCell>
+    <HistoryCell label="Note" className="note-cell">{entry.note||'—'}</HistoryCell>
+    {onDelete&&<TableCell role="cell" className="entry-history-actions"><button type="button" className="icon-button"
+     aria-label={'Elimina registrazione del '+day} onClick={()=>onDelete(entry)}><Trash2 size={16} aria-hidden="true"/></button></TableCell>}
+   </TableRow>;
+  })}</TableBody>
+ </Table></div>;
 }
-function ProgressChart({entries}:{entries:Entry[]}){
+function HistoryCell({label,className,children}:{label:string;className?:string;children:ReactNode}){
+ return <TableCell role="cell" className={className}><span className="entry-history-label" aria-hidden="true">{label}</span>{children}</TableCell>;
+}
+function ProgressChart({entries}:{entries:Pick<Entry,'performed_at'|'weight'>[]}){
  const grouped=new Map<string,number>();entries.forEach(e=>grouped.set(e.performed_at,Math.max(grouped.get(e.performed_at)??0,e.weight)));const points=[...grouped].sort((a,b)=>a[0].localeCompare(b[0]));
  if(!points.length)return <div className="chart-empty"><TrendingUp size={28}/><p>Il grafico parte dal tuo primo allenamento.</p></div>;
  const maximum=Math.max(10,Math.ceil(Math.max(...points.map(p=>p[1]))/10)*10),start=new Date(points[0][0]).getTime(),end=new Date(points.at(-1)![0]).getTime();
@@ -92,12 +177,17 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  const [serverData,setData]=useState<GymData|null>(null),[loading,setLoading]=useState(signedIn),[error,setError]=useState('');
  const [filter,setFilter]=useState('all'),[query,setQuery]=useState(''),[muscle,setMuscle]=useState('all'),[exerciseOrder,setExerciseOrder]=useState<ExerciseOrder>('name-asc'),[busy,setBusy]=useState(false),[workoutDraft,setWorkoutDraft]=useState<WorkoutDraft|null>(null),[memberDraft,setMemberDraft]=useState<Partial<Member>|null>(null),[logDraft,setLogDraft]=useState<LogDraft|null>(null),[exerciseDraft,setExerciseDraft]=useState<{id?:string;name:string;muscle:string;description:string;shared:boolean}|null>(null),[confirm,setConfirm]=useState<Confirm|null>(null),[setupName,setSetupName]=useState(''),[examples,setExamples]=useState(true);
  const [historyKind,setHistoryKind]=useState('all'),[equipmentFilter,setEquipmentFilter]=useState('all');
+ const [variantLoading,setVariantLoading]=useState(false);
+ const variantRequest=useRef<AbortController|null>(null);
  const [machineDraft,setMachineDraft]=useState<Partial<Machine>|null>(null);
  const [prepareInvitation,setPrepareInvitation]=useState(true);
  const [accessMember,setAccessMember]=useState<Member|null>(null);
  const [selectedInviteRequest,setSelectedInviteRequest]=useState<InviteRequest|null>(null);
  const [inviteCount,setInviteCount]=useState(0);
  const [inviteRequestsRevision,setInviteRequestsRevision]=useState(0);
+ const [memberEditBaseline,setMemberEditBaseline]=useState<Member>();
+ const [adminListRevision,setAdminListRevision]=useState(0);
+ const inviteLookup=useRef<AbortController>(undefined);
  const {token:activationToken,dismiss:dismissActivation}=useActivationLink();
  const offline = useOfflineGym(offlineShell);
  const {snapshot, sync, suspend, recover} = offline;
@@ -114,7 +204,7 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  const localData = localState?.data;
  const pending = localState?.pending ?? 0;
  const data = useMemo(() => {
-  if(offlineMode)return localData ?? null;
+  if(offlineMode)return offline.copyEnabled ? localData ?? null : offlineShell ? null : serverData;
   if(!serverData||!localData||!selfView||!pending)return serverData;
   const officialWorkouts=serverData.workouts.filter(w=>w.official);
   const officialIds=new Set(officialWorkouts.map(w=>w.id));
@@ -131,14 +221,16 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
    workouts:[...officialWorkouts,...localWorkouts],
    items:[...serverData.items.filter(item=>officialIds.has(item.workout_id)),...localData.items.filter(item=>localIds.has(item.workout_id))],
    annotations:[...annotations.values()],
-   entries:[...localData.entries.filter(entry=>!syncedEntryIds.has(entry.id)),...serverData.entries],
+   entries:[...localData.entries.filter(entry=>!syncedEntryIds.has(entry.id)),...serverData.entries].sort(compareEntriesNewest),
   };
- },[offlineMode,localData,serverData,selfView,pending]);
+ },[offlineMode,offlineShell,offline.copyEnabled,localData,serverData,selfView,pending]);
  const controller=useRef<AbortController|null>(null),selectedId=useRef<string|undefined>(undefined),exerciseTarget=useRef<number|null>(null);
  const load=useCallback(async(memberId?:string)=>{
   controller.current?.abort();const c=new AbortController();controller.current=c;setLoading(true);
   try{
-   const r=await fetch('/api/gym'+(memberId?'?member='+encodeURIComponent(memberId):''),{signal:c.signal,cache:'no-store'});
+   const params=new URLSearchParams({compact:'1',admin:'1'});
+   if(memberId)params.set('member',memberId);
+   const r=await fetch('/api/gym?'+params,{signal:c.signal,cache:'no-store'});
    if(c.signal.aborted)return;
    if(!memberId&&(r.status===401||r.status===403)){
     setData(null);
@@ -181,14 +273,14 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
   }
  },[signedIn,offlineShell,suspend]);
  useEffect(()=>{
-  if(!offline.online||networkFailed||!snapshotOwner||(!offlineShell&&serverData?.member?.id!==snapshotOwner))return;
+  if(!offline.copyEnabled||!offline.online||networkFailed||!snapshotOwner||(!offlineShell&&serverData?.member?.id!==snapshotOwner))return;
   void sync(snapshotOwner).then(result=>{
    if(result&&!offlineShell)void load(selectedId.current).catch(()=>{});
   });
- },[offline.online,networkFailed,snapshotOwner,offlineShell,serverData?.member?.id,sync,load]);
+ },[offline.copyEnabled,offline.online,networkFailed,snapshotOwner,offlineShell,serverData?.member?.id,sync,load]);
  async function mutate(body:Record<string,unknown>,message:string,onlineOnly=false){setBusy(true);try{
   const action=body.action;
-  const canQueue=!onlineOnly&&localState&&(!serverData||selfView||offlineMode)&&(mode==='user'||offlineMode)&&(
+  const canQueue=!onlineOnly&&offline.copyEnabled&&localState&&(!serverData||selfView||offlineMode)&&(mode==='user'||offlineMode)&&(
    (action==='workout'&&body.official===false&&body.memberId===localState.ownerId)
    ||(action==='entry'&&(!body.workoutId||localState.data.workouts.some(w=>w.id===body.workoutId)))
   );
@@ -206,10 +298,14 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
   if(offlineMode||networkFailed)throw new Error('Questa operazione richiede una connessione.');
 
   const r=await fetch('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)}),result=await r.json() as {ok?:boolean;id?:string;error?:string};if(!r.ok)throw new Error(result.error||'Salvataggio non riuscito.');
+  if(action==='member'||action==='archive'||action==='workout'&&body.official===true||action==='entry'||action==='delete-entry'){
+   setAdminListRevision(value=>value+1);
+  }
   try{await load(selectedId.current);toast.success(message);}catch{toast.warning('Salvataggio completato. Ricarica la pagina per visualizzare i dati aggiornati.');}return result;
  }catch(e){toast.error((e as Error).message);throw e;}finally{setBusy(false);}}
- async function saveMachineSettings(machineId:string,fields:MachineField[],version:number):Promise<MachineSettings>{try{
-  const r=await fetch('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'machine-settings',machineId,fields,version})});
+ async function saveMachineSettings(machineId:string,fields:MachineField[],version:number,template:MachineField[]):Promise<MachineSettings>{try{
+  const templateKey=await machineTemplateKey(template);
+  const r=await fetch('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'machine-settings',machineId,fields,version,templateKey})});
   const result=await r.json() as {settings:MachineSettings;error?:string};if(!r.ok)throw new Error(result.error||'Salvataggio dei settaggi non riuscito.');
   setData(d=>d&&d.selectedMember?.id===result.settings.member_id?{...d,machineSettings:[...d.machineSettings.filter(x=>x.machine_id!==machineId),result.settings]}:d);
   if(serverData?.member?.id===result.settings.member_id&&serverData.selectedMember?.id===result.settings.member_id){
@@ -220,7 +316,7 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  function settingsPanel(machine:Machine,editable:boolean,memberId=target?.id){return <MachineSettingsPanel key={String(memberId)+machine.id} machine={machine} settings={memberId===target?.id?data?.machineSettings.find(s=>s.machine_id===machine.id):undefined} editable={editable&&!offlineMode} onSave={saveMachineSettings} onRefresh={async()=>{const refreshed=await load(selectedId.current);return refreshed?.machineSettings.find(s=>s.machine_id===machine.id);}}/>;}
  function deleteMachine(machine:Machine){setConfirm({title:'Eliminare '+machine.name+'?',description:'Il macchinario uscirà dal catalogo. I settaggi personali salvati da tutti gli iscritti su questo macchinario saranno eliminati definitivamente. Le schede e i record già registrati saranno conservati.',run:async()=>{await mutate({action:'delete-machine',id:machine.id},'Macchinario eliminato');}});}
  const run=(f:()=>Promise<unknown>)=>{void f().catch(()=>{});};
- const {route,navigate,closeTraining}=useGymNavigation(data,load);
+ const {route,navigate,closeTraining,heading:pageHeading}=useGymNavigation(data,load);
  const {mode,view,detailId}=route;
  const workoutLaunchRef=useRef<HTMLButtonElement>(null);
  const previousTraining=useRef<string>(undefined);
@@ -233,6 +329,11 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  const activeWorkout=view==='workout'||view==='training'?detailId:'',activeExercise=exerciseView?detailId:'';
  const setView=(v:string)=>{void navigate({view:v});};
  const member=data?.member,target=data?.selectedMember,isSelf=!!member&&target?.id===member.id,isAdmin=!offlineMode&&member?.role==='admin',adminMode=!offlineMode&&mode==='admin';
+ const adminRoster=useGymAdminList<Member>(isAdmin&&adminMode&&view==='members'?member.id:'',adminListRevision,'members',query.trim());
+ const adminOfficial=useGymAdminList<Workout>(isAdmin&&adminMode&&view==='official'?member.id:'',adminListRevision,'official',query.trim(),filter==='archived');
+ const recipientList=useWorkoutRecipients(isAdmin&&(view==='settings'||workoutDraft?.official)?serverData:null);
+ useEffect(()=>()=>inviteLookup.current?.abort(),[view,member?.id,adminMode]);
+ useEffect(()=>()=>variantRequest.current?.abort(),[view,activeWorkout,member?.id,offlineMode]);
  const [trainingCommand,setTrainingCommand]=useState<WorkoutNotificationCommand>();
  useEffect(()=>{
   if(!signedIn||activationToken||offlineShell)return;
@@ -296,11 +397,21 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  },[isAdmin,adminMode,networkFailed]);
 
  function manageInviteRequest(request:InviteRequest){
-  setSelectedInviteRequest(request);
-  const existing=data?.members.find(row=>row.email.toLowerCase()===request.email.toLowerCase());
-  if(existing){setAccessMember(existing);return;}
-  setPrepareInvitation(true);
-  setMemberDraft({name:request.name,email:request.email,role:'user',status:'active'});
+  inviteLookup.current?.abort();
+  const lookup=new AbortController();
+  inviteLookup.current=lookup;
+  void fetchAdminList<{member:Member|null}>(new URLSearchParams({adminList:'recipients',email:request.email}),lookup.signal)
+   .then(({member:existing})=>{
+    if(lookup.signal.aborted)return;
+    setSelectedInviteRequest(request);
+    if(existing){setAccessMember(existing);return;}
+    setPrepareInvitation(true);
+    setMemberDraft({name:request.name,email:request.email,role:'user',status:'active'});
+   }).catch(()=>{if(!lookup.signal.aborted)toast.error('Impossibile verificare l’iscritto. Riprova.');});
+ }
+ function openMemberEditor(account:Member){
+  setMemberEditBaseline(account);
+  setMemberDraft(account);
  }
 
  async function resolveInviteRequest(requestId:string){
@@ -373,7 +484,7 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
 
  async function saveTrainingOperation(body:Record<string,unknown>,operationId:string,errorMessage:string):Promise<'device'|'server'>{
   if(!member||!workout||workout.member_id!==member.id)throw new Error('Riapri la tua scheda prima di salvare il tempo.');
-  if(localState?.ownerId===member.id&&localState.data.workouts.some(w=>w.id===workout.id)){
+  if(offline.copyEnabled&&localState?.ownerId===member.id&&localState.data.workouts.some(w=>w.id===workout.id)){
    await offline.enqueue(member.id,body,operationId);
    if(offline.online&&!networkFailed){
     void sync(member.id).then(result=>{
@@ -425,19 +536,70 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  }
  const exMap=new Map(data?.exercises.map(e=>[e.id,e])??[]),workMap=new Map(data?.workouts.map(w=>[w.id,w])??[]);
  const active=data?.workouts.filter(w=>!w.archived)??[],workout=workMap.get(activeWorkout),exercise=exMap.get(activeExercise);
- const exerciseEntries=data?.entries.filter(e=>e.exercise_id===activeExercise)??[],weightEntries=exerciseEntries.filter(e=>!e.kind||e.kind==='weight'),record=weightEntries.length?weightEntries.reduce((best,e)=>e.weight>best.weight?e:best):null;
- const workoutDays=useMemo(()=>trainingDays(data?.entries??[]),[data?.entries]);
- const weightRecordIds=useMemo(()=>new Set(historyEntries(data?.entries??[],'weight').map(entry=>entry.exercise_id)),[data?.entries]);
- const weightRecordCount=data?.exercises.filter(e=>!e.archived&&weightRecordIds.has(e.id)).length??0;
+ const historySummary=data?.historySummary;
+ const pendingEntries=useMemo(()=>{
+  if(!historySummary||!pending||!serverData||!data)return [];
+  const synced=new Set(serverData.entries.map(entry=>entry.id));
+  return data.entries.filter(entry=>!synced.has(entry.id));
+ },[historySummary,pending,serverData,data]);
+ const workoutDays=useMemo(()=>{
+  if(!historySummary)return trainingDays(data?.entries??[]);
+  if(!pendingEntries.length)return historySummary.days;
+  const days=new Map(historySummary.days.map(day=>[day.date,day.registrations]));
+  for(const entry of pendingEntries)days.set(entry.performed_at,(days.get(entry.performed_at)??0)+1);
+  return [...days].sort(([a],[b])=>b.localeCompare(a)).map(([date,registrations])=>({date,registrations}));
+ },[historySummary,data?.entries,pendingEntries]);
+ const pagedHistory=useGymHistory(offlineMode?null:serverData,target?.id??'',activeExercise,view==='workout'?activeWorkout:'',
+  view==='workout'?'timed_set':historyKind);
+ const exerciseEntries=data?.entries.filter(e=>e.exercise_id===activeExercise)??[];
+ const weightEntries=historyEntries(exerciseEntries,'weight');
+ const recordCandidates=pagedHistory.page?.record?[pagedHistory.page.record,...weightEntries]:weightEntries;
+ const record=recordCandidates.length?recordCandidates.reduce((best,e)=>e.weight>best.weight?e:best):null;
+ const historyRecords=historySummary?.exercises.find(row=>row.id===activeExercise);
+ const scopedLocal=pagedHistory.page?pendingEntries: data?.entries??[];
+ const localPage=scopedLocal.filter(entry=>activeExercise?entry.exercise_id===activeExercise:entry.workout_id===activeWorkout);
+ const currentHistoryKind=view==='workout'?'timed_set':historyKind;
+ const localMatches=historyEntries(localPage,currentHistoryKind);
+ const pageEntries=pagedHistory.page?.entries;
+ const pageIds=new Set(pageEntries?.map(entry=>entry.id));
+ const unsyncedMatches=pageEntries?localMatches.filter(entry=>!pageIds.has(entry.id)):[];
+ const displayedHistory=pagedHistory.page?
+  [...pagedHistory.page.entries,...unsyncedMatches].sort(compareEntriesNewest):
+  localMatches;
+ const cardioEntries=pagedHistory.page?.cardioEntries;
+ const cardioSample=cardioEntries?[
+  ...cardioEntries,
+  ...pendingEntries.filter(entry=>entry.exercise_id===activeExercise&&entry.kind==='cardio'&&
+   !cardioEntries.some(row=>row.id===entry.id)),
+ ].sort(compareEntriesNewest).slice(0,100):exerciseEntries;
+ const historyProgress=historySummary&&(pagedHistory.failed||pagedHistory.page?.next)?
+  <div className="settings-actions">
+   {pagedHistory.failed&&<><span role="alert">Impossibile caricare lo storico.</span>
+    <button className="btn btn-outline" onClick={pagedHistory.retry}>Riprova lo storico</button></>}
+   {!pagedHistory.failed&&pagedHistory.page?.next&&
+    <button className="btn btn-outline" onClick={pagedHistory.loadMore}>Mostra registrazioni precedenti</button>}
+  </div>:null;
+ const weightRecordIds=useMemo(()=>new Set([...(data?.historySummary?.recordExerciseIds??[]),
+  ...historyEntries(data?.entries??[],'weight').map(entry=>entry.exercise_id)]),[data?.entries,data?.historySummary]);
+ const recordedExerciseIds=useMemo(()=>new Set([...(data?.historySummary?.recordedExerciseIds??[]),
+  ...(data?.entries??[]).map(entry=>entry.exercise_id)]),[data?.entries,data?.historySummary]);
+ const weightRecordCount=data?.exercises.filter(e=>weightRecordIds.has(e.id)).length??0;
  const resetView=(v:string)=>{void navigate({view:v,memberId:adminMode&&v!=='exercises'?'':route.memberId});setQuery('');setFilter('all');setMuscle('all');setEquipmentFilter('all');};
  const switchMode=(m:string)=>{void navigate({mode:m,view:'home',memberId:''});setQuery('');setFilter('all');setEquipmentFilter('all');};
  function createOther(index:number,name:string){if(offlineMode){toast.error('Connettiti a Internet per creare un esercizio.');return;}exerciseTarget.current=index;setExerciseDraft({name:name.trim().slice(0,100),muscle:'Full body',description:'',shared:!!workoutDraft?.official});}
- function startWorkoutDraft(draft:WorkoutDraft){
+ const workoutEditorTrigger=useRef<HTMLElement|null>(null);
+ const restoreWorkoutEditorFocus=useRef(false);
+ function startWorkoutDraft(draft:WorkoutDraft,trigger?:HTMLElement|null){
+  workoutEditorTrigger.current=trigger??(document.activeElement instanceof HTMLElement?document.activeElement:null);
+  restoreWorkoutEditorFocus.current=false;
   draftBaseline.current=JSON.stringify(draft);
   setWorkoutDraft(draft);
  }
  function closeWorkoutDraft(){
-  if(!busy&&(!dirtyWorkout||window.confirm('Vuoi scartare le modifiche alla scheda?')))setWorkoutDraft(null);
+  if(!busy&&(!dirtyWorkout||window.confirm('Vuoi scartare le modifiche alla scheda?'))){
+   restoreWorkoutEditorFocus.current=true;
+   setWorkoutDraft(null);
+  }
  }
  function newWorkout(official=false,memberId=official?'':member?.id||''){startWorkoutDraft({official,memberId,title:'',description:'',items:[]});}
  function draftItem(item:WorkoutItem):DraftItem {
@@ -451,32 +613,49 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
   startWorkoutDraft({id:w.id,version:w.version,official:!!w.official,memberId:w.member_id,title:w.title,description:w.description,
    items:(data?.items.filter(item=>item.workout_id===w.id)??[]).map(draftItem)});
  }
- function startWorkoutImport(draft:ImportedWorkoutDraft,exercises:Exercise[]){
-  startWorkoutDraft({...draft,importedPrivateExercises:exercises.filter(exercise=>exercise.owner_id===draft.memberId)});
+ function startWorkoutImport(draft:ImportedWorkoutDraft,exercises:Exercise[],trigger:HTMLButtonElement|null){
+  startWorkoutDraft({...draft,importedPrivateExercises:exercises.filter(exercise=>exercise.owner_id===draft.memberId)},trigger);
  }
- function startWorkoutVariant(source:Workout,items:WorkoutItem[]){
-  if(!data||!isSelf||source.member_id!==member?.id||!source.official||source.archived||!items.length)return;
-  const ordinal=data.workouts.reduce((max,row)=>row.variant_of_workout_id===source.id?Math.max(max,row.variant_number??0):max,0)+1;
-  const title=workoutVariantTitle(ordinal,source.title);
-  const recentWeights=data.entries.filter(entry=>(entry.kind??'weight')==='weight'&&entry.workout_id===source.id);
-  const variants=items.map(item=>{
-   const {id,...draft}=draftItem(item);
-   const exercise=exMap.get(item.exercise_id);
-   const machine=data.machines.find(row=>row.id===item.machine_id);
-   const available=exercise&&!exercise.archived&&(draft.type==='free'||
-    (machine?.status==='available'&&machine.exercise_id===item.exercise_id));
-   const currentLoad=data.annotations.find(annotation=>annotation.item_id===id)?.weight;
-   const uniqueExercise=items.filter(row=>row.exercise_id===item.exercise_id).length===1;
-   const lastLoad=recentWeights.find(entry=>entry.exercise_id===item.exercise_id&&
-    (entry.workout_item_id===id||(!entry.workout_item_id&&uniqueExercise)))?.weight;
-   const weight=currentLoad??lastLoad??item.target_weight;
-   return {
-    ...draft,weight:weight==null?'':String(weight),
-    ...(!available?{exerciseId:'',machineId:'',unavailableLabel:machine?.name||item.machine_name||exercise?.name||'Esercizio'}:{}),
-   };
-  });
-  startWorkoutDraft({official:false,memberId:source.member_id,title,description:source.description,items:variants,
-   variant:{sourceId:source.id,defaultTitle:title,operationId:crypto.randomUUID()}});
+ async function startWorkoutVariant(source:Workout,items:WorkoutItem[],trigger?:HTMLElement){
+  if(!data||!isSelf||source.member_id!==member?.id||!source.official||source.archived||!items.length||variantRequest.current)return;
+  const request=new AbortController();
+  variantRequest.current=request;
+  setVariantLoading(true);
+  try{
+   const response=await fetch('/api/gym?variant='+encodeURIComponent(source.id),{cache:'no-store',signal:request.signal});
+   if(!response.ok)throw new Error('Impossibile recuperare i carichi della scheda. Riprova.');
+   const {entries:serverWeights}=await response.json() as {entries:Entry[]};
+   if(request.signal.aborted)return;
+   const weights=new Map(pendingEntries.filter(entry=>(entry.kind??'weight')==='weight'&&entry.workout_id===source.id)
+    .map(entry=>[entry.id,entry]));
+   for(const entry of serverWeights)weights.set(entry.id,entry);
+   const recentWeights=[...weights.values()].sort(compareEntriesNewest);
+   const ordinal=data.workouts.reduce((max,row)=>row.variant_of_workout_id===source.id?Math.max(max,row.variant_number??0):max,0)+1;
+   const title=workoutVariantTitle(ordinal,source.title);
+   const variants=items.map(item=>{
+    const {id,...draft}=draftItem(item);
+    const exercise=exMap.get(item.exercise_id);
+    const machine=data.machines.find(row=>row.id===item.machine_id);
+    const available=exercise&&!exercise.archived&&(draft.type==='free'||
+     (machine?.status==='available'&&machine.exercise_id===item.exercise_id));
+    const annotation=data.annotations.find(row=>row.item_id===id);
+    const uniqueExercise=items.filter(row=>row.exercise_id===item.exercise_id).length===1;
+    const history=recentWeights.filter(entry=>entry.exercise_id===item.exercise_id&&
+     (entry.workout_item_id===id||(!entry.workout_item_id&&uniqueExercise)));
+    const weight=variantLoad(item,annotation,history);
+    return {
+     ...draft,weight:weight==null?'':String(weight),
+     ...(!available?{exerciseId:'',machineId:'',unavailableLabel:machine?.name||item.machine_name||exercise?.name||'Esercizio'}:{}),
+    };
+   });
+   startWorkoutDraft({official:false,memberId:source.member_id,title,description:source.description,items:variants,
+    variant:{sourceId:source.id,defaultTitle:title,operationId:crypto.randomUUID()}},trigger);
+  }catch{
+   if(!request.signal.aborted)toast.error('Impossibile recuperare i carichi della scheda. Riprova.');
+  }finally{
+   variantRequest.current=null;
+   setVariantLoading(false);
+  }
  }
  async function saveWorkoutDraft(draft:WorkoutDraft){
   const {variant,importedPrivateExercises,id,version,official,memberId,title,description}=draft;
@@ -504,9 +683,32 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
   });
  }
  function deleteExercise(e:Exercise){setConfirm({title:'Eliminare '+e.name+'?',description:e.owner_id?'L’esercizio sarà rimosso dal catalogo. Le schede e le progressioni già registrate saranno conservate.':'Gli esercizi già usati nelle schede o nello storico non possono essere eliminati.',run:async()=>{await mutate({action:'delete-exercise',id:e.id},'Esercizio eliminato');if(exerciseView)setView('catalog');}});}
- function newLog(eid:string,item?:WorkoutItem){const annotation=data?.annotations.find(a=>a.item_id===item?.id),machine=data?.machines.find(m=>m.id===item?.machine_id),personalWeight=machine?mergeMachineSettings(machine.settings,data?.machineSettings.find(s=>s.machine_id===machine.id)?.fields).find(f=>f.id==='weight'||/^peso/i.test(f.label))?.value:undefined;setLogDraft({kind:exMap.get(eid)?.muscle==='Cardio'?'cardio':'weight',duration:'',distance:'',speed:'',exerciseId:eid,workoutId:item?.workout_id||'',itemId:item?.id,weight:annotation?.weight!=null?String(annotation.weight):personalWeight&&Number.isFinite(numeric(personalWeight))?personalWeight:item?.target_weight!=null?String(item.target_weight):'',reps:item?.reps.match(/\d+/)?.[0]||'',sets:item?String(item.sets):'1',note:annotation?.note||'',date:today()});}
+ function newLog(exerciseId:string,item?:WorkoutItem,personalDraft?:CardLogDraft){
+  const annotation=data?.annotations.find(row=>row.item_id===item?.id);
+  const machine=data?.machines.find(row=>row.id===item?.machine_id);
+  const machineWeight=machine?mergeMachineSettings(machine.settings,data?.machineSettings.find(row=>row.machine_id===machine.id)?.fields)
+   .find(field=>field.id==='weight'||/^peso/i.test(field.label))?.value:undefined;
+  const load=machineWeight?.trim()?numeric(machineWeight):NaN;
+  const weight=annotation?.weight??(load>=0&&load<=2000?load:item?.target_weight);
+  setLogDraft({kind:exMap.get(exerciseId)?.muscle==='Cardio'?'cardio':'weight',duration:'',distance:'',speed:'',exerciseId,
+   workoutId:item?.workout_id||'',itemId:item?.id,weight:personalDraft?.weight??(weight==null?'':String(weight)),
+   reps:item?.reps.match(/\d+/)?.[0]||'',sets:item?String(item.sets):'1',note:personalDraft?.note??annotation?.note??'',date:today(),
+   annotationRevision:personalDraft?.revision,onLogged:personalDraft?.onLogged});
+ }
+ async function saveLog(draft:LogDraft){
+  const {onLogged,...fields}=draft;
+  const isWeight=fields.kind==='weight',isCardio=fields.kind==='cardio';
+  const weight=isWeight?numeric(fields.weight):0;
+  await mutate({action:'entry',...fields,workoutId:fields.workoutId||null,weight,
+   reps:isWeight?Number(fields.reps):1,sets:isCardio?1:Number(fields.sets),
+   duration:isWeight?null:numeric(fields.duration)*(isCardio?60:1),
+   distance:isCardio&&fields.distance?numeric(fields.distance):null,speed:isCardio&&fields.speed?numeric(fields.speed):null},
+   'Progressione registrata');
+  if(isWeight)onLogged?.(String(weight),fields.note.trim());
+  setLogDraft(null);
+ }
  function archiveWorkout(w:Workout){setConfirm({title:w.archived?'Ripristinare questa scheda?':'Archiviare questa scheda?',description:w.archived?'La scheda tornerà tra quelle attive.':'La scheda uscirà dall’elenco attivo. Lo storico dei carichi resterà disponibile.',run:async()=>{await mutate({action:'archive',id:w.id,archived:!w.archived},w.archived?'Scheda ripristinata':'Scheda archiviata');setView(adminMode?'official':'workouts');}});}
- function cards(list:Workout[],officialList=false){return <div className="workout-grid">{list.map((w,index)=>{const items=data?.items.filter(i=>i.workout_id===w.id)??[],groups=[...new Set(items.map(i=>exMap.get(i.exercise_id)?.muscle).filter(Boolean))];return <button key={w.id} className={'workout-card '+(w.official?'official-card':'personal-card')+(w.archived?' archived-card':'')} onClick={()=>openWorkout(w)}><div className="card-top"><span className={'tag '+(w.official?'tag-red':'')}>{w.official?<ShieldCheck size={13}/>:<Pencil size={13}/>} {w.archived?'ARCHIVIATA':w.official?'UFFICIALE':'PERSONALE'}</span><span className="card-number">{String(index+1).padStart(2,'0')}</span></div><h3>{w.title}</h3>{w.variant_of_workout_id&&<small className="workout-variant-badge">Variante di scheda ufficiale</small>}<p>{officialList?w.member_name:groups.length?groups.join(' · '):'Allenamento personalizzato'}</p><div className="card-bottom"><span><Dumbbell size={15}/>{officialList?'Assegnata dal trainer':items.length+' esercizi'}</span><span className="card-open"><ChevronRight size={19}/></span></div></button>;})}</div>;}
+ function cards(list:Workout[],officialList=false){return <div className="workout-grid">{list.map((w,index)=>{const items=data?.items.filter(i=>i.workout_id===w.id)??[],groups=[...new Set(items.map(i=>exMap.get(i.exercise_id)?.muscle).filter(Boolean))];return <button key={w.id} id={'workout-card-'+w.id} className={'workout-card '+(w.official?'official-card':'personal-card')+(w.archived?' archived-card':'')} onClick={()=>openWorkout(w)}><div className="card-top"><span className={'tag '+(w.official?'tag-red':'')}>{w.official?<ShieldCheck size={13}/>:<Pencil size={13}/>} {w.archived?'ARCHIVIATA':w.official?'UFFICIALE':'PERSONALE'}</span><span className="card-number">{String(index+1).padStart(2,'0')}</span></div><h3>{w.title}</h3>{w.variant_of_workout_id&&<small className="workout-variant-badge">Variante di scheda ufficiale</small>}<p>{officialList?w.member_name:groups.length?groups.join(' · '):'Allenamento personalizzato'}</p><div className="card-bottom"><span><Dumbbell size={15}/>{officialList?'Assegnata dal trainer':items.length+' esercizi'}</span><span className="card-open"><ChevronRight size={19}/></span></div></button>;})}</div>;}
  function recent(){const recent=data?.entries.slice(0,4)??[];return <section className="panel"><div className="panel-title"><h2>Ultime progressioni</h2><Activity size={19}/></div>{recent.length?recent.map(e=><button className="recent-row" key={e.id} onClick={()=>openExercise(e.exercise_id)}><span className="mini-icon"><Dumbbell size={18}/></span><div><strong>{exMap.get(e.exercise_id)?.name||'Esercizio'}</strong><span>{date(e.performed_at)} · {e.kind==='timed_set'?'Tempo · serie '+e.series_number:e.kind==='cardio'?'Cardio':e.kind==='stretch'?'Allungamento · '+e.sets+' serie':e.kind==='contraction'?'Contrazione · '+e.sets+' serie':e.sets+' × '+e.reps+' rip.'}</span></div><b>{entryLabel(e)}</b></button>):<div className="inline-empty"><TrendingUp size={30}/><strong>Ogni progresso conta.</strong><p>Registra un carico da una scheda o dalla pagina dell’esercizio.</p><button className="btn btn-quiet" onClick={()=>setView('exercises')}>Apri esercizi</button></div>}</section>;}
 
  // Browser tools share the same authenticated API and visible navigation.
@@ -521,7 +723,7 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
 
  if(offlineShell&&!localData)return <div className="entry-page"><Brand/><div className="loading-card">
   <h1>{offline.ready?'Schede offline non disponibili':'Caricamento delle schede salvate'}</h1>
-  {offline.ready&&<><p>{offline.error||'Accedi online su questo browser per preparare le tue schede.'}</p>
+  {offline.ready&&<><p>{offline.error||'Accedi online. Per aprire le schede offline, attiva la copia nelle impostazioni di un dispositivo personale.'}</p>
   {offline.online&&<button className="btn btn-primary" onClick={()=>window.location.assign(window.location.origin)}>Vai all’accesso</button>}</>}
  </div></div>;
  if(!signedIn||activationToken)return <GymLogin googleClientId={googleClientId} activationToken={activationToken} onDismiss={dismissActivation} chatgptEnabled={chatgptEnabled}/>;
@@ -555,51 +757,101 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
  const editorExercises=workoutDraft?.importedPrivateExercises
   ? [...data.exercises,...workoutDraft.importedPrivateExercises.filter(exercise=>!exMap.has(exercise.id))]
   : data.exercises;
+ const editedMember=memberDraft?.id===memberEditBaseline?.id?memberEditBaseline:undefined;
+ const selectedRecipient=workoutDraft?.memberId===target?.id?target:workoutDraft?.memberId===member?.id?member:undefined;
+ const assignmentRecipients=selectedRecipient&&!recipientList.recipients.some(account=>account.id===selectedRecipient.id)
+  ? [...recipientList.recipients,selectedRecipient] : recipientList.recipients;
+ const memberAccessChanged=!!memberDraft&&(memberDraft.role!==(editedMember?.role??'user')||
+  memberDraft.status!==(editedMember?.status??'active'));
  const pageTitle=view==='settings'?'Impostazioni':view==='home'?(adminMode?'La tua palestra':'Il tuo allenamento'):view==='members'?'Iscritti':view==='notifications'?'Notifiche':view==='official'?'Schede ufficiali':view==='workouts'?'Le mie schede':view==='statistics'?'Statistiche':recordList?'Record attivi':view==='exercises'?'Esercizi e record':view==='machines'?'Macchinari':view==='catalog'?(adminMode?'Gestione esercizi':'Catalogo esercizi'):view==='workout'?workout?.title||'Scheda':exercise?.name||'Esercizio';
  const targetExternal=target?.id!==member?.id;
  const backLink=view==='record'?{view:'records',label:'Tutti i record'}
   :exerciseView||recordList?{view:'exercises',label:'Tutti gli esercizi'}
   :view==='workout'?{view:adminMode?'official':'workouts',label:'Tutte le schede'}:null;
- const catalogBase=data.exercises.filter(e=>!e.archived&&(!recordList||weightRecordIds.has(e.id))&&(!adminMode||view!=='catalog'||!e.owner_id)),catalogVisible=catalogBase.filter(e=>equipmentFilter==='all'||(e.equipment||'free')===equipmentFilter);
+ const catalogBase=data.exercises.filter(exercise=>{
+  if(recordList)return weightRecordIds.has(exercise.id);
+  if(exercise.archived)return view==='exercises'&&isSelf&&recordedExerciseIds.has(exercise.id);
+  return !adminMode||view!=='catalog'||!exercise.owner_id;
+ });
+ const catalogVisible=catalogBase.filter(exercise=>equipmentFilter==='all'||(exercise.equipment||'free')===equipmentFilter);
  return <SidebarProvider style={{'--sidebar-width':'244px'} as React.CSSProperties}><SideNav view={view} mode={adminMode?'admin':'user'} name={member!.name} email={member!.email} photoUrl={photoUrl} onView={resetView} onMode={switchMode} isAdmin={!!isAdmin} offline={offlineMode} inviteCount={inviteCount} onLogout={()=>void logout()}/><main className="app-main"><header className="topbar"><div className="topbar-left"><SidebarTrigger className="sidebar-trigger"/><span className="topbar-label">{adminMode?'AMMINISTRAZIONE':'AREA ATLETA'}</span><span className="topbar-divider">/</span><span>Iron House Gym Osimo</span></div><div className="topbar-date"><CalendarDays size={16}/><span>{new Date().toLocaleDateString('it-IT',{day:'numeric',month:'long',year:'numeric'})}</span>{loading&&<LoaderCircle size={16} className="spin"/>}</div></header><div className="workspace">{!isAdmin&&(view!=='settings'||!!localState?.issues.length||(offlineShell&&offline.online))&&<OfflineStatus state={localState} disconnected={!offline.online||networkFailed} shell={offlineShell} syncing={offline.syncing} error={offline.error} copyEnabled={offline.copyEnabled} onRetrySnapshot={serverData?()=>void snapshot(serverData):undefined} onManageCopy={view!=='settings'?()=>resetView('settings'):undefined} onSync={syncNow} onResolve={resolvePending}/>}
  {networkFailed&&<div className="error-banner" role="status"><span>{localState?'Server non disponibile. Puoi usare la copia salvata sul dispositivo.':'Server non disponibile.'}</span><button onClick={()=>run(()=>load())}>Riprova online</button>{!offlineMode&&localState&&<button onClick={()=>setOpenSaved(true)}>Apri le schede salvate</button>}</div>}
- {error&&!offlineMode&&!networkFailed&&<div className="error-banner" role="alert"><span>{error}</span><button onClick={()=>run(()=>load(selectedId.current))}>Riprova</button></div>}{targetExternal&&<div className="member-banner"><Users size={18}/><span>Profilo di <strong>{target?.name}</strong></span><button onClick={()=>setView('exercises')}>Esercizi e record<TrendingUp size={16}/></button><button onClick={()=>{void navigate({view:'members',memberId:''});}}>Torna agli iscritti<X size={16}/></button></div>}<div className="page-heading"><div>{backLink&&<button className="back-link" onClick={()=>setView(backLink.view)}><ChevronLeft size={15}/>{backLink.label}</button>}<span className="eyebrow">{view==='home'?'BENTORNATO, '+member!.name.split(' ')[0].toUpperCase():adminMode?'IRON HOUSE · GESTIONE':'IRON HOUSE · TRAINING'}</span><h1>{pageTitle}</h1>{view==='home'&&<p>{adminMode?'Iscritti e programmi, sotto controllo.':'Un allenamento alla volta. Un progresso in più.'}</p>}{view==='exercises'&&<p>Il tuo carico migliore. Ogni passo per arrivarci.</p>}</div><div className="heading-actions">{view==='home'&&isAdmin&&!adminMode&&<button className="btn btn-outline" onClick={()=>switchMode('admin')}><ShieldCheck size={18}/>Gestione palestra</button>}{view==='machines'&&adminMode&&isAdmin&&<button className="btn btn-primary" onClick={()=>setMachineDraft({name:'',muscle:'Full body',description:'',status:'available',settings:defaultMachineFields('')})}><Plus size={18}/>Nuovo macchinario</button>}{['home','workouts'].includes(view)&&!adminMode&&<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={18}/>Nuova scheda</button>}{['home','members'].includes(view)&&adminMode&&<button className="btn btn-primary" onClick={()=>setMemberDraft({name:'',email:'',role:'user',status:'active'})}><Plus size={18}/>Aggiungi iscritto</button>}{view==='workouts'&&adminMode&&targetExternal&&<button className="btn btn-primary" onClick={()=>newWorkout(true,target!.id)}><Plus size={18}/>Assegna scheda ufficiale</button>}{view==='official'&&<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={18}/>Nuova scheda ufficiale</button>}{(view==='exercises'||view==='catalog')&&!offlineMode&&(isSelf||adminMode)&&<button className="btn btn-outline" onClick={()=>setExerciseDraft({name:'',muscle:'Full body',description:'',shared:adminMode})}><Plus size={18}/>Nuovo esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&exercise.owner_id===member?.id&&<button className="btn btn-outline" onClick={()=>deleteExercise(exercise)}><Trash2 size={17}/>Elimina esercizio</button>}{exerciseView&&isSelf&&exercise&&<button className="btn btn-primary" onClick={()=>newLog(exercise.id)}><Plus size={18}/>Registra progressione</button>}{view==='workout'&&workout&&<>{(workout.official?isAdmin:isSelf)&&<>{!offlineMode&&<button className="btn btn-outline" disabled={busy} onClick={()=>archiveWorkout(workout)}>{workout.archived?<RotateCcw size={17}/>:<Archive size={17}/>}<span>{workout.archived?'Ripristina':'Archivia'}</span></button>}{!workout.archived&&<button className="btn btn-primary" onClick={()=>editWorkout(workout)}><Pencil size={17}/>Modifica scheda</button>}</>}</>}</div></div>
- {view==='home'&&<><div className="stat-grid">{adminMode?<><Stat label="ISCRITTI ATTIVI" value={String(data.members.filter(m=>m.status==='active').length).padStart(2,'0')} detail="Atleti e amministratori" icon={<Users/>}/><Stat label="SCHEDE UFFICIALI" value={String(data.adminWorkouts.filter(w=>!w.archived).length).padStart(2,'0')} detail="Programmi attivi" icon={<ClipboardList/>}/><Stat label="PROGRESSIONI" value={String(data.members.reduce((n,m)=>n+(m.entry_count||0),0)).padStart(2,'0')} detail="Registrate dagli iscritti" icon={<TrendingUp/>}/></>:<><Stat label="SCHEDE ATTIVE" value={String(active.length).padStart(2,'0')} detail={`${active.filter(w=>w.official).length} ufficiali · ${active.filter(w=>!w.official).length} personali`} icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('workouts')}/><Stat label="GIORNI DI ALLENAMENTO" value={String(workoutDays.length).padStart(2,'0')} detail="Con almeno un allenamento registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('statistics')}/><Stat label="RECORD DI CARICO" value={String(weightRecordCount).padStart(2,'0')} detail="Esercizi con un carico registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('records')}/></>}</div>{adminMode?<><AdminAdoption/><div className="section-heading"><h2>Gli iscritti</h2><button className="text-button" onClick={()=>setView('members')}>Visualizza tutti<ChevronRight size={16}/></button></div><MemberTable viewerId={member!.id} members={data.members.slice(0,5)} onOpen={m=>{void navigate({view:'workouts',memberId:m.id});}} onEdit={setMemberDraft} onAccess={setAccessMember}/><div className="section-heading"><h2>Le ultime schede ufficiali</h2><button className="text-button" onClick={()=>setView('official')}>Tutte le schede<ChevronRight size={16}/></button></div>{data.adminWorkouts.length?cards(data.adminWorkouts.filter(w=>!w.archived).slice(0,3),true):<EmptyState title="Il prossimo programma parte da qui" description="Crea una scheda ufficiale e assegnala a un iscritto." action={<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={16}/>Crea scheda ufficiale</button>}/>}</>:<div className="home-columns"><section><div className="section-heading"><h2>Le tue schede</h2><button className="text-button" onClick={()=>setView('workouts')}>Visualizza tutte<ChevronRight size={16}/></button></div>{active.length?cards(active.slice(0,4)):<EmptyState title="Pronto per la prima scheda?" description="Le schede del trainer appariranno qui. Puoi già creare una scheda personale." action={<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={16}/>Crea scheda</button>}/>}<div className="training-note"><LockKeyhole size={19}/><div><strong>Il programma del trainer, i tuoi appunti.</strong><p>Nelle schede ufficiali aggiungi carichi e note personali. Le indicazioni della palestra restano sempre riconoscibili.</p></div></div></section><aside>{recent()}<section className="record-callout"><Trophy size={24}/><span className="eyebrow">LA TUA PROGRESSIONE</span><h3>Supera il tuo<br/>ultimo allenamento.</h3><p>Ritrova carichi, record e note di ogni esercizio.</p><button className="text-button" onClick={()=>setView('exercises')}>Esplora i tuoi record<ChevronRight size={16}/></button></section></aside></div>}</>}
+ {error&&!offlineMode&&!networkFailed&&<div className="error-banner" role="alert"><span>{error}</span><button onClick={()=>run(()=>load(selectedId.current))}>Riprova</button></div>}{targetExternal&&<div className="member-banner"><Users size={18}/><span>Profilo di <strong>{target?.name}</strong></span><button onClick={()=>setView('exercises')}>Esercizi e record<TrendingUp size={16}/></button><button onClick={()=>{void navigate({view:'members',memberId:''});}}>Torna agli iscritti<X size={16}/></button></div>}<div className="page-heading"><div>{backLink&&<button className="back-link" onClick={()=>setView(backLink.view)}><ChevronLeft size={15}/>{backLink.label}</button>}<span className="eyebrow">{view==='home'?'BENTORNATO, '+member!.name.split(' ')[0].toUpperCase():adminMode?'IRON HOUSE · GESTIONE':'IRON HOUSE · TRAINING'}</span><h1 ref={pageHeading} tabIndex={-1}>{pageTitle}</h1>{view==='home'&&<p>{adminMode?'Iscritti e programmi, sotto controllo.':'Un allenamento alla volta. Un progresso in più.'}</p>}{view==='exercises'&&<p>Il tuo carico migliore. Ogni passo per arrivarci.</p>}</div><div className="heading-actions">{view==='home'&&isAdmin&&!adminMode&&<button className="btn btn-outline" onClick={()=>switchMode('admin')}><ShieldCheck size={18}/>Gestione palestra</button>}{view==='machines'&&adminMode&&isAdmin&&<button className="btn btn-primary" onClick={()=>setMachineDraft({name:'',muscle:'Full body',description:'',status:'available',settings:defaultMachineFields('')})}><Plus size={18}/>Nuovo macchinario</button>}{['home','workouts'].includes(view)&&!adminMode&&<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={18}/>Nuova scheda</button>}{['home','members'].includes(view)&&adminMode&&<button className="btn btn-primary" onClick={()=>setMemberDraft({name:'',email:'',role:'user',status:'active'})}><Plus size={18}/>Aggiungi iscritto</button>}{view==='workouts'&&adminMode&&targetExternal&&<button className="btn btn-primary" onClick={()=>newWorkout(true,target!.id)}><Plus size={18}/>Assegna scheda ufficiale</button>}{view==='official'&&<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={18}/>Nuova scheda ufficiale</button>}{(view==='exercises'||view==='catalog')&&!offlineMode&&(isSelf||adminMode)&&<button className="btn btn-outline" onClick={()=>setExerciseDraft({name:'',muscle:'Full body',description:'',shared:adminMode})}><Plus size={18}/>Nuovo esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&exercise.owner_id===member?.id&&<button className="btn btn-outline" onClick={()=>deleteExercise(exercise)}><Trash2 size={17}/>Elimina esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&<button className="btn btn-primary" onClick={()=>newLog(exercise.id)}><Plus size={18}/>Registra progressione</button>}{view==='workout'&&workout&&<>{(workout.official?isAdmin:isSelf)&&<>{!offlineMode&&<button className="btn btn-outline" disabled={busy} onClick={()=>archiveWorkout(workout)}>{workout.archived?<RotateCcw size={17}/>:<Archive size={17}/>}<span>{workout.archived?'Ripristina':'Archivia'}</span></button>}{!workout.archived&&<button className="btn btn-primary" onClick={()=>editWorkout(workout)}><Pencil size={17}/>Modifica scheda</button>}</>}</>}</div></div>
+ {view==='home'&&<><div className="stat-grid">{adminMode?<><Stat label="ISCRITTI ATTIVI" value={String((data.adminSummary?.activeMembers??data.members.filter(m=>m.status==='active').length)).padStart(2,'0')} detail="Atleti e amministratori" icon={<Users/>}/><Stat label="SCHEDE UFFICIALI" value={String((data.adminSummary?.activeOfficialWorkouts??data.adminWorkouts.filter(w=>!w.archived).length)).padStart(2,'0')} detail="Programmi attivi" icon={<ClipboardList/>}/><Stat label="PROGRESSIONI" value={String((data.adminSummary?.entries??data.members.reduce((n,m)=>n+(m.entry_count||0),0))).padStart(2,'0')} detail="Registrate dagli iscritti" icon={<TrendingUp/>}/></>:<><Stat label="SCHEDE ATTIVE" value={String(active.length).padStart(2,'0')} detail={`${active.filter(w=>w.official).length} ufficiali · ${active.filter(w=>!w.official).length} personali`} icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('workouts')}/><Stat label="GIORNI DI ALLENAMENTO" value={String(workoutDays.length).padStart(2,'0')} detail="Con almeno un allenamento registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('statistics')}/><Stat label="RECORD DI CARICO" value={String(weightRecordCount).padStart(2,'0')} detail="Esercizi con un carico registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('records')}/></>}</div>{adminMode?<><AdminAdoption/><div className="section-heading"><h2>Gli iscritti</h2><button className="text-button" onClick={()=>setView('members')}>Visualizza tutti<ChevronRight size={16}/></button></div><MemberTable viewerId={member!.id} members={data.members.slice(0,5)} onOpen={m=>{void navigate({view:'workouts',memberId:m.id});}} onEdit={openMemberEditor} onAccess={setAccessMember}/><div className="section-heading"><h2>Le ultime schede ufficiali</h2><button className="text-button" onClick={()=>setView('official')}>Tutte le schede<ChevronRight size={16}/></button></div>{data.adminWorkouts.length?cards(data.adminWorkouts.filter(w=>!w.archived).slice(0,3),true):<EmptyState title="Il prossimo programma parte da qui" description="Crea una scheda ufficiale e assegnala a un iscritto." action={<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={16}/>Crea scheda ufficiale</button>}/>}</>:<div className="home-columns"><section><div className="section-heading"><h2>Le tue schede</h2><button className="text-button" onClick={()=>setView('workouts')}>Visualizza tutte<ChevronRight size={16}/></button></div>{active.length?cards(active.slice(0,4)):<EmptyState title="Pronto per la prima scheda?" description="Le schede del trainer appariranno qui. Puoi già creare una scheda personale." action={<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={16}/>Crea scheda</button>}/>}<div className="training-note"><LockKeyhole size={19}/><div><strong>Il programma del trainer, i tuoi appunti.</strong><p>Nelle schede ufficiali aggiungi carichi e note personali. Le indicazioni della palestra restano sempre riconoscibili.</p></div></div></section><aside>{recent()}<section className="record-callout"><Trophy size={24}/><span className="eyebrow">LA TUA PROGRESSIONE</span><h3>Supera il tuo<br/>ultimo allenamento.</h3><p>Ritrova carichi, record e note di ogni esercizio.</p><button className="text-button" onClick={()=>setView('exercises')}>Esplora i tuoi record<ChevronRight size={16}/></button></section></aside></div>}</>}
  {view==='settings'&&<MemberSettings member={member!} offline={!canManageAccount} provider={provider} googleClientId={googleClientId}
   onOpenPassword={()=>setAccessMember(member!)}
   onPhotoChange={hasPhoto=>setPhotoChange(previous=>({memberId:member!.id,hasPhoto,revision:(previous?.revision??0)+1}))}
-  workoutImport={<WorkoutCsvImport key={member!.id} member={member!} members={data.members} exercises={data.exercises}
-   machines={data.machines} offline={!canManageAccount} onDraft={startWorkoutImport}/>}
-  localCopy={<LocalCopySettings isAdmin={member!.role==='admin'} state={localState} copyEnabled={offline.copyEnabled}
+  workoutImport={<WorkoutCsvImport key={member!.id} member={member!} members={recipientList.recipients} exercises={data.exercises}
+   machines={data.machines} offline={!canManageAccount} onDraft={startWorkoutImport}
+   recipientsLoading={recipientList.loading} recipientsFailed={recipientList.failed} onRetryRecipients={recipientList.retry}/>}
+  localCopy={<LocalCopySettings isAdmin={member!.role==='admin'} state={localState} copyEnabled={offline.copyEnabled} pendingRecovery={offline.pendingRecovery}
    disconnected={!canManageAccount} syncing={offline.syncing} error={offline.error} onSync={syncNow}
    onRefresh={canManageAccount?async()=>{await load();}:undefined}
-   onChangeCopy={async enabled=>{
-    const verified=enabled?await load():data;
+   onChangeCopy={async (enabled,discard)=>{
+    const verified=enabled||discard?await load():data;
     if(!verified||verified.member?.id!==member!.id)throw new Error('Accedi di nuovo per gestire la copia locale.');
-    await offline.changeCopy(verified,enabled);
+    await offline.changeCopy(verified,enabled,discard);
     if(!enabled)await closeWorkoutNotification().catch(()=>{});
+   }}
+   onExport={async()=>{
+    const verified=await load();
+    if(verified?.member?.id!==member!.id)throw new Error('Accedi di nuovo per scaricare le modifiche locali.');
+    const queue=await offline.exportQueue(member!.id);
+    const url=URL.createObjectURL(new Blob([JSON.stringify(queue,null,2)],{type:'application/json'}));
+    const link=document.createElement('a');
+    link.href=url;link.download='iron-house-modifiche-locali.json';link.click();
+    window.setTimeout(()=>URL.revokeObjectURL(url),1000);
    }}/>}
  />}
- {view==='statistics'&&<TrainingStatistics days={workoutDays} total={data.entries.length} today={today()} offline={offlineMode}/>}
- {(view==='workouts'||view==='official')&&<><div className="list-toolbar"><Tabs value={filter} onValueChange={setFilter}><TabsList className="filter-tabs">{(view==='official'?[['all','Attive'],['archived','Archiviate']]:[['all','Tutte'],['official','Ufficiali'],['personal','Personali'],['archived','Archiviate']]).map(([v,l])=><TabsTrigger key={v} value={v}>{l}</TabsTrigger>)}</TabsList></Tabs><div className="search-field"><Search size={17}/><input aria-label="Cerca una scheda" placeholder="Cerca una scheda…" value={query} onChange={e=>setQuery(e.target.value)}/></div></div>{(()=>{const list=(view==='official'?data.adminWorkouts:data.workouts).filter(w=>(filter==='archived'?!!w.archived:!w.archived)&&(filter!=='official'||!!w.official)&&(filter!=='personal'||!w.official)&&(w.title+' '+(w.member_name||'')).toLowerCase().includes(query.toLowerCase()));return list.length?cards(list,view==='official'):<EmptyState title="Nessuna scheda in questo elenco" description={query?'Prova un’altra ricerca.':filter==='archived'?'Le schede archiviate compariranno qui.':'Crea una nuova scheda per iniziare.'}/>;})()}</>}
+ {view==='statistics'&&<TrainingStatistics days={workoutDays} total={(historySummary?.total??data.entries.length)+pendingEntries.length} today={today()} offline={offlineMode}/>}
+ {(view==='workouts'||view==='official')&&(()=>{
+  const filters=view==='official'?[['all','Attive'],['archived','Archiviate']]:
+   [['all','Tutte'],['official','Ufficiali'],['personal','Personali'],['archived','Archiviate']];
+  const selectedFilter=filters.some(([value])=>filter===value)?filter:'all';
+  const list=view==='official'?(adminOfficial.page?.items??[]):data.workouts.filter(w=>
+   (selectedFilter==='archived'?!!w.archived:!w.archived)&&(selectedFilter!=='official'||!!w.official)&&
+   (selectedFilter!=='personal'||!w.official)&&(w.title+' '+(w.member_name||'')).toLowerCase().includes(query.toLowerCase()));
+  return <Tabs value={selectedFilter} onValueChange={setFilter}>
+   <div className="list-toolbar"><TabsList className="filter-tabs" aria-label="Filtra schede">
+    {filters.map(([value,label])=><TabsTrigger key={value} value={value}>{label}</TabsTrigger>)}
+   </TabsList><div className="search-field"><Search size={17} aria-hidden="true"/>
+    <input aria-label="Cerca una scheda" placeholder="Cerca una scheda…" maxLength={300} value={query} onChange={e=>setQuery(e.target.value)}/>
+   </div></div>
+   {filters.map(([value])=><TabsContent key={value} value={value} className="workout-results">
+    {value===selectedFilter&&<>
+     {list.length?<><h2 className="sr-only">Elenco delle schede</h2>{cards(list,view==='official')}</>:(view!=='official'||adminOfficial.page)&&<EmptyState title="Nessuna scheda in questo elenco"
+      description={query?'Prova un’altra ricerca.':selectedFilter==='archived'?'Le schede archiviate compariranno qui.':'Crea una nuova scheda per iniziare.'}/>}
+     {view==='official'&&<AdminListProgress pending={adminOfficial.pending} failed={adminOfficial.failed}
+      hasMore={!!adminOfficial.page?.next} onLoadMore={adminOfficial.loadMore} onRetry={adminOfficial.retry}/>}
+    </>}
+   </TabsContent>)}
+  </Tabs>;
+ })()}
  {view==='machines'&&adminMode&&isAdmin&&<><div className="search-field"><Search size={17}/><input aria-label="Cerca un macchinario" placeholder="Cerca un macchinario…" value={query} onChange={e=>setQuery(e.target.value)}/></div><div className="exercise-grid">{data.machines.filter(m=>(m.name+' '+m.muscle).toLowerCase().includes(query.toLowerCase())).map(m=><section className="panel" key={m.id}><span className="exercise-group">{m.muscle}</span><h3>{m.name}</h3><p>{m.status==='available'?'Disponibile':'In manutenzione'}</p><p className="muted">{m.description}</p><p className="machine-field-summary">{m.settings.length?m.settings.map(f=>f.label).join(' · '):'Nessun parametro di base'}</p><div className="dialog-actions"><button className="btn btn-quiet" onClick={()=>setMachineDraft(m)}><Pencil size={16}/>Modifica</button><button className="icon-button" aria-label={'Elimina '+m.name} onClick={()=>deleteMachine(m)}><Trash2 size={16}/></button></div></section>)}</div>{!data.machines.length&&<EmptyState title="Nessun macchinario inserito" description="Aggiungi i macchinari della palestra e gestisci il loro stato."/>}</>}
  {view==='notifications'&&adminMode&&isAdmin&&<InviteRequests key={inviteRequestsRevision} onAdd={manageInviteRequest} onCountChange={setInviteCount}/>}
- {view==='members'&&<><div className="list-toolbar"><span className="result-count">{data.members.length} iscritti</span><div className="search-field"><Search size={17}/><input aria-label="Cerca un iscritto" placeholder="Nome, email o abbonamento…" value={query} onChange={e=>setQuery(e.target.value)}/></div></div><MemberTable viewerId={member!.id} members={data.members.filter(m=>[m.name,m.email,m.subscription_type].some(value=>value?.toLowerCase().includes(query.toLowerCase())))} onOpen={m=>{void navigate({view:'workouts',memberId:m.id});}} onEdit={setMemberDraft} onAccess={setAccessMember}/><div className="training-note"><ShieldCheck size={20}/><div><strong>Un account, più modi per accedere.</strong><p>{chatgptEnabled?(googleClientId?'L’iscritto accede con Google o ChatGPT usando l’email indicata. Solo gli iscritti attivi possono aprire le proprie schede.':'L’iscritto accede con ChatGPT usando l’email indicata. Il sito deve essere condiviso con lui per permettergli di raggiungere l’app.'):'L’iscritto può accedere con Google oppure con nome utente o email e password. Usa “Invito e accesso” per preparare l’email, copiare il link e controllare lo stato dell’attivazione.'}</p></div></div></>}
- {view==='workout'&&workout&&<>{!adminMode&&isSelf&&!workout.archived&&workoutItems.length>0&&<WorkoutLaunchButton key={workout.id} buttonRef={workoutLaunchRef} owner={member!.id} workoutId={workout.id} onOpen={()=>{
+ {view==='members'&&<><div className="list-toolbar"><span className="result-count">{adminRoster.page&&adminRoster.page.total+' iscritti'}</span><div className="search-field"><Search size={17} aria-hidden="true"/><input aria-label="Cerca un iscritto" placeholder="Nome, email o abbonamento…" maxLength={300} value={query} onChange={e=>setQuery(e.target.value)}/></div></div>{adminRoster.page&&<MemberTable viewerId={member!.id} members={adminRoster.page.items} onOpen={m=>{void navigate({view:'workouts',memberId:m.id});}} onEdit={openMemberEditor} onAccess={setAccessMember}/>}<AdminListProgress pending={adminRoster.pending} failed={adminRoster.failed} hasMore={!!adminRoster.page?.next} onLoadMore={adminRoster.loadMore} onRetry={adminRoster.retry}/><div className="training-note"><ShieldCheck size={20}/><div><strong>Un account, più modi per accedere.</strong><p>{chatgptEnabled?(googleClientId?'L’iscritto accede con Google o ChatGPT usando l’email indicata. Solo gli iscritti attivi possono aprire le proprie schede.':'L’iscritto accede con ChatGPT usando l’email indicata. Il sito deve essere condiviso con lui per permettergli di raggiungere l’app.'):'L’iscritto può accedere con Google oppure con nome utente o email e password. Usa “Invito e accesso” per preparare l’email, copiare il link e controllare lo stato dell’attivazione.'}</p></div></div></>}
+ {view==='workout'&&workout&&<><div className="workout-actions">{!adminMode&&isSelf&&!workout.archived&&workoutItems.length>0&&<WorkoutLaunchButton key={workout.id} buttonRef={workoutLaunchRef} owner={member!.id} workoutId={workout.id} onOpen={()=>{
   setTrainingCommand(undefined);
   void navigate({view:'training',detailId:workout.id});
  }}/>}{isSelf&&!workout.archived&&workoutItems.length>0&&canManageAccount&&<WorkoutShareDialog key={'share-'+workout.id} workoutId={workout.id} title={workout.title}/>}
  {isSelf&&!adminMode&&!!workout.official&&!workout.archived&&workoutItems.length>0&&canManageAccount&&
-  <button type="button" className="btn btn-outline workout-variant-launch" onClick={()=>startWorkoutVariant(workout,workoutItems)}>Crea variante</button>}
- <div className="workout-summary"><span className={'tag '+(workout.official?'tag-red':'')}><ShieldCheck size={14}/>{workout.official?'SCHEDA UFFICIALE':'SCHEDA PERSONALE'}</span>{workout.variant_of_workout_id&&<span className="tag">Variante di scheda ufficiale</span>}<span>{workoutItems.length} esercizi</span><span>Aggiornata il {date(workout.updated_at)}</span>{workout.archived===1&&<span>Archiviata</span>}</div>{workout.description&&<p className="workout-description">{workout.description}</p>}<div className="exercise-item-list">{data.items.filter(i=>i.workout_id===workout.id).map((item,index)=><ExerciseItem key={item.id} item={item} index={index} exercise={exMap.get(item.exercise_id)} machine={data.machines.find(m=>m.id===item.machine_id)} settings={(()=>{const m=data.machines.find(m=>m.id===item.machine_id);return m?settingsPanel(m,isSelf&&!workout.archived):undefined;})()} annotation={data.annotations.find(a=>a.item_id===item.id)} showPersonal={isSelf} editable={isSelf&&!workout.archived} notesEditable={!offlineMode} busy={busy} onOpen={()=>openExercise(item.exercise_id)} onLog={()=>newLog(item.exercise_id,item)} onSave={async(w,n)=>{await mutate({action:'annotation',itemId:item.id,weight:w,note:n},'Carico e note salvati');}}/>)}</div>
- <WorkoutTimeHistory entries={data.entries.filter(entry=>entry.kind==='timed_set'&&entry.workout_id===workout.id)} exercises={exMap}
-  onDelete={isSelf&&workout.member_id===member?.id?confirmEntryDeletion:undefined}/>
+  <button type="button" className="btn btn-outline workout-variant-launch" disabled={variantLoading} aria-busy={variantLoading}
+   onClick={event=>void startWorkoutVariant(workout,workoutItems,event.currentTarget)}>Crea variante</button>}
+ </div>
+ <div className="workout-summary"><span className={'tag '+(workout.official?'tag-red':'')}><ShieldCheck size={14}/>{workout.official?'SCHEDA UFFICIALE':'SCHEDA PERSONALE'}</span>{workout.variant_of_workout_id&&<span className="tag">Variante di scheda ufficiale</span>}<span>{workoutItems.length} esercizi</span><span>Aggiornata il {date(workout.updated_at)}</span>{workout.archived===1&&<span>Archiviata</span>}</div>{workout.description&&<p className="workout-description">{workout.description}</p>}<div className="exercise-item-list">{data.items.filter(i=>i.workout_id===workout.id).map((item,index)=><ExerciseItem key={item.id+":"+item.exercise_id} item={item} index={index} exercise={exMap.get(item.exercise_id)} machine={data.machines.find(m=>m.id===item.machine_id)} settings={(()=>{const m=data.machines.find(m=>m.id===item.machine_id);return m?settingsPanel(m,isSelf&&!workout.archived):undefined;})()} annotation={data.annotations.find(a=>a.item_id===item.id)} showPersonal={isSelf} editable={isSelf&&!workout.archived} notesEditable={!offlineMode} busy={busy} onOpen={()=>openExercise(item.exercise_id)} onLog={draft=>newLog(item.exercise_id,item,draft)} onSave={async(weight,note,annotationRevision)=>{await mutate({action:'annotation',itemId:item.id,exerciseId:item.exercise_id,workoutId:item.workout_id,weight,note,annotationRevision},'Carico e note salvati');}}/>)}</div>
+ <WorkoutTimeHistory entries={displayedHistory} exercises={exMap}
+  onDelete={isSelf&&workout.member_id===member?.id?confirmEntryDeletion:undefined}/>{historyProgress}
  </>}
- {(view==='exercises'||recordList||view==='catalog')&&<><div className="exercise-toolbar"><div className="search-field"><Search size={17}/><input aria-label="Cerca un esercizio" placeholder="Cerca un esercizio…" value={query} onChange={e=>setQuery(e.target.value)}/></div><Field label="Gruppo muscolare o categoria"><MuscleFilter value={muscle} onChange={setMuscle} exercises={catalogVisible}/></Field><Field label="Tipo"><Pick value={equipmentFilter} onChange={setEquipmentFilter} options={[{value:'all',label:'Tutti ('+catalogBase.length+')'},{value:'free',label:'Senza macchina ('+catalogBase.filter(e=>e.equipment!=='machine').length+')'},{value:'machine',label:'Macchinari ('+catalogBase.filter(e=>e.equipment==='machine').length+')'}]}/></Field><Field label="Ordina per"><Pick value={exerciseOrder} onChange={v=>setExerciseOrder(v as ExerciseOrder)} options={EXERCISE_ORDERS.map(o=>({...o}))}/></Field></div>{(()=>{const list=exerciseList(catalogVisible,data.entries,data.items,data.workouts,query,muscle,exerciseOrder);return <><div className="exercise-result-summary"><span>{list.length} {list.length===1?'esercizio':'esercizi'}</span><span>{EXERCISE_ORDERS.find(o=>o.value===exerciseOrder)?.label}</span></div><div className="exercise-grid">{list.map(({exercise:e,record:best,workoutCount,recent})=><div key={e.id}><button className="exercise-card" onClick={()=>openExercise(e.id)}><span className="exercise-group">{e.muscle}</span><span className="equipment-label">{e.equipment==='machine'?'Macchinario':'Senza macchina'}</span><h3>{e.name}</h3>{view==='catalog'?<div className="catalog-description"><span>{e.owner_id?'Esercizio personale':'Catalogo palestra'}</span>{e.description&&<p>{e.description}</p>}</div>:e.muscle==='Cardio'&&!recordList?<div className="catalog-description">Durata e distanza</div>:<div className="exercise-record"><Trophy size={17}/><strong>{kg(best)}<small> kg</small></strong><span>Record peso</span></div>}{view==='exercises'&&<TimedRecords compact entries={data.entries.filter(entry=>entry.exercise_id===e.id)}/ >}{view==='exercises'&&exerciseOrder==='recent'&&recent&&<p className="exercise-last-date">Ultimo allenamento: {date(recent)}</p>}<div className="exercise-card-bottom"><span>{workoutCount} {workoutCount===1?'scheda attiva':'schede attive'}</span><ChevronRight size={17}/></div></button>{!e.archived&&((isSelf&&e.owner_id===member?.id)||(adminMode&&isAdmin&&!e.owner_id))&&<div className="catalog-admin-actions">{e.equipment==='machine'?<button className="btn btn-quiet" onClick={()=>{const m=data.machines.find(m=>m.exercise_id===e.id);if(m)setMachineDraft(m);else setView('machines');}}><Pencil size={16}/>Gestisci macchinario</button>:<>{adminMode&&isAdmin&&!e.owner_id&&<button className="btn btn-quiet" onClick={()=>setExerciseDraft({id:e.id,name:e.name,muscle:e.muscle,description:e.description,shared:true})}><Pencil size={16}/>Modifica</button>}<button className="icon-button" aria-label={'Elimina '+e.name} onClick={()=>deleteExercise(e)}><Trash2 size={16}/></button></>}</div>}</div>)}</div>{!list.length&&(recordList&&weightRecordCount===0?<EmptyState title="Nessun record di carico" description="Registra un carico da un esercizio per vederlo qui."/>:<EmptyState title="Nessun esercizio trovato" description="Prova un nome diverso o un altro gruppo muscolare o categoria."/>)}</>;})()}</>}
- {exerciseView&&exercise&&<><p className="exercise-subtitle">{exercise.archived?'Rimosso dal catalogo · ':''}{exercise.muscle}{exercise.description?' · '+exercise.description:''}</p>{isSelf&&(exercise.muscle!=='Cardio'||weightEntries.length>0)&&<><div className="exercise-detail-grid"><div className="pr-panel"><span className="pr-icon"><Trophy size={25}/></span><span className="eyebrow">{offlineMode?'RECORD NELLA COPIA OFFLINE':'PERSONAL RECORD'}</span><div className="pr-value">{kg(record?.weight)}<small>kg</small></div><p>{record?`${record.reps} ripetizioni · ${date(record.performed_at)}`:'Registra il tuo primo carico.'}</p><span className="pr-definition">Carico massimo effettivamente registrato</span></div><section className="panel progression-panel"><div className="panel-title"><h2>Progressione del carico</h2><span>kg / giorno</span></div><ProgressChart entries={weightEntries}/></section></div></>}{exercise.equipment==='machine'&&data.machines.filter(m=>m.exercise_id===exercise.id).map(m=>settingsPanel(m,isSelf))}<TimedRecords entries={exerciseEntries}/ >{(exercise.muscle==='Cardio'||exerciseEntries.some(e=>e.kind==='cardio'))&&<Suspense fallback={<p role="status">Caricamento del grafico cardio…</p>}><CardioProgressChart key={exercise.id} entries={exerciseEntries}/ ></Suspense>}<div className="section-heading"><h2>In quali schede lo trovi</h2></div><div className="used-workouts">{data.items.filter(i=>i.exercise_id===exercise.id&&active.some(w=>w.id===i.workout_id)).map(i=>{const w=workMap.get(i.workout_id)!,a=data.annotations.find(a=>a.item_id===i.id);return <button className="used-row" key={i.id} onClick={()=>openWorkout(w)}><ClipboardList size={19}/><div><strong>{w.title}</strong><span>{w.official?'Ufficiale':'Personale'} · {i.sets} × {i.reps}</span></div><div className="used-weight"><b>{kg(a?.weight??i.target_weight)} kg</b><span>{a?.weight!=null?'Il tuo carico':'Carico della scheda'}</span></div><ChevronRight size={18}/></button>;})}{!data.items.some(i=>i.exercise_id===exercise.id&&active.some(w=>w.id===i.workout_id))&&<p className="muted padded">Questo esercizio non è inserito in una scheda attiva.</p>}</div><div className="section-heading history-heading"><h2>Storico delle progressioni</h2><Field label="Tipo di registrazione"><Pick value={historyKind} onChange={setHistoryKind} options={REGISTRATION_TYPES.map(o=>({...o}))}/></Field></div><p className="result-count">{historyEntries(exerciseEntries,historyKind).length} di {exerciseEntries.length} registrazioni</p><EntryHistory entries={historyEntries(exerciseEntries,historyKind)} cardioOnly={historyKind==='cardio'} workouts={workMap} recordId={record?.id} onDelete={isSelf?confirmEntryDeletion:undefined}/ ></>}
+ {(view==='exercises'||recordList||view==='catalog')&&<><div className="exercise-toolbar"><div className="search-field"><Search size={17}/><input aria-label="Cerca un esercizio" placeholder="Cerca un esercizio…" value={query} onChange={e=>setQuery(e.target.value)}/></div><Field label="Gruppo muscolare o categoria"><MuscleFilter value={muscle} onChange={setMuscle} exercises={catalogVisible}/></Field><Field label="Tipo"><Pick value={equipmentFilter} onChange={setEquipmentFilter} options={[{value:'all',label:'Tutti ('+catalogBase.length+')'},{value:'free',label:'Senza macchina ('+catalogBase.filter(e=>e.equipment!=='machine').length+')'},{value:'machine',label:'Macchinari ('+catalogBase.filter(e=>e.equipment==='machine').length+')'}]}/></Field><Field label="Ordina per"><Pick value={exerciseOrder} onChange={v=>setExerciseOrder(v as ExerciseOrder)} options={EXERCISE_ORDERS.map(o=>({...o}))}/></Field></div>{(()=>{const list=exerciseList(catalogVisible,historySummary?pendingEntries:data.entries,data.items,data.workouts,query,muscle,exerciseOrder,historySummary?.exercises);return <><div className="exercise-result-summary"><span>{list.length} {list.length===1?'esercizio':'esercizi'}</span><span>{EXERCISE_ORDERS.find(o=>o.value===exerciseOrder)?.label}</span></div>{list.length>0&&<h2 className="sr-only">Elenco degli esercizi</h2>}<div className="exercise-grid">{list.map(({exercise:e,record:best,workoutCount,recent})=><div key={e.id}><button className="exercise-card" onClick={()=>openExercise(e.id)}><span className="exercise-group">{e.muscle}{e.archived?' · Archiviato':''}</span><span className="equipment-label">{e.equipment==='machine'?'Macchinario':'Senza macchina'}</span><h3>{e.name}</h3>{view==='catalog'?<div className="catalog-description"><span>{e.owner_id?'Esercizio personale':'Catalogo palestra'}</span>{e.description&&<p>{e.description}</p>}</div>:e.muscle==='Cardio'&&!recordList?<div className="catalog-description">Durata e distanza</div>:<div className="exercise-record"><Trophy size={17}/><strong>{kg(best)}<small> kg</small></strong><span>Record peso</span></div>}{view==='exercises'&&<TimedRecords compact entries={data.entries.filter(entry=>entry.exercise_id===e.id)} summary={historySummary?.exercises.find(row=>row.id===e.id)}/ >}{view==='exercises'&&exerciseOrder==='recent'&&recent&&<p className="exercise-last-date">Ultimo allenamento: {date(recent)}</p>}<div className="exercise-card-bottom"><span>{workoutCount} {workoutCount===1?'scheda attiva':'schede attive'}</span><ChevronRight size={17}/></div></button>{!e.archived&&((isSelf&&e.owner_id===member?.id)||(adminMode&&isAdmin&&!e.owner_id))&&<div className="catalog-admin-actions">{e.equipment==='machine'?<button className="btn btn-quiet" onClick={()=>{const m=data.machines.find(m=>m.exercise_id===e.id);if(m)setMachineDraft(m);else setView('machines');}}><Pencil size={16}/>Gestisci macchinario</button>:<>{adminMode&&isAdmin&&!e.owner_id&&<button className="btn btn-quiet" onClick={()=>setExerciseDraft({id:e.id,name:e.name,muscle:e.muscle,description:e.description,shared:true})}><Pencil size={16}/>Modifica</button>}<button className="icon-button" aria-label={'Elimina '+e.name} onClick={()=>deleteExercise(e)}><Trash2 size={16}/></button></>}</div>}</div>)}</div>{!list.length&&(recordList&&weightRecordCount===0?<EmptyState title="Nessun record di carico" description="Registra un carico da un esercizio per vederlo qui."/>:<EmptyState title="Nessun esercizio trovato" description="Prova un nome diverso o un altro gruppo muscolare o categoria."/>)}</>;})()}</>}
+ {exerciseView&&exercise&&<><p className="exercise-subtitle">{exercise.archived?'Rimosso dal catalogo · ':''}{exercise.muscle}{exercise.description?' · '+exercise.description:''}</p>{isSelf&&(exercise.muscle!=='Cardio'||weightEntries.length>0)&&<><div className="exercise-detail-grid"><div className="pr-panel"><span className="pr-icon"><Trophy size={25}/></span><span className="eyebrow">{offlineMode?'RECORD NELLA COPIA OFFLINE':'PERSONAL RECORD'}</span><div className="pr-value">{kg(record?.weight)}<small>kg</small></div><p>{record?`${record.reps} ripetizioni · ${date(record.performed_at)}`:exercise.archived?'Nessun carico registrato.':'Registra il tuo primo carico.'}</p><span className="pr-definition">Carico massimo effettivamente registrato</span></div><section className="panel progression-panel"><div className="panel-title"><h2>Progressione del carico</h2><span>kg / giorno</span></div><ProgressChart entries={[...(pagedHistory.page?.weightDays??[]),...weightEntries]}/></section></div></>}{exercise.equipment==='machine'&&data.machines.filter(m=>m.exercise_id===exercise.id).map(m=>settingsPanel(m,isSelf&&!exercise.archived))}<TimedRecords entries={exerciseEntries} summary={historyRecords}/ >{(exercise.muscle==='Cardio'||exerciseEntries.some(e=>e.kind==='cardio'))&&<Suspense fallback={<p role="status">Caricamento del grafico cardio…</p>}><CardioProgressChart key={exercise.id} entries={cardioSample} limited={!!cardioEntries&&cardioSample.length>=100}/ ></Suspense>}<div className="section-heading"><h2>In quali schede lo trovi</h2></div><div className="used-workouts">{data.items.filter(i=>i.exercise_id===exercise.id&&active.some(w=>w.id===i.workout_id)).map(i=>{const w=workMap.get(i.workout_id)!,a=data.annotations.find(a=>a.item_id===i.id);return <button className="used-row" key={i.id} onClick={()=>openWorkout(w)}><ClipboardList size={19}/><div><strong>{w.title}</strong><span>{w.official?'Ufficiale':'Personale'} · {i.sets} × {i.reps}</span></div><div className="used-weight"><b>{kg(a?.weight??i.target_weight)} kg</b><span>{a?.weight!=null?'Il tuo carico':'Carico della scheda'}</span></div><ChevronRight size={18}/></button>;})}{!data.items.some(i=>i.exercise_id===exercise.id&&active.some(w=>w.id===i.workout_id))&&<p className="muted padded">Questo esercizio non è inserito in una scheda attiva.</p>}</div><div className="section-heading history-heading"><h2>Storico delle progressioni</h2><Field label="Tipo di registrazione"><Pick value={historyKind} onChange={setHistoryKind} options={REGISTRATION_TYPES.map(o=>({...o}))}/></Field></div><p className="result-count">{displayedHistory.length} di {(pagedHistory.page?.total??localMatches.length)+unsyncedMatches.length} registrazioni</p><EntryHistory entries={displayedHistory} cardioOnly={historyKind==='cardio'} workouts={workMap} recordId={record?.id} onDelete={isSelf?confirmEntryDeletion:undefined}/ >{historyProgress}</>}
  <footer className="app-footer"><span>IRON HOUSE GYM OSIMO</span><span>Ogni allenamento lascia un segno.</span></footer></div></main>
  <Dialog open={!!workoutDraft} onOpenChange={open=>{if(!open)closeWorkoutDraft();}}>
-  <DialogContent className="workout-dialog" data-unsaved-workout={dirtyWorkout}>
+  <DialogContent className="workout-dialog" data-unsaved-workout={dirtyWorkout} onCloseAutoFocus={event=>{
+   if(!restoreWorkoutEditorFocus.current)return;
+   restoreWorkoutEditorFocus.current=false;
+   const trigger=workoutEditorTrigger.current;
+   if(trigger?.isConnected){event.preventDefault();trigger.focus({preventScroll:true});}
+  }}>
    <DialogHeader>
     <DialogTitle>{workoutDraft?.id?'Modifica scheda':workoutDraft?.variant?'Crea variante':workoutDraft?.official?'Nuova scheda ufficiale':'Nuova scheda personale'}</DialogTitle>
     <DialogDescription>{workoutDraft?.official?'Assegna il programma e le indicazioni del trainer.':'Costruisci il tuo allenamento, esercizio per esercizio.'}</DialogDescription>
@@ -610,9 +862,11 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
       <select required disabled={!!workoutDraft.id||!!workoutDraft.importedPrivateExercises}
        value={workoutDraft.memberId} onChange={event=>setWorkoutDraft({...workoutDraft,memberId:event.target.value})}>
        <option value="" disabled>Scegli un iscritto</option>
-       {data.members.filter(m=>m.status==='active'||m.id===workoutDraft.memberId).map(m=>
+       {assignmentRecipients.filter(m=>m.status==='active'||m.id===workoutDraft.memberId).map(m=>
         <option key={m.id} value={m.id}>{m.name} ({m.email})</option>)}
       </select>
+      {recipientList.loading&&<small role="status">Caricamento iscritti…</small>}
+      {recipientList.failed&&<button type="button" className="text-button" onClick={recipientList.retry}>Riprova a caricare gli iscritti</button>}
      </Field>}
      <Field label="Nome della scheda">
       <input required minLength={2} maxLength={100} placeholder="Es. Giorno A · Petto e tricipiti"
@@ -687,11 +941,12 @@ export default function GymApp({signedIn,signedInMemberId,googleClientId,provide
    </form>}
   </DialogContent>
  </Dialog>
- <Dialog open={!!memberDraft} onOpenChange={o=>{if(!o&&!busy){setMemberDraft(null);setSelectedInviteRequest(null);}}}><DialogContent><DialogHeader><DialogTitle>{memberDraft?.id?'Modifica iscritto':'Aggiungi iscritto'}</DialogTitle><DialogDescription>Inserisci l’email personale dell’iscritto. Dopo il salvataggio puoi preparare l’email di invito per impostare la password.</DialogDescription></DialogHeader>{memberDraft&&<form onSubmit={e=>{e.preventDefault();run(async()=>{const saved=await mutate({action:'member',...memberDraft},'Iscritto salvato');if(!memberDraft.id&&prepareInvitation&&memberDraft.status==='active'&&saved.id)setAccessMember({...memberDraft,id:saved.id} as Member);else setSelectedInviteRequest(null);setMemberDraft(null);});}}><div className="form-grid"><Field label="Nome e cognome"><input required minLength={2} maxLength={100} value={memberDraft.name} onChange={e=>setMemberDraft({...memberDraft,name:e.target.value})}/></Field><Field label="Email"><input type="email" required maxLength={200} value={memberDraft.email} onChange={e=>setMemberDraft({...memberDraft,email:e.target.value})}/></Field><Field label="Tipo di abbonamento" hint="Facoltativo"><input maxLength={80} value={memberDraft.subscription_type??''} onChange={e=>setMemberDraft({...memberDraft,subscription_type:e.target.value})}/></Field><Field label="Ruolo"><Pick value={memberDraft.role||'user'} onChange={v=>setMemberDraft({...memberDraft,role:v as Member['role']})} options={[{value:'user',label:'Utente / atleta'},{value:'admin',label:'Amministratore'}]}/></Field><Field label="Accesso"><Pick value={memberDraft.status||'active'} onChange={v=>setMemberDraft({...memberDraft,status:v as Member['status']})} options={[{value:'active',label:'Attivo'},{value:'suspended',label:'Sospeso'}]}/></Field></div>{!memberDraft.id&&<label className="check-field"><Checkbox checked={prepareInvitation} onCheckedChange={v=>setPrepareInvitation(v===true)}/><span>Prepara l’invito dopo il salvataggio<small>Potrai controllare l’email prima di inviarla.</small></span></label>}<div className="dialog-actions"><button type="button" className="btn btn-quiet" onClick={()=>setMemberDraft(null)} disabled={busy}>Annulla</button><button className="btn btn-primary" disabled={busy}><Check size={17}/>{busy?'Salvataggio…':'Salva iscritto'}</button></div></form>}</DialogContent></Dialog>
+ <Dialog open={!!memberDraft} onOpenChange={o=>{if(!o&&!busy){setMemberDraft(null);setSelectedInviteRequest(null);}}}><DialogContent><DialogHeader><DialogTitle>{memberDraft?.id?'Modifica iscritto':'Aggiungi iscritto'}</DialogTitle><DialogDescription>Inserisci l’email personale dell’iscritto. Dopo il salvataggio puoi preparare l’email di invito per impostare la password.</DialogDescription></DialogHeader>{memberDraft&&<form onSubmit={e=>{e.preventDefault();const currentPassword=String(new FormData(e.currentTarget).get('member-access-password')??'');run(async()=>{const saved=await mutate({action:'member',...memberDraft,currentPassword},'Iscritto salvato');if(!memberDraft.id&&prepareInvitation&&memberDraft.status==='active'&&saved.id)setAccessMember({...memberDraft,id:saved.id} as Member);else setSelectedInviteRequest(null);setMemberDraft(null);});}}><div className="form-grid"><Field label="Nome e cognome"><input required minLength={2} maxLength={100} value={memberDraft.name} onChange={e=>setMemberDraft({...memberDraft,name:e.target.value})}/></Field><Field label="Email"><input type="email" required maxLength={200} value={memberDraft.email} onChange={e=>setMemberDraft({...memberDraft,email:e.target.value})}/></Field><Field label="Tipo di abbonamento" hint="Facoltativo"><input maxLength={80} value={memberDraft.subscription_type??''} onChange={e=>setMemberDraft({...memberDraft,subscription_type:e.target.value})}/></Field><Field label="Ruolo"><Pick value={memberDraft.role||'user'} onChange={v=>setMemberDraft({...memberDraft,role:v as Member['role']})} options={[{value:'user',label:'Utente / atleta'},{value:'admin',label:'Amministratore'}]}/></Field><Field label="Accesso"><Pick value={memberDraft.status||'active'} onChange={v=>setMemberDraft({...memberDraft,status:v as Member['status']})} options={[{value:'active',label:'Attivo'},{value:'suspended',label:'Sospeso'}]}/></Field></div>{memberAccessChanged&&<MemberAccessConfirmation provider={provider}/>}
+ {!memberDraft.id&&<label className="check-field"><Checkbox checked={prepareInvitation} onCheckedChange={v=>setPrepareInvitation(v===true)}/><span>Prepara l’invito dopo il salvataggio<small>Potrai controllare l’email prima di inviarla.</small></span></label>}<div className="dialog-actions"><button type="button" className="btn btn-quiet" onClick={()=>setMemberDraft(null)} disabled={busy}>Annulla</button><button className="btn btn-primary" disabled={busy}><Check size={17}/>{busy?'Salvataggio…':'Salva iscritto'}</button></div></form>}</DialogContent></Dialog>
  <Dialog open={!!machineDraft&&!!isAdmin&&adminMode} onOpenChange={o=>{if(!o&&!busy)setMachineDraft(null);}}><DialogContent className="workout-dialog machine-dialog"><DialogHeader><DialogTitle>{machineDraft?.id?'Modifica macchinario':'Nuovo macchinario'}</DialogTitle><DialogDescription>Definisci il macchinario e i parametri facoltativi che gli iscritti potranno personalizzare.</DialogDescription></DialogHeader>{machineDraft&&<form onSubmit={e=>{e.preventDefault();run(async()=>{await mutate({action:'machine',...machineDraft},'Macchinario salvato');setMachineDraft(null);});}}><div className="form-grid"><Field label="Nome macchinario"><input required minLength={2} maxLength={100} value={machineDraft.name||''} onChange={e=>setMachineDraft({...machineDraft,name:e.target.value})}/></Field><Field label="Gruppo muscolare o categoria"><Pick value={machineDraft.muscle||'Full body'} onChange={v=>setMachineDraft({...machineDraft,muscle:v})} options={MUSCLES.map(m=>({value:m,label:m}))}/></Field><Field label="Stato"><Pick value={machineDraft.status||'available'} onChange={v=>setMachineDraft({...machineDraft,status:v as Machine['status']})} options={[{value:'available',label:'Disponibile'},{value:'maintenance',label:'In manutenzione'}]}/></Field><Field label="Descrizione e note"><textarea maxLength={3000} value={machineDraft.description||''} onChange={e=>setMachineDraft({...machineDraft,description:e.target.value})}/></Field></div><MachineTemplateEditor fields={machineDraft.settings||[]} onChange={settings=>setMachineDraft({...machineDraft,settings})}/><div className="dialog-actions"><button type="button" className="btn btn-quiet" onClick={()=>setMachineDraft(null)} disabled={busy}>Annulla</button><button className="btn btn-primary" disabled={busy}><Save size={17}/>Salva macchinario</button></div></form>}</DialogContent></Dialog>
  <Dialog open={!!exerciseDraft} onOpenChange={o=>{if(!o&&!busy)setExerciseDraft(null);}}><DialogContent><DialogHeader><DialogTitle>{exerciseDraft?.id?'Modifica esercizio':'Nuovo esercizio'}</DialogTitle><DialogDescription>{exerciseDraft?.shared?'Esercizio senza macchina, disponibile nel catalogo palestra. Per un macchinario usa la sezione Macchinari.':'Esercizio senza macchina, aggiunto al tuo catalogo personale. I macchinari sono gestiti dalla palestra.'}</DialogDescription></DialogHeader>{exerciseDraft&&<form onSubmit={e=>{e.preventDefault();run(async()=>{const duplicate=data.exercises.some(e=>!e.archived&&e.id!==exerciseDraft.id&&exerciseIdentity(e)===exerciseIdentity(exerciseDraft));if(duplicate){toast.error('Esiste già un esercizio con lo stesso nome, gruppo e descrizione. Selezionalo dal catalogo.');return;}const result=await mutate({action:'exercise',...exerciseDraft},'Esercizio creato');if(exerciseTarget.current!==null&&result.id){const index=exerciseTarget.current;setWorkoutDraft(d=>d?{...d,items:d.items.map((i,n)=>n===index?{...i,type:'free',machineId:'',exerciseId:result.id!}:i)}:d);}exerciseTarget.current=null;setExerciseDraft(null);});}}><div className="form-grid"><Field label="Nome esercizio"><input required minLength={2} maxLength={100} value={exerciseDraft.name} onChange={e=>setExerciseDraft({...exerciseDraft,name:e.target.value})}/></Field><Field label="Gruppo muscolare o categoria"><Pick value={exerciseDraft.muscle} onChange={v=>setExerciseDraft({...exerciseDraft,muscle:v})} options={MUSCLES.map(m=>({value:m,label:m}))}/></Field><Field label="Descrizione"><textarea maxLength={3000} rows={3} value={exerciseDraft.description} onChange={e=>setExerciseDraft({...exerciseDraft,description:e.target.value})}/></Field></div><div className="dialog-actions"><button type="button" className="btn btn-quiet" disabled={busy} onClick={()=>setExerciseDraft(null)}>Annulla</button>{exerciseDraft.shared&&isAdmin&&<button type="button" className="btn btn-quiet" disabled={busy} onClick={()=>{setMachineDraft({name:exerciseDraft.name,muscle:exerciseDraft.muscle,description:exerciseDraft.description,status:'available',settings:defaultMachineFields(exerciseDraft.name)});setExerciseDraft(null);void navigate({mode:'admin',view:'machines',memberId:''});}}>Usa come macchinario</button>}<button className="btn btn-primary" disabled={busy}><Save size={17}/>{exerciseDraft.id?'Salva modifiche':'Crea esercizio'}</button></div></form>}</DialogContent></Dialog>
- <Dialog open={!!logDraft} onOpenChange={o=>{if(!o&&!busy)setLogDraft(null);}}><DialogContent><DialogHeader><DialogTitle>Registra progressione</DialogTitle><DialogDescription>{logDraft?exMap.get(logDraft.exerciseId)?.name:''} · registra la tua prestazione.</DialogDescription></DialogHeader>{logDraft&&<form onSubmit={e=>{e.preventDefault();run(async()=>{await mutate({action:'entry',...logDraft,workoutId:logDraft.workoutId||null,weight:logDraft.kind==='weight'?numeric(logDraft.weight):0,reps:logDraft.kind==='weight'?Number(logDraft.reps):1,sets:logDraft.kind==='cardio'?1:Number(logDraft.sets),duration:logDraft.kind==='weight'?null:numeric(logDraft.duration)*(logDraft.kind==='cardio'?60:1),distance:logDraft.kind==='cardio'&&logDraft.distance?numeric(logDraft.distance):null,speed:logDraft.kind==='cardio'&&logDraft.speed?numeric(logDraft.speed):null},'Progressione registrata');setLogDraft(null);});}}><div className="form-grid"><Field label="Data allenamento"><input required type="date" max={today()} value={logDraft.date} onChange={e=>setLogDraft({...logDraft,date:e.target.value})}/></Field><Field label="Tipo di registrazione"><Pick value={logDraft.kind} onChange={v=>setLogDraft({...logDraft,kind:v})} options={[{value:'weight',label:'Pesi e ripetizioni'},{value:'stretch',label:'Presa statica in allungamento'},{value:'contraction',label:'Presa statica in contrazione'},{value:'cardio',label:'Cardio'}]}/></Field><div className="editor-numbers">{logDraft.kind==='weight'?<><Field label="Carico (kg)"><input required type="number" min={0} max={2000} step="0.25" value={logDraft.weight} onChange={e=>setLogDraft({...logDraft,weight:e.target.value})}/></Field><Field label="Ripetizioni"><input required type="number" min={1} max={1000} value={logDraft.reps} onChange={e=>setLogDraft({...logDraft,reps:e.target.value})}/></Field></>:<Field label={logDraft.kind==='cardio'?'Durata (minuti)':'Durata della presa (secondi)'}><input required type="number" min="0.1" step="0.1" max={logDraft.kind==='cardio'?1440:86400} value={logDraft.duration} onChange={e=>setLogDraft({...logDraft,duration:e.target.value})}/></Field>}{logDraft.kind!=='cardio'&&<Field label="Serie svolte"><input required type="number" min={1} max={100} value={logDraft.sets} onChange={e=>setLogDraft({...logDraft,sets:e.target.value})}/></Field>}{logDraft.kind==='cardio'&&<><Field label="Velocità (km/h, facoltativa)" hint="Inserisci il valore del macchinario. La velocità media sarà calcolata da distanza e durata se lasci vuoto."><input type="number" min="0.01" max={200} step="0.01" value={logDraft.speed} onChange={e=>setLogDraft({...logDraft,speed:e.target.value})}/></Field><Field label="Distanza (km, facoltativa)"><input type="number" min="0.001" max={1000} step="0.001" value={logDraft.distance} onChange={e=>setLogDraft({...logDraft,distance:e.target.value})}/></Field></>}</div>{!logDraft.itemId&&<Field label="Scheda"><Pick value={logDraft.workoutId||'free'} onChange={v=>setLogDraft({...logDraft,workoutId:v==='free'?'':v})} options={[{value:'free',label:'Registrazione libera'},...active.filter(w=>data.items.some(i=>i.workout_id===w.id&&i.exercise_id===logDraft.exerciseId)).map(w=>({value:w.id,label:w.title}))]}/></Field>}<Field label="Note dell’allenamento"><textarea rows={3} maxLength={3000} placeholder="Come è andata?" value={logDraft.note} onChange={e=>setLogDraft({...logDraft,note:e.target.value})}/></Field></div>{logDraft.kind==='weight'&&<p className="form-note">Indica 0 kg per un esercizio a corpo libero. Se usi due manubri, mantieni sempre lo stesso criterio di registrazione.</p>}<div className="dialog-actions"><button type="button" className="btn btn-quiet" disabled={busy} onClick={()=>setLogDraft(null)}>Annulla</button><button className="btn btn-primary" disabled={busy}><Check size={17}/>{busy?'Salvataggio…':'Registra prestazione'}</button></div></form>}</DialogContent></Dialog>
- <PasswordAccountDialog open={!!accessMember&&accessMember.id===member?.id} onClose={()=>setAccessMember(null)}/>{accessMember&&accessMember.id!==member?.id&&<Suspense fallback={<p role="status">Caricamento dell’invito…</p>}><MemberInvitationDialog key={accessMember.id} memberId={accessMember.id} onCreated={selectedInviteRequest?()=>void resolveInviteRequest(selectedInviteRequest.id):undefined} onClose={()=>{setAccessMember(null);setSelectedInviteRequest(null);run(()=>load(selectedId.current));}}/></Suspense>}
+ <Dialog open={!!logDraft} onOpenChange={o=>{if(!o&&!busy)setLogDraft(null);}}><DialogContent><DialogHeader><DialogTitle>Registra progressione</DialogTitle><DialogDescription>{logDraft?exMap.get(logDraft.exerciseId)?.name:''} · registra la tua prestazione.</DialogDescription></DialogHeader>{logDraft&&<form onSubmit={e=>{e.preventDefault();run(()=>saveLog(logDraft));}}><div className="form-grid"><Field label="Data allenamento"><input required type="date" max={today()} value={logDraft.date} onChange={e=>setLogDraft({...logDraft,date:e.target.value})}/></Field><Field label="Tipo di registrazione"><Pick value={logDraft.kind} onChange={v=>setLogDraft({...logDraft,kind:v})} options={[{value:'weight',label:'Pesi e ripetizioni'},{value:'stretch',label:'Presa statica in allungamento'},{value:'contraction',label:'Presa statica in contrazione'},{value:'cardio',label:'Cardio'}]}/></Field><div className="editor-numbers">{logDraft.kind==='weight'?<><Field label="Carico (kg)"><input required type="number" min={0} max={2000} step="any" value={logDraft.weight} onChange={e=>setLogDraft({...logDraft,weight:e.target.value})}/></Field><Field label="Ripetizioni"><input required type="number" min={1} max={1000} value={logDraft.reps} onChange={e=>setLogDraft({...logDraft,reps:e.target.value})}/></Field></>:<Field label={logDraft.kind==='cardio'?'Durata (minuti)':'Durata della presa (secondi)'}><input required type="number" min="0.1" step="0.1" max={logDraft.kind==='cardio'?1440:86400} value={logDraft.duration} onChange={e=>setLogDraft({...logDraft,duration:e.target.value})}/></Field>}{logDraft.kind!=='cardio'&&<Field label="Serie svolte"><input required type="number" min={1} max={100} value={logDraft.sets} onChange={e=>setLogDraft({...logDraft,sets:e.target.value})}/></Field>}{logDraft.kind==='cardio'&&<><Field label="Velocità (km/h, facoltativa)" hint="Inserisci il valore del macchinario. La velocità media sarà calcolata da distanza e durata se lasci vuoto."><input type="number" min="0.01" max={200} step="0.01" value={logDraft.speed} onChange={e=>setLogDraft({...logDraft,speed:e.target.value})}/></Field><Field label="Distanza (km, facoltativa)"><input type="number" min="0.001" max={1000} step="0.001" value={logDraft.distance} onChange={e=>setLogDraft({...logDraft,distance:e.target.value})}/></Field></>}</div>{!logDraft.itemId&&<Field label="Scheda"><Pick value={logDraft.workoutId||'free'} onChange={v=>setLogDraft({...logDraft,workoutId:v==='free'?'':v})} options={[{value:'free',label:'Registrazione libera'},...active.filter(w=>data.items.some(i=>i.workout_id===w.id&&i.exercise_id===logDraft.exerciseId)).map(w=>({value:w.id,label:w.title}))]}/></Field>}<Field label="Note dell’allenamento"><textarea rows={3} maxLength={3000} placeholder="Come è andata?" value={logDraft.note} onChange={e=>setLogDraft({...logDraft,note:e.target.value})}/></Field></div>{logDraft.kind==='weight'&&<p className="form-note">Indica 0 kg per un esercizio a corpo libero. Se usi due manubri, mantieni sempre lo stesso criterio di registrazione.</p>}<div className="dialog-actions"><button type="button" className="btn btn-quiet" disabled={busy} onClick={()=>setLogDraft(null)}>Annulla</button><button className="btn btn-primary" disabled={busy}><Check size={17}/>{busy?'Salvataggio…':'Registra prestazione'}</button></div></form>}</DialogContent></Dialog>
+ <PasswordAccountDialog open={!!accessMember&&accessMember.id===member?.id} onClose={()=>setAccessMember(null)}/>{accessMember&&accessMember.id!==member?.id&&<Suspense fallback={<p role="status">Caricamento dell’invito…</p>}><MemberInvitationDialog key={accessMember.id} memberId={accessMember.id} onChanged={()=>setAdminListRevision(value=>value+1)} onCreated={selectedInviteRequest?()=>void resolveInviteRequest(selectedInviteRequest.id):undefined} onClose={()=>{setAccessMember(null);setSelectedInviteRequest(null);run(()=>load(selectedId.current));}}/></Suspense>}
  <AlertDialog open={!!confirm} onOpenChange={o=>{if(!o&&!busy)setConfirm(null);}}><AlertDialogContent><AlertDialogHeader><AlertDialogTitle>{confirm?.title}</AlertDialogTitle><AlertDialogDescription>{confirm?.description}</AlertDialogDescription></AlertDialogHeader><AlertDialogFooter><AlertDialogCancel disabled={busy}>Annulla</AlertDialogCancel><AlertDialogAction className="btn-primary" disabled={busy} onClick={e=>{e.preventDefault();if(confirm)run(async()=>{await confirm.run();setConfirm(null);});}}>{busy?'Attendi…':'Conferma'}</AlertDialogAction></AlertDialogFooter></AlertDialogContent></AlertDialog><Toaster theme="dark" richColors position="bottom-right"/>
  </SidebarProvider>;
 }
@@ -703,26 +958,32 @@ function Stat({label,value,detail,icon,onClick}:{label:string;value:string;detai
   <span className="stat-detail">{detail}</span>
  </Card>;
 }
+function AdminListProgress({pending,failed,hasMore,onLoadMore,onRetry}:{pending:boolean;failed:boolean;hasMore:boolean;onLoadMore:()=>void;onRetry:()=>void}){
+ if(failed)return <div className="settings-actions"><p role="alert">Impossibile caricare l’elenco.</p><button className="btn btn-quiet" onClick={onRetry}>Riprova</button></div>;
+ if(hasMore)return <div className="settings-actions"><button className="btn btn-outline" onClick={onLoadMore} disabled={pending}>{pending?'Caricamento…':'Carica altri'}</button></div>;
+ return pending?<p role="status">Caricamento elenco…</p>:null;
+}
 function MemberTable({members,viewerId,onOpen,onEdit,onAccess}:{members:Member[];viewerId:string;onOpen:(m:Member)=>void;onEdit:(m:Member)=>void;onAccess:(m:Member)=>void}){
  if(!members.length)return <EmptyState title="Nessun iscritto trovato" description="Aggiungi un iscritto o modifica la ricerca."/>;
- return <div className="table-panel members-panel"><Table>
-  <TableHeader><TableRow>
-   <TableHead>Iscritto</TableHead><TableHead>Accesso</TableHead><TableHead>Abbonamento</TableHead><TableHead>Ultimo invito</TableHead>
-   <TableHead>Schede ufficiali</TableHead><TableHead>Ultimo allenamento</TableHead><TableHead><span className="sr-only">Azioni</span></TableHead>
+ return <div className="table-panel members-panel"><Table role="table" aria-label="Iscritti">
+  <TableHeader role="rowgroup"><TableRow role="row">
+   {['Iscritto','Accesso','Abbonamento','Ultimo invito','Schede ufficiali','Ultimo allenamento'].map(label=>
+    <TableHead key={label} role="columnheader" scope="col">{label}</TableHead>)}
+   <TableHead role="columnheader" scope="col"><span className="sr-only">Azioni</span></TableHead>
   </TableRow></TableHeader>
-  <TableBody>{members.map(m=><TableRow key={m.id}>
-   <TableCell><button className="member-cell" onClick={()=>onOpen(m)}>
-    <span className="avatar small">{initials(m.name)}</span><span><strong>{m.name}</strong><small>{m.email}{m.role==='admin'?' · Admin':''}</small></span>
+  <TableBody role="rowgroup">{members.map(m=><TableRow role="row" key={m.id}>
+   <TableCell role="cell"><button id={'member-profile-name-'+m.id} type="button" className="member-cell" onClick={()=>onOpen(m)}>
+    <span className="avatar small" aria-hidden="true">{initials(m.name)}</span><span><strong>{m.name}</strong><small>{m.email}{m.role==='admin'?' · Admin':''}</small></span>
    </button></TableCell>
-   <TableCell><span className="mobile-member-label" aria-hidden="true">Accesso</span><span className={'status '+(m.status==='suspended'?'suspended':'')}>{m.status==='active'?'Attivo':'Sospeso'}</span></TableCell>
-   <TableCell className="max-w-48 whitespace-normal [overflow-wrap:anywhere]"><span className="mobile-member-label" aria-hidden="true">Abbonamento</span>{m.subscription_type||'Non indicato'}</TableCell>
-   <TableCell><span className="mobile-member-label" aria-hidden="true">Ultimo invito</span>{m.last_invitation_status?INVITATION_STATUS_LABELS[m.last_invitation_status]:m.last_invitation_status===null?'Nessun invito':'Stato non disponibile'}</TableCell>
-   <TableCell><span className="mobile-member-label" aria-hidden="true">Schede ufficiali</span>{m.workout_count||0}</TableCell>
-   <TableCell><span className="mobile-member-label" aria-hidden="true">Ultimo allenamento</span>{m.last_entry?date(m.last_entry):'Nessuna registrazione'}</TableCell>
-   <TableCell><div className="table-actions">
-    <button className="btn btn-quiet" onClick={()=>onOpen(m)}>Apri profilo</button>
-    <button className="btn btn-quiet" onClick={()=>onAccess(m)} aria-label={m.id===viewerId?'Accesso e password':`Gestisci invito e accesso di ${m.name}`}><LockKeyhole size={15}/>{m.id===viewerId?'Accesso e password':'Invito e accesso'}</button>
-    <button className="icon-button" aria-label={'Modifica '+m.name} onClick={()=>onEdit(m)}><Pencil size={16}/></button>
+   <TableCell role="cell"><span className="mobile-member-label" aria-hidden="true">Accesso</span><span className={'status '+(m.status==='suspended'?'suspended':'')}>{m.status==='active'?'Attivo':'Sospeso'}</span></TableCell>
+   <TableCell role="cell"><span className="mobile-member-label" aria-hidden="true">Abbonamento</span>{m.subscription_type||'Non indicato'}</TableCell>
+   <TableCell role="cell"><span className="mobile-member-label" aria-hidden="true">Ultimo invito</span>{m.last_invitation_status?INVITATION_STATUS_LABELS[m.last_invitation_status]:m.last_invitation_status===null?'Nessun invito':'Stato non disponibile'}</TableCell>
+   <TableCell role="cell"><span className="mobile-member-label" aria-hidden="true">Schede ufficiali</span>{m.workout_count||0}</TableCell>
+   <TableCell role="cell"><span className="mobile-member-label" aria-hidden="true">Ultimo allenamento</span>{m.last_entry?date(m.last_entry):'Nessuna registrazione'}</TableCell>
+   <TableCell role="cell"><div className="table-actions">
+    <button id={'member-profile-'+m.id} type="button" className="btn btn-quiet" onClick={()=>onOpen(m)}>Apri profilo</button>
+    <button type="button" className="btn btn-quiet" onClick={()=>onAccess(m)} aria-label={m.id===viewerId?'Accesso e password':`Gestisci invito e accesso di ${m.name}`}><LockKeyhole size={15} aria-hidden="true"/>{m.id===viewerId?'Accesso e password':'Invito e accesso'}</button>
+    <button type="button" className="icon-button" aria-label={'Modifica '+m.name} onClick={()=>onEdit(m)}><Pencil size={16} aria-hidden="true"/></button>
    </div></TableCell>
   </TableRow>)}</TableBody>
  </Table></div>;
@@ -759,13 +1020,27 @@ function WorkoutTimeHistory({entries,exercises,onDelete}:{entries:Entry[];exerci
  </section>;
 }
 
-function ExerciseItem({item,index,exercise,machine,settings,annotation,showPersonal,editable,notesEditable,busy,onOpen,onLog,onSave}:{item:WorkoutItem;index:number;exercise?:Exercise;machine?:Machine;settings?:ReactNode;annotation?:{weight:number|null;note:string};showPersonal:boolean;editable:boolean;notesEditable:boolean;busy:boolean;onOpen:()=>void;onLog:()=>void;onSave:(weight:number|null,note:string)=>Promise<void>}){
- const [w,setW]=useState(annotation?.weight==null?'':String(annotation.weight)),[note,setNote]=useState(annotation?.note||''),[saving,setSaving]=useState(false);
+function ExerciseItem({item,index,exercise,machine,settings,annotation,showPersonal,editable,notesEditable,busy,onOpen,onLog,onSave}:{item:WorkoutItem;index:number;exercise?:Exercise;machine?:Machine;settings?:ReactNode;annotation?:Annotation;showPersonal:boolean;editable:boolean;notesEditable:boolean;busy:boolean;onOpen:()=>void;onLog:(draft:CardLogDraft)=>void;onSave:(weight:number|null,note:string,revision:string|null)=>Promise<void>}){
+ const [draft,setDraft]=useState<PersonalDraft|null>(null),[saving,setSaving]=useState(false);
  const sourceWeight=annotation?.weight==null?'':String(annotation.weight),sourceNote=annotation?.note||'';
- const [saved,setSaved]=useState({weight:sourceWeight,note:sourceNote});
- if(sourceWeight!==saved.weight||sourceNote!==saved.note){
-  setSaved({weight:sourceWeight,note:sourceNote});setW(sourceWeight);setNote(sourceNote);
+ const revision=annotation?.revision??annotation?.updated_at??null;
+ const w=draft?.weight??sourceWeight,note=draft?.note??sourceNote;
+ const dirty=w!==sourceWeight||note!==sourceNote;
+ if(draft&&!dirty)setDraft(null);
+ function updateDraft(patch:Pick<PersonalDraft,'weight'|'note'>){
+  setDraft(previous=>({...previous,revision:previous?previous.revision:revision,...patch}));
  }
- const dirty=w!==(annotation?.weight==null?'':String(annotation.weight))||note!==(annotation?.note||'');
- return <article className="exercise-item" data-unsaved-notes={editable&&dirty}><div className="item-header"><span className="item-number">{String(index+1).padStart(2,'0')}</span><div><button className="exercise-name" onClick={onOpen}>{machine?.name||exercise?.name||'Esercizio'}<ArrowUpRight size={16}/></button><span className="exercise-group">{exercise?.muscle}</span>{(machine||item.machine_name)&&<span className="workout-machine"><Dumbbell size={14}/>{machine?.name||item.machine_name}{machine?.status==='maintenance'?' · In manutenzione':!machine?' · Non più in catalogo':''}</span>}</div><div className="prescription"><span><strong>{item.sets}</strong>SERIE</span><i>×</i><span><strong>{item.reps}</strong>RIPETIZIONI</span>{item.target_weight!=null&&<span><strong>{kg(item.target_weight)}<small> kg</small></strong>CARICO SCHEDA</span>}</div></div>{(item.description||item.notes)&&<div className="trainer-note">{item.description&&<p>{item.description}</p>}{item.notes&&<p><strong>Note scheda: </strong>{item.notes}</p>}</div>}{settings}{showPersonal&&<form className="personal-inputs" onSubmit={e=>{e.preventDefault();setSaving(true);void onSave(w===''?null:numeric(w),note).catch(()=>{}).finally(()=>setSaving(false));}}><Field label="Il tuo peso allenante (kg)"><input type="number" min={0} max={2000} step="0.25" inputMode="decimal" placeholder="Inserisci carico" value={w} onChange={e=>setW(e.target.value)} readOnly={!editable||!notesEditable}/></Field><Field label="Le tue note"><textarea rows={1} maxLength={3000} placeholder={editable?'Sensazioni, tecnica, appunti…':'Nessuna nota personale'} value={note} onChange={e=>setNote(e.target.value)} readOnly={!editable||!notesEditable}/></Field>{editable&&<div className="item-actions"><button className="btn btn-outline" disabled={!notesEditable||!dirty||busy||saving}><Save size={16}/>{saving?'Salvataggio…':'Salva appunti'}</button><button type="button" className="btn btn-primary" disabled={busy} onClick={onLog}><Plus size={16}/>Registra allenamento</button></div>}</form>}</article>;
+ function openLog(){
+  const expectedRevision=draft?draft.revision:revision;
+  onLog({weight:draft?.weight,note:draft?.note,revision:expectedRevision,
+   onLogged:(weight,note)=>setDraft({weight,note,revision:expectedRevision})});
+ }
+ function saveNotes(){
+  const weight=w===''?null:numeric(w);
+  setSaving(true);
+  void onSave(weight,note,draft?draft.revision:revision).then(()=>{
+   setDraft(current=>current&&current===draft?{...current,weight:weight==null?'':String(weight),note:note.trim()}:current);
+  }).catch(()=>{}).finally(()=>setSaving(false));
+ }
+ return <article className="exercise-item" data-unsaved-notes={editable&&dirty}><div className="item-header"><span className="item-number">{String(index+1).padStart(2,'0')}</span><div><button className="exercise-name" onClick={onOpen}>{machine?.name||exercise?.name||'Esercizio'}<ArrowUpRight size={16}/></button><span className="exercise-group">{exercise?.muscle}</span>{(machine||item.machine_name)&&<span className="workout-machine"><Dumbbell size={14}/>{machine?.name||item.machine_name}{machine?.status==='maintenance'?' · In manutenzione':!machine?' · Non più in catalogo':''}</span>}</div><div className="prescription"><span><strong>{item.sets}</strong>SERIE</span><i>×</i><span><strong>{item.reps}</strong>RIPETIZIONI</span>{item.target_weight!=null&&<span><strong>{kg(item.target_weight)}<small> kg</small></strong>CARICO SCHEDA</span>}</div></div>{(item.description||item.notes)&&<div className="trainer-note">{item.description&&<p>{item.description}</p>}{item.notes&&<p><strong>Note scheda: </strong>{item.notes}</p>}</div>}{settings}{showPersonal&&<form className="personal-inputs" onSubmit={e=>{e.preventDefault();saveNotes();}}><Field label="Il tuo peso allenante (kg)"><input type="number" min={0} max={2000} step="any" inputMode="decimal" placeholder="Inserisci carico" value={w} onChange={e=>updateDraft({weight:e.target.value})} readOnly={!editable||!notesEditable}/></Field><Field label="Le tue note"><textarea rows={1} maxLength={3000} placeholder={editable?'Sensazioni, tecnica, appunti…':'Nessuna nota personale'} value={note} onChange={e=>updateDraft({note:e.target.value})} readOnly={!editable||!notesEditable}/></Field>{editable&&<div className="item-actions"><button className="btn btn-outline" disabled={!notesEditable||!dirty||busy||saving}><Save size={16}/>{saving?'Salvataggio…':'Salva appunti'}</button><button type="button" className="btn btn-primary" disabled={busy} onClick={openLog}><Plus size={16}/>Registra allenamento</button></div>}</form>}</article>;
 }

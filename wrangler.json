@@ -14,6 +14,7 @@
   "workers_dev": true,
   "vars": {
     "AUTH_MODE": "standalone",
+    "CSP_MODE": "enforce",
     "INVITE_EMAIL_ENABLED": "false",
     "INVITE_EMAIL_FROM": ""
   },
@@ -27,7 +28,15 @@
   ],
   "observability": {
     "enabled": true,
-    "head_sampling_rate": 0.1
+    "head_sampling_rate": 0.1,
+    "redact_query_string": true,
+    "logs": {
+      "invocation_logs": false,
+      "head_sampling_rate": 1
+    },
+    "traces": {
+      "enabled": false
+    }
   },
   "env": {
     "staging": {
@@ -39,6 +48,7 @@
       },
       "vars": {
         "AUTH_MODE": "standalone",
+        "CSP_MODE": "report",
         "INVITE_EMAIL_ENABLED": "false",
         "INVITE_EMAIL_FROM": "",
         "PUBLIC_APP_URL": "https://iron-house-gym-staging.ninapepe2004bis.workers.dev",
@@ -62,16 +72,17 @@
       },
       "vars": {
         "AUTH_MODE": "standalone",
+        "CSP_MODE": "report",
         "INVITE_EMAIL_ENABLED": "false",
         "INVITE_EMAIL_FROM": "",
-        "PUBLIC_APP_URL": "",
-        "GOOGLE_CLIENT_ID": ""
+        "PUBLIC_APP_URL": "https://iron-house-gym.ninapepe2004bis.workers.dev",
+        "GOOGLE_CLIENT_ID": "709804577196-a33hs76rhk8664e7jihan3g3ukmratae.apps.googleusercontent.com"
       },
       "d1_databases": [
         {
           "binding": "DB",
           "database_name": "iron-house-gym-db",
-          "database_id": "00000000-0000-4000-8000-000000000000",
+          "database_id": "cfce5b4f-c3a9-447c-a831-d60f8d7eda7e",
           "migrations_dir": "drizzle"
         }
       ]

@@ -32,7 +32,7 @@ def open_import(page):
 def upload_sheet(dialog, title, first_set_count="3"):
     source = "\r\n".join((
         COLUMNS,
-        (f"{title};Programma importato;esercizio;{FIRST_EXERCISE};{first_set_count};8–12;12,5;"
+        (f"{title};Programma importato;esercizio;{FIRST_EXERCISE};{first_set_count};8–12;12,3;"
          '"Pausa; poi riprendi";Esecuzione controllata'),
         f"{title};;esercizio;{SECOND_EXERCISE};2;15;;;",
     )) + "\r\n"
@@ -48,7 +48,7 @@ def confirm_import(page, dialog, title, official=False):
     rows = dialog.get_by_role("list", name="Abbinamenti esercizi").get_by_role("listitem")
     expect(rows).to_have_count(2)
     expect(rows.nth(0)).to_contain_text(f"Abbinato a {FIRST_EXERCISE}")
-    expect(rows.nth(0)).to_contain_text("3 × 8–12 · 12,5 kg")
+    expect(rows.nth(0)).to_contain_text("3 × 8–12 · 12,3 kg")
     expect(rows.nth(1)).to_contain_text(f"Abbinato a {SECOND_EXERCISE}")
     dialog.get_by_role("button", name=re.compile("Apri nell.editor")).click()
     heading = "Nuova scheda ufficiale" if official else "Nuova scheda personale"
@@ -56,7 +56,7 @@ def confirm_import(page, dialog, title, official=False):
     expect(editor.get_by_label("Nome della scheda")).to_have_value(title)
     if official:
         expect(editor.get_by_label("Assegna a")).to_have_value("athlete-1")
-    expect(editor.get_by_label("Carico (kg)", exact=True).first).to_have_value("12.5")
+    expect(editor.get_by_label("Carico (kg)", exact=True).first).to_have_value("12.3")
     first_item = editor.locator(".editor-item").first
     expect(first_item.get_by_label("Note della scheda")).to_have_value("Pausa; poi riprendi")
     workout, _ = read_workout(page, title, official)
@@ -83,7 +83,7 @@ def verify_saved_sheet(page, title, official=False):
     assert workout["official"] == int(official)
     assert workout["description"] == "Programma importato"
     assert [(item["exercise_id"], item["position"], item["sets"], item["reps"], item["target_weight"])
-            for item in items] == [("bench", 0, 3, "8–12", 12.5), ("bike", 1, 2, "15", None)]
+            for item in items] == [("bench", 0, 3, "8–12", 12.3), ("bike", 1, 2, "15", None)]
     assert items[0]["notes"] == "Pausa; poi riprendi"
     assert items[0]["description"] == "Esecuzione controllata"
 
@@ -110,6 +110,16 @@ def check_workout_csv_import(playwright, origin, passwords):
         upload_sheet(dialog, title)
         confirm_import(athlete, dialog, title)
         verify_saved_sheet(athlete, title)
+        first_card = athlete.locator("article.exercise-item").filter(has_text=FIRST_EXERCISE)
+        first_card.get_by_role("button", name="Registra allenamento", exact=True).click()
+        progress = athlete.get_by_role("dialog", name="Registra progressione", exact=True)
+        expect(progress.get_by_label("Carico (kg)", exact=True)).to_have_value("12.3")
+        progress.get_by_role("button", name="Registra prestazione", exact=True).click()
+        expect(progress).to_be_hidden()
+        first_card.get_by_role("button", name=FIRST_EXERCISE, exact=True).click()
+        expect(athlete.get_by_role("heading", name="Storico delle progressioni")).to_be_visible()
+        history = athlete.get_by_role("table", name="Storico delle progressioni", exact=True)
+        expect(history.get_by_role("row").filter(has_text=title)).to_contain_text("12,3 kg")
 
         admin = browser.new_page(viewport={"width": 390, "height": 700})
         sign_in(admin, origin, 2, passwords[2])

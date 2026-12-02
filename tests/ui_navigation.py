@@ -43,7 +43,7 @@ def check_navigation_and_notes(page, title):
 def check_admin_mobile(page):
     manage = page.get_by_role("button", name="Gestione palestra", exact=True)
     expect(manage).to_be_visible()
-    expect(page.locator(".stat-card").filter(has_text="RECORD DI CARICO").locator("strong")).to_have_text("01")
+    expect(page.locator(".stat-card").filter(has_text="RECORD DI CARICO").locator("strong")).to_have_text("02")
     expect(page.locator(".stat-card").filter(has_text="GIORNI DI ALLENAMENTO").locator("strong")).to_have_text("02")
     for width in (320, 390, 430):
         page.set_viewport_size({"width": width, "height": 844})
@@ -57,9 +57,9 @@ def check_admin_mobile(page):
     page.go_back()
     page.get_by_role("button", name="RECORD DI CARICO", exact=False).tap()
     expect(page.get_by_role("heading", name="Record attivi", exact=True)).to_be_visible()
-    expect(page.locator(".exercise-card")).to_have_count(1)
-    expect(page.locator(".exercise-card").first).to_contain_text("Panca di prova")
-    page.locator(".exercise-card").first.tap()
+    expect(page.locator(".exercise-card")).to_have_count(2)
+    expect(page.locator(".exercise-card").filter(has_text="Panca archiviata")).to_contain_text("Archiviato")
+    page.locator(".exercise-card").filter(has_text="Panca di prova").tap()
     expect(page.get_by_role("heading", name="Panca di prova", exact=True)).to_be_visible()
     expect(page.locator(".pr-value")).to_contain_text("20")
     page.get_by_role("button", name="Tutti i record", exact=True).tap()

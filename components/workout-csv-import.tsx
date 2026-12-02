@@ -4,7 +4,7 @@ import {useEffect, useId, useRef, useState} from 'react';
 import {Download, FileUp} from 'lucide-react';
 import {ExercisePicker} from '@/components/exercise-picker';
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog';
-import type {Exercise, GymData, Machine, Member} from '@/lib/gym-types';
+import type {Exercise, GymData, Machine, Member, WorkoutRecipient} from '@/lib/gym-types';
 import {parseWorkoutCsv, workoutCsvCatalog, workoutCsvFileLimit, workoutCsvMatches, workoutCsvTemplate, type WorkoutCsv} from '@/lib/workout-csv';
 
 export type ImportedWorkoutDraft = {
@@ -26,11 +26,14 @@ export type ImportedWorkoutDraft = {
 
 type Props = {
   member: Member;
-  members: Member[];
+  members: WorkoutRecipient[];
+  recipientsLoading?: boolean;
+  recipientsFailed?: boolean;
+  onRetryRecipients?: () => void;
   exercises: Exercise[];
   machines: Machine[];
   offline: boolean;
-  onDraft: (draft: ImportedWorkoutDraft, exercises: Exercise[]) => void;
+  onDraft: (draft: ImportedWorkoutDraft, exercises: Exercise[], trigger: HTMLButtonElement | null) => void;
 };
 
 type Catalog = {exercises: Exercise[]; machines: Machine[]};
@@ -38,14 +41,17 @@ type RemoteCatalog = {id: string; data: Catalog} | {id: string; error: string};
 const template = 'data:text/csv;charset=utf-8,' + encodeURIComponent(workoutCsvTemplate);
 const weightFormat = new Intl.NumberFormat('it-IT', {maximumFractionDigits: 8});
 
-export function WorkoutCsvImport({member, members, exercises, machines, offline, onDraft}: Props) {
+export function WorkoutCsvImport({member, members, exercises, machines, offline, onDraft,
+  recipientsLoading, recipientsFailed, onRetryRecipients}: Props) {
   const id = useId();
   const readRevision = useRef(0);
   const handingOff = useRef(false);
+  const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [official, setOfficial] = useState(false);
   const [recipient, setRecipient] = useState('');
   const [csv, setCsv] = useState<WorkoutCsv>();
+  const [fileName, setFileName] = useState('');
   const [reading, setReading] = useState(false);
   const [fileErrors, setFileErrors] = useState<string[]>([]);
   const [remoteCatalog, setRemoteCatalog] = useState<RemoteCatalog>();
@@ -59,7 +65,8 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
     if (!open || offline || !targetId || targetId === member.id) return;
     const request = new AbortController();
     async function loadCatalog(id: string) {
-      const response = await fetch('/api/gym?member=' + encodeURIComponent(id), {signal: request.signal, cache: 'no-store'});
+      const params = new URLSearchParams({member:id,compact:'1',snapshot:'1'});
+      const response = await fetch('/api/gym?' + params, {signal: request.signal, cache: 'no-store'});
       if (!response.ok) throw new Error('Impossibile caricare il catalogo dell’iscritto.');
       const data: GymData = await response.json();
       if (data.member?.id !== member.id || data.selectedMember?.id !== id) {
@@ -79,6 +86,7 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
   function reset() {
     readRevision.current++;
     setCsv(undefined);
+    setFileName('');
     setReading(false);
     setFileErrors([]);
     setOfficial(false);
@@ -96,6 +104,7 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
   async function readFile(file: File) {
     const revision = ++readRevision.current;
     setCsv(undefined);
+    setFileName(file.name);
     setChoices({});
     setFileErrors([]);
     if (file.size > workoutCsvFileLimit) {
@@ -162,7 +171,7 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
       machineId: item.machineId ?? '',
       sets: String(item.sets),
       weight: item.weight === null ? '' : String(item.weight),
-    }))}, sourceCatalog.exercises);
+    }))}, sourceCatalog.exercises, trigger.current);
     reset();
   }
 
@@ -174,7 +183,7 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
       if (!next) reset();
     }}>
       <div className="settings-actions">
-        <DialogTrigger asChild><button type="button" className="btn btn-outline" disabled={offline}>Importa scheda</button></DialogTrigger>
+        <DialogTrigger asChild><button ref={trigger} type="button" className="btn btn-outline" disabled={offline}>Importa scheda</button></DialogTrigger>
         <a className="btn btn-quiet" href={template} download="modello-scheda-iron-house.csv"><Download size={16} aria-hidden="true"/>Scarica modello CSV</a>
       </div>
       <DialogContent className="workout-dialog" onCloseAutoFocus={event => {
@@ -199,21 +208,26 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
             {official && <label className="field"><span>Assegna a</span><select value={recipient} onChange={event => changeRecipient(event.target.value)}>
               <option value="">Scegli un iscritto</option>
               {activeMembers.map(account => <option key={account.id} value={account.id}>{account.name} ({account.email})</option>)}
-            </select></label>}
+            </select>
+              {recipientsLoading && <small role="status">Caricamento iscritti…</small>}
+              {recipientsFailed && <button type="button" className="text-button" onClick={onRetryRecipients}>Riprova a caricare gli iscritti</button>}
+            </label>}
           </div>}
-          <label className="field">
-            <span>File CSV</span>
-            <input type="file" accept=".csv,text/csv" disabled={offline || reading} onChange={event => {
+          <div className="csv-file">
+            <input id={id+'-file'} className="peer sr-only" aria-label="File CSV" aria-describedby={fileName ? id+'-file-name' : undefined}
+              type="file" accept=".csv,text/csv" disabled={offline || reading} onChange={event => {
               const file = event.currentTarget.files?.[0];
               event.currentTarget.value = '';
               if (file) void readFile(file);
             }}/>
-          </label>
+            <label htmlFor={id+'-file'} className="btn btn-outline cursor-pointer peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-disabled:opacity-50">Scegli file CSV</label>
+            {fileName && <span id={id+'-file-name'} role="status">{fileName}</span>}
+          </div>
           {reading && <p role="status">Lettura del file…</p>}
           {offline && <p className="settings-error" role="alert">Connettiti per continuare l’importazione.</p>}
-          {fileErrors.length > 0 && <ul className="settings-error list-inside list-disc" role="alert">
+          {fileErrors.length > 0 && <div className="settings-error" role="alert"><ul className="list-inside list-disc">
             {fileErrors.map(error => <li key={error}>{error}</li>)}
-          </ul>}
+          </ul></div>}
           {csv && <div className="mt-4">
             <h3 className="font-semibold break-words">{csv.title}</h3>
             {csv.description && <p className="settings-help whitespace-pre-wrap break-words">{csv.description}</p>}

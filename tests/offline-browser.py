@@ -21,6 +21,8 @@ from urllib.request import ProxyHandler, build_opener
 from playwright.sync_api import expect, sync_playwright
 
 from ui_navigation import check_admin_mobile, check_navigation_and_notes
+from ui_accessibility import check_ui_accessibility
+from workout_audit_browser import check_workout_audit
 from workout_csv_browser import check_workout_csv_import
 from workout_variants_browser import check_workout_variants
 
@@ -90,11 +92,23 @@ def server_data(context, origin):
 
 
 def open_settings(page):
+    expect(page.get_by_role("button", name="Menu", exact=True)).to_be_visible()
     settings = page.get_by_role("button", name="Impostazioni", exact=True)
     if not settings.is_visible():
         page.get_by_role("button", name="Menu", exact=True).click()
     settings.click()
     expect(page.get_by_role("heading", name="Impostazioni", exact=True)).to_be_visible()
+
+
+def enable_personal_copy(page):
+    open_settings(page)
+    copy = page.get_by_role("region", name="Copia locale")
+    activate = copy.get_by_role("button", name="Attiva la copia offline")
+    expect(activate).to_be_disabled()
+    copy.get_by_role("checkbox", name="Questo è il mio dispositivo personale").check()
+    activate.click()
+    expect(copy).to_contain_text("App pronta offline", timeout=20000)
+    page.go_back()
 
 
 def check_activation_username(playwright, origin):
@@ -223,7 +237,24 @@ def check_pwa_recovery(playwright, origin, password):
         page = browser.new_page(viewport={"width": 390, "height": 844})
         page.goto(origin)
         login(page, 0, password)
+        enable_personal_copy(page)
         expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible(timeout=20000)
+
+        page.evaluate("""() => {
+          const realUpdate = ServiceWorkerRegistration.prototype.update;
+          const now = performance.now.bind(performance);
+          performance.now = () => now() + 6 * 60 * 1000;
+          window.ironUpdateChecks = 0;
+          ServiceWorkerRegistration.prototype.update = function () {
+            window.ironUpdateChecks++;
+            return realUpdate.call(this);
+          };
+          window.dispatchEvent(new Event('focus'));
+          window.dispatchEvent(new Event('online'));
+        }""")
+        page.wait_for_function("window.ironUpdateChecks === 1")
+        page.evaluate("window.dispatchEvent(new Event('focus'))")
+        assert page.evaluate("window.ironUpdateChecks") == 1, 'Gli eventi ravvicinati devono condividere il limite di frequenza'
 
         assert page.evaluate("""async () => {
           const names = await caches.keys();
@@ -246,8 +277,28 @@ def check_pwa_recovery(playwright, origin, password):
         page.keyboard.press("Escape")
         expect(dialog).not_to_be_visible()
 
+        def document_outage(route):
+            if route.request.service_worker:
+                route.fulfill(status=document_status, content_type="text/html", body="Server di prova non disponibile")
+            else:
+                route.continue_()
+
+        document_status = 503
+        page.context.route(origin + "/", document_outage)
+        response = page.goto(origin)
+        assert response.from_service_worker and response.ok
+        expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Torna all’app online")).to_be_visible()
+        assert not page.get_by_text("Server di prova non disponibile").is_visible()
+        document_status = 401
+        response = page.goto(origin)
+        assert response.status == 401
+        assert page.get_by_text("Server di prova non disponibile").is_visible()
+        page.context.unroute(origin + "/", document_outage)
+        page.goto(origin)
+
         response_status = 503
-        page.route("**/api/gym", lambda route: route.fulfill(status=response_status, json={"error":"Fixture"}))
+        page.route(re.compile(re.escape(origin) + r"/api/gym(?:\?|$)"), lambda route: route.fulfill(status=response_status, json={"error":"Fixture"}))
         page.reload()
         page.get_by_role("button", name="Apri le schede salvate").click()
         expect(page.get_by_text("Server non disponibile. Puoi usare la copia salvata sul dispositivo.")).to_be_visible()
@@ -258,7 +309,7 @@ def check_pwa_recovery(playwright, origin, password):
         page.goto(origin + "/offline")
         expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
 
-        page.unroute("**/api/gym")
+        page.unroute(re.compile(re.escape(origin) + r"/api/gym(?:\?|$)"))
         page.goto(origin)
         expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible()
         page.get_by_text("Installazione e dati sul dispositivo", exact=True).click()
@@ -279,6 +330,7 @@ def check_pwa_recovery(playwright, origin, password):
         page.goto(origin)
         expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible()
         open_settings(page)
+        copy.get_by_role("checkbox", name="Questo è il mio dispositivo personale").check()
         copy.get_by_role("button", name="Attiva la copia offline").click()
         expect(copy).to_contain_text("App pronta offline")
 
@@ -322,7 +374,7 @@ def check_release_update(playwright, origin, directory, password, start_server, 
         page.get_by_role("button", name="Modifica scheda").click()
         draft = dialog.get_by_label("Nome della scheda")
         draft.fill(unsaved_title)
-        page.route("**/api/gym", lambda route: route.fulfill(status=503, json={"error":"Fixture"}) if
+        page.route(re.compile(re.escape(origin) + r"/api/gym(?:\?|$)"), lambda route: route.fulfill(status=503, json={"error":"Fixture"}) if
                    route.request.method == "POST" else route.continue_())
 
         stop_server()
@@ -342,8 +394,108 @@ def check_release_update(playwright, origin, directory, password, start_server, 
                && !(await caches.keys()).some(name => previous.includes(name))""",
             arg=cache_before,
         )
-        expect(page.get_by_text("Sincronizzato", exact=True)).to_be_visible(timeout=20000)
+        expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible(timeout=20000)
+        open_settings(page)
+        copy = page.get_by_role("region", name="Copia locale")
+        expect(copy).to_contain_text("1 modifica da recuperare da una copia precedente.")
+        copy.get_by_role("button", name="Sincronizza modifiche precedenti").click()
+        expect(copy.get_by_role("button", name="Sincronizza modifiche precedenti")).to_have_count(0, timeout=20000)
         assert sum(w["title"] == stored_title for w in server_data(context, origin)["workouts"]) == 1
+
+
+def check_device_choice(playwright, origin, passwords):
+    executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
+    with playwright.chromium.launch(executable_path=executable) as browser:
+        page = browser.new_page(viewport={"width": 1280, "height": 900}, accept_downloads=True)
+        context = page.context
+        page.goto(origin)
+        login(page, 0, passwords[0])
+        expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible()
+        page.wait_for_function("!!navigator.serviceWorker.controller")
+        context.set_offline(True)
+        page.reload()
+        expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
+        context.set_offline(False)
+        page.goto(origin)
+        expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible()
+
+        snapshot = server_data(context, origin)
+        pending_id = page.evaluate("crypto.randomUUID()")
+        title = "Modifica locale ereditata"
+        page.evaluate("""async ({snapshot, pendingId, title}) => {
+          const db = await new Promise((resolve, reject) => {
+            const opening = indexedDB.open('iron-house-workouts', 1);
+            opening.onsuccess = () => resolve(opening.result);
+            opening.onerror = () => reject(opening.error);
+          });
+          await new Promise((resolve, reject) => {
+            const tx = db.transaction('athlete', 'readwrite');
+            tx.oncomplete = resolve;
+            tx.onerror = () => reject(tx.error);
+            const store = tx.objectStore('athlete');
+            store.delete('offline-device-choice-v1');
+            store.put('athlete-0', 'active');
+            store.put({ownerId:'athlete-0', snapshot, savedAt:new Date().toISOString(), queue:[{
+              operationId:pendingId, createdAt:new Date().toISOString(), body:{action:'workout', memberId:'athlete-0',
+                official:false, title, description:'', items:[{exerciseId:'bench', sets:3, reps:'8', weight:null,
+                notes:'', description:''}]},
+            }]}, 'member:athlete-0');
+          });
+          db.close();
+        }""", {"snapshot": snapshot, "pendingId": pending_id, "title": title})
+        context.set_offline(True)
+        page.reload()
+        expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
+        context.set_offline(False)
+        context.clear_cookies()
+        page.goto(origin)
+        login(page, 1, passwords[1])
+        open_settings(page)
+        copy = page.get_by_role("region", name="Copia locale")
+        expect(copy.get_by_role("button", name="Scarica modifiche in JSON")).to_have_count(0)
+        context.clear_cookies()
+        page.goto(origin)
+        login(page, 0, passwords[0])
+        open_settings(page)
+        expect(copy).to_contain_text("1 modifica da recuperare da una copia precedente.")
+        assert page.evaluate("""async () => {
+          const db = await new Promise((resolve, reject) => {
+            const opening = indexedDB.open('iron-house-workouts', 1);
+            opening.onsuccess = () => resolve(opening.result);
+            opening.onerror = () => reject(opening.error);
+          });
+          const store = db.transaction('athlete').objectStore('athlete');
+          const read = key => new Promise(resolve => {
+            const request = store.get(key);
+            request.onsuccess = () => resolve(request.result);
+          });
+          const [account, active] = await Promise.all([read('member:athlete-0'), read('active')]);
+          db.close();
+          return account.queue.length === 1 && !('snapshot' in account) && active === undefined;
+        }""")
+        assert not any(w["title"] == title for w in server_data(context, origin)["workouts"])
+        with page.expect_download() as downloaded:
+            copy.get_by_role("button", name="Scarica modifiche in JSON").click()
+        exported = json.loads(downloaded.value.path().read_text(encoding="utf-8"))
+        assert [op["operationId"] for op in exported["operations"]] == [pending_id]
+        assert exported["operations"][0]["body"]["title"] == title
+        assert "snapshot" not in exported
+        discard = copy.get_by_role("button", name="Scarta modifiche precedenti")
+        page.once("dialog", lambda dialog: dialog.dismiss())
+        discard.click()
+        expect(discard).to_be_visible()
+        page.once("dialog", lambda dialog: dialog.accept())
+        discard.click()
+        expect(discard).to_have_count(0)
+        page.reload()
+        expect(copy).to_contain_text("Copia offline disattivata")
+        expect(copy.get_by_role("button", name="Scarica modifiche in JSON")).to_have_count(0)
+        page.goto(origin)
+        enable_personal_copy(page)
+        page.clock.set_fixed_time(page.evaluate("Date.now()") + 8 * 24 * 60 * 60 * 1000)
+        context.set_offline(True)
+        page.goto(origin)
+        expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
 
 
 def check_official_offline(playwright, origin, passwords):
@@ -367,6 +519,7 @@ def check_official_offline(playwright, origin, passwords):
         athlete = browser.new_page(viewport={"width": 1280, "height": 900})
         athlete.goto(origin)
         login(athlete, 1, passwords[1])
+        enable_personal_copy(athlete)
         expect(athlete.get_by_text("App pronta offline", exact=True)).to_be_visible(timeout=20000)
         open_settings(athlete)
         expect(athlete.get_by_role("region", name="Abbonamento")).to_contain_text("Mensile")
@@ -409,6 +562,7 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     page.goto(origin)
     login(page, 0, passwords[0])
     expect(page.get_by_text(ATHLETE_NAME, exact=True).first).to_be_visible()
+    enable_personal_copy(page)
     page.wait_for_function("!!navigator.serviceWorker.controller", timeout=60000)
     assert server_data(context, origin)["workouts"] == []
     stop_server()
@@ -519,7 +673,7 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     expect(page.get_by_role("heading", name=PENDING_TITLE)).to_be_visible()
     revoked = context.request.get(origin + "/api/auth/logout", headers=api_headers(context, origin), max_redirects=0)
     assert revoked.status == 303
-    with page.expect_response(lambda r: r.url == origin + "/api/gym" and r.status == 401):
+    with page.expect_response(lambda r: r.url.startswith(origin + "/api/gym?compact=1") and r.status == 401):
         context.set_offline(False)
     page.goto(origin)
     login(page, 1, passwords[1])
@@ -531,7 +685,7 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     assert server_data(context, origin)["entries"] == []
     context.set_offline(True)
     page.reload()
-    expect(page.get_by_text("Secondo atleta", exact=True).first).to_be_visible()
+    expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
     expect(page.get_by_text(FINAL_TITLE, exact=True)).to_have_count(0)
     expect(page.get_by_text(PENDING_TITLE, exact=True)).to_have_count(0)
     context.set_offline(False)
@@ -559,12 +713,32 @@ def check_workout_timer(playwright, origin, password):
             page.goto(origin)
         page.wait_for_function("!!navigator.serviceWorker.controller", timeout=60000)
         workout_id = "fixture-timer"
+
+        def open_timer():
+            page.get_by_role("button", name="Menu", exact=True).click()
+            page.get_by_role("button", name="Le mie schede", exact=True).click()
+            page.get_by_role("button", name=re.compile("Cronometro di prova")).click()
+            page.get_by_role("button", name="Avvia scheda", exact=True).click()
+            expect(page.get_by_role("heading", name="Avvia Cronometro di prova", exact=True)).to_be_visible()
+
+        expect(page.get_by_text("Copia offline disattivata", exact=True)).to_be_visible()
+        open_timer()
+        expect(page.get_by_role("button", name="Mostra nel pannello notifiche")).to_have_count(0)
+        page.get_by_role("button", name="Inizia", exact=True).click()
+        shared_time = page.get_by_role("button", name="Tempo", exact=True)
+        expect(shared_time).to_be_enabled(timeout=10000)
+        with page.expect_response(lambda response: response.url == origin + "/api/gym" and response.request.method == "POST") as saved_time:
+            shared_time.click()
+        assert saved_time.value.status == 201
+        removed = context.request.post(origin + "/api/gym", headers=api_headers(context, origin),
+                                       data={"action": "delete-entry", "id": saved_time.value.json()["id"]})
+        assert removed.ok
+        page.goto(origin)
+        open_timer()  # A shared browser does not restore the timer after reload.
+        page.goto(origin)
+        enable_personal_copy(page)
         expect(page.get_by_label("Disponibilità offline").get_by_text("App pronta offline", exact=True)).to_be_visible()
-        page.get_by_role("button", name="Menu", exact=True).click()
-        page.get_by_role("button", name="Le mie schede", exact=True).click()
-        page.get_by_role("button", name=re.compile("Cronometro di prova")).click()
-        page.get_by_role("button", name="Avvia scheda", exact=True).click()
-        expect(page.get_by_role("heading", name="Avvia Cronometro di prova")).to_be_visible()
+        open_timer()
         expect(page.get_by_text("40 kg", exact=True)).to_be_visible()
         page.get_by_role("button", name="Mostra nel pannello notifiche").click()
         page.get_by_role("button", name="Inizia", exact=True).click()
@@ -894,7 +1068,7 @@ def check_workout_sharing(playwright, origin, passwords):
         admin = browser.new_page()
         admin.goto(origin)
         login(admin, 2, passwords[2])
-        admin.get_by_role("tab", name="Admin", exact=True).click()
+        admin.get_by_role("button", name="Admin", exact=True).click()
         admin.get_by_role("button", name=re.compile("Notifiche")).click()
         expect(admin.get_by_role("heading", name="Richieste di invito")).to_be_visible()
         expect(admin.get_by_text("1 richiesta in attesa.", exact=True)).to_be_visible()
@@ -959,7 +1133,8 @@ def main():
             port = sock.getsockname()[1]
         origin = f"http://127.0.0.1:{port}"
         args = ["--local", "--persist-to",
-                str(directory / "state"), "--ip", "127.0.0.1", "--port", str(port), "--inspector-port", "0"]
+                str(directory / "state"), "--ip", "127.0.0.1", "--port", str(port), "--inspector-port", "0",
+                "--var", f"CSP_MODE:{os.environ.get('PWA_CSP_MODE', 'report')}"]
         with (directory / "wrangler.log").open("w+") as log:
             server = None
 
@@ -990,6 +1165,7 @@ def main():
                     check_sidebar_after_login(playwright, origin, passwords)
                     browser_scenario(playwright, origin, directory, passwords, start_server, stop_server)
                     check_pwa_recovery(playwright, origin, passwords[0])
+                    check_device_choice(playwright, origin, passwords)
                     check_official_offline(playwright, origin, passwords)
                     if previous_config:
                         check_release_update(
@@ -1006,6 +1182,10 @@ def main():
                     print("OK: varianti, carichi iniziali, modifica offline e riservatezza")
                     check_workout_csv_import(playwright, origin, passwords)
                     print("OK: importazione CSV personale e ufficiale")
+                    check_ui_accessibility(playwright, origin, passwords)
+                    print("OK: navigazione da tastiera, focus e interfaccia responsiva")
+                    check_workout_audit(playwright, origin, passwords)
+                    print("OK: appunti delle prestazioni, decimali, ultimo carico e storico archiviato")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

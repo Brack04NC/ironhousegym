@@ -135,12 +135,24 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
     if (!linked.meta.changes) throw new AuthError(409, 'L’account è stato aggiornato. Riprova ad accedere.');
   }
   if (member.status !== 'active') throw new AuthError(403, 'Il tuo accesso è sospeso. Contatta la palestra.');
-  const token = secret();
-  await clearGoogleSession(headers);
-  await db.batch([
+  const token = secret(), tokenHash = await hash(token);
+  const previous = cookieValue(headers, GOOGLE_SESSION_COOKIE);
+  const statements = [
     db.prepare('DELETE FROM google_sessions WHERE expires_at<=?').bind(seconds()),
-    db.prepare('INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at) VALUES (?,?,?,?)').bind(await hash(token), member.id, seconds() + SESSION_SECONDS, new Date().toISOString()),
-  ]);
+    db.prepare(`INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at)
+      SELECT ?,id,?,? FROM members WHERE id=? AND google_subject=? AND status='active'`)
+      .bind(tokenHash, seconds() + SESSION_SECONDS, new Date().toISOString(), member.id, payload.sub),
+  ];
+  if (validSecret(previous)) {
+    const previousHash = await hash(previous!);
+    const issued = 'EXISTS (SELECT 1 FROM google_sessions WHERE token_hash=?)';
+    statements.push(
+      db.prepare(`DELETE FROM push_subscriptions WHERE session_hash=? AND ${issued}`).bind(previousHash, tokenHash),
+      db.prepare(`DELETE FROM google_sessions WHERE token_hash=? AND ${issued}`).bind(previousHash, tokenHash),
+    );
+  }
+  const [, session] = await db.batch(statements);
+  if (!session.meta.changes) throw new AuthError(409, 'L’account è stato aggiornato. Riprova ad accedere.');
   return token;
 }
 export async function clearGoogleSession(headers: Headers): Promise<void> {

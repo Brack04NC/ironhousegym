@@ -10,7 +10,7 @@ type Result={invitationId:string;url:string;expiresAt:string;delivery:string;del
 type Credentials={hasPassword:boolean;recentGoogle:boolean};
 const date=(value:string|number)=>new Date(typeof value==='number'?value*1000:value).toLocaleString('it-IT',{timeZone:'Europe/Rome',dateStyle:'short',timeStyle:'short'});
 const deliveryLabel:Record<string,string>={link:'Link creato',draft_ready:'Email preparata · invio manuale',queued:'Email accettata dal servizio',unconfirmed:'Invio da verificare',failed:'Invio email non confermato'};
-export function MemberInvitationDialog({memberId,onClose,onCreated}:{memberId:string;onClose:()=>void;onCreated?:()=>void}){
+export function MemberInvitationDialog({memberId,onClose,onCreated,onChanged}:{memberId:string;onClose:()=>void;onCreated?:()=>void;onChanged?:()=>void}){
  const [overview,setOverview]=useState<Overview|null>(null),[credentials,setCredentials]=useState<Credentials|null>(null),[currentPassword,setCurrentPassword]=useState(''),[result,setResult]=useState<Result|null>(null),[busy,setBusy]=useState(false),[error,setError]=useState(''),[notice,setNotice]=useState(''),[copied,setCopied]=useState(''),[cancelId,setCancelId]=useState('');
  const [retry,setRetry]=useState(0),[historyError,setHistoryError]=useState('');
  useEffect(()=>{
@@ -51,12 +51,12 @@ export function MemberInvitationDialog({memberId,onClose,onCreated}:{memberId:st
   event.preventDefault();if(!overview)return;
   const button=(event.nativeEvent as SubmitEvent).submitter as HTMLButtonElement|null,delivery=button?.value||'draft';
   setBusy(true);setError('');setNotice('');setCopied('');setCancelId('');setResult(null);
-  try{const created=await action({action:'create',expectedEmail:overview.member.email,delivery});setResult(created);setCurrentPassword('');onCreated?.();await reload();}
+  try{const created=await action({action:'create',expectedEmail:overview.member.email,delivery});setResult(created);setCurrentPassword('');onChanged?.();onCreated?.();await reload();}
   catch(e){setError((e as Error).message);}finally{setBusy(false);}
  }
  async function revoke(){
   setBusy(true);setError('');
-  try{await action({action:'revoke',invitationId:cancelId});if(result?.invitationId===cancelId)setResult(null);setCancelId('');setCurrentPassword('');setNotice('Invito annullato. Il link non può più essere utilizzato.');await reload();}
+  try{await action({action:'revoke',invitationId:cancelId});if(result?.invitationId===cancelId)setResult(null);setCancelId('');setCurrentPassword('');setNotice('Invito annullato. Il link non può più essere utilizzato.');onChanged?.();await reload();}
   catch(e){setError((e as Error).message);}finally{setBusy(false);}
  }
  function copy(key:string,value:string){void navigator.clipboard.writeText(value).then(()=>{setCopied(key);setError('');}).catch(()=>setError('Seleziona il testo nel campo e copialo manualmente.'));}

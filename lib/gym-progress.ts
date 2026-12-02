@@ -2,6 +2,14 @@ import type {Entry} from './gym-types';
 export const REGISTRATION_TYPES=[{value:'all',label:'Tutti i tipi'},{value:'weight',label:'Pesi e ripetizioni'},{value:'stretch',label:'Statiche · allungamento'},{value:'contraction',label:'Statiche · contrazione'},{value:'cardio',label:'Cardio'},{value:'timed_set',label:'Tempi delle serie'}];
 export function historyEntries(entries:Entry[],kind:string){return entries.filter(e=>kind==='all'||(e.kind||'weight')===kind);}
 
+export function parseGymTimestamp(timestamp:string){
+ return Date.parse(timestamp.includes(' ')?timestamp.replace(' ','T')+'Z':timestamp);
+}
+
+export function compareEntriesNewest(a:Entry,b:Entry){
+ return b.performed_at.localeCompare(a.performed_at)||parseGymTimestamp(b.created_at)-parseGymTimestamp(a.created_at)||b.id.localeCompare(a.id);
+}
+
 export function trainingDays(entries: readonly Pick<Entry,'performed_at'>[]) {
  const counts=new Map<string,number>();
  for(const {performed_at} of entries)counts.set(performed_at,(counts.get(performed_at)??0)+1);

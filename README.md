@@ -25,11 +25,11 @@ Accedi con Google e configura l’accesso con password nell’area personale. Il
 
 ## Usare le schede senza connessione
 
-Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva e aspetta **App pronta offline** sul browser che userai in palestra. Se la preparazione si interrompe, usa **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.
+Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva. In **Impostazioni → Copia locale** conferma **Questo è il mio dispositivo personale**, attiva la copia e aspetta **App pronta offline**. Se la preparazione si interrompe, usa **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.
 
 La copia comprende le schede personali, le schede ufficiali attive assegnate, i settaggi dei macchinari e fino a 100 registrazioni confermate. Puoi registrare allenamenti su entrambe le tipologie di scheda. Puoi modificare offline le schede personali. Se l’API è temporaneamente indisponibile dopo un accesso valido, **Apri le schede salvate** recupera la copia del tuo account. Quando torna la rete, usa **Sincronizza** se ci sono operazioni in attesa. Se la sessione è scaduta, accedi di nuovo con lo stesso account.
 
-Le modifiche in attesa sono legate al browser e all’indirizzo del sito. Sincronizzale prima di cancellare i dati del browser o cambiare dispositivo. Su un dispositivo condiviso, usa **Rimuovi la copia offline** dopo aver sincronizzato. Quando è disponibile una nuova versione, salva il lavoro e chiudi tutte le finestre prima di riaprire l’app.
+La copia si apre offline fino a sette giorni dall’ultima verifica online. Su un dispositivo condiviso, lascia disattivata la copia. Le modifiche in attesa sono legate al browser e all’indirizzo del sito. Se provengono da una copia precedente all’introduzione della scelta del dispositivo, accedi con lo stesso account e apri **Impostazioni → Copia locale** per sincronizzarle, scaricarle in JSON o scartarle. Quando è disponibile una nuova versione, salva il lavoro e chiudi tutte le finestre prima di riaprire l’app.
 
 ## Verifiche
 
@@ -63,6 +63,22 @@ Dopo un push che supera tutti i controlli, apri **Actions → Verifiche → Arti
 5. L’invio automatico delle email è inizialmente disattivato. I link e le bozze consentono la consegna manuale degli inviti. La procedura per il mittente verificato e il binding `EMAIL` si trova nella [guida amministratore](GUIDA_ADMIN_INVITI.md).
 
 [Ambienti Wrangler](https://developers.cloudflare.com/workers/wrangler/environments/) · [D1 nel dashboard](https://developers.cloudflare.com/d1/get-started/) · [Origini Google](https://developers.google.com/identity/gsi/web/guides/get-google-api-clientid)
+
+### Informativa e protezioni del browser
+
+Nel blocco `vars` del target imposta `PRIVACY_CONTROLLER_NAME` e `PRIVACY_CONTROLLER_EMAIL` con i riferimenti pubblici approvati dal titolare per la pagina `/privacy`. `PRIVACY_LEGAL_BASES` e `PRIVACY_RETENTION_SUMMARY` mostrano i testi pubblici approvati per basi giuridiche e conservazione di profili, storico e altri dati. I due blocchi appaiono solo dopo aver impostato i testi. Il titolare verifica anche le categorie di destinatari e gli altri elementi dell’informativa applicabili al servizio.
+
+`INVITE_REQUEST_RETENTION_DAYS` imposta la scadenza delle richieste di invito pendenti tra 1 e 365 giorni. Il valore operativo predefinito è 30. Confermalo con il titolare per il target. Le richieste scadute spariscono dalla coda e il cron le elimina. Ruoli e sospensioni richiedono un login Google degli ultimi 10 minuti o la password attuale. Il registro D1 `member_access_audit` conserva gli ID coinvolti, il cambiamento e la data. Il titolare definisce durata di conservazione e accesso al registro. I promemoria Web Push sono associati alla sessione che li ha attivati e vanno riattivati dopo una nuova autenticazione quando la sessione precedente è scaduta o revocata.
+
+`CSP_MODE` applica la policy completa in locale. Su staging usa `report` per verificare accesso Google interattivo, password, condivisione, foto e riapertura offline. `Workers Observability` riceve soltanto categorie predefinite dal collector CSP. Disattiva anche gli eventuali export o trace del dashboard che conservano percorsi dei link pubblici o altri identificativi. Dopo aver verificato le segnalazioni e il flusso reale, imposta `CSP_MODE` a `enforce` su staging e ripeti il collaudo prima di usare quel valore in produzione. Per disattivare temporaneamente la policy sulle risorse mentre si corregge una regressione, torna a `report` nel target.
+
+#### Gestire una richiesta sui dati
+
+1. Assegna la richiesta ricevuta tramite il recapito dell’informativa a un referente autorizzato. Registra data, oggetto e termine applicabile in un registro riservato. Se l’identità è dubbia, verifica la richiesta tramite il contatto già associato al profilo o in palestra, raccogliendo il minimo necessario.
+2. Individua l’iscritto nel target corretto. Per l’accesso, raccogli i dati che lo riguardano da profilo, schede, registrazioni, appunti, regolazioni e condivisioni pertinenti. Verifica che la risposta escluda i dati di altri iscritti, le credenziali e i token. Consegna il materiale attraverso un canale riservato concordato con l’interessato.
+3. Per la rettifica, usa le impostazioni del profilo o **Iscritti → Modifica** secondo il dato richiesto. Per un’identità già attivata, il cambio di email richiede una procedura di verifica del titolare e intervento autorizzato. Controlla che l’accesso rimanga associato alla persona corretta.
+4. Per la cancellazione, verifica quali dati possono essere rimossi e quali vanno conservati per gli obblighi applicabili. Sospensione e revoca delle sessioni interrompono l’accesso. L’eventuale cancellazione dei dati è un intervento D1 autorizzato e separato. Prima di eseguirla identifica le relazioni e collauda la procedura su una copia isolata. Includi condivisioni, inviti, sottoscrizioni e copie di backup nel perimetro deciso dal titolare. Durante un ripristino riapplica le cancellazioni già eseguite prima di riaprire l’accesso. Spiega all’interessato come rimuovere eventuali copie locali dai suoi dispositivi.
+5. Verifica l’esito e comunica cosa è stato consegnato, rettificato, rimosso o conservato. Registra l’esito e la data della risposta senza trattenere copie del materiale oltre quanto necessario.
 
 ## Rilasciare prima in staging
 
@@ -104,17 +120,20 @@ totali="SELECT (SELECT count(*) FROM d1_migrations) AS migrazioni, (SELECT count
 pnpm exec wrangler d1 time-travel info DB --env production --config wrangler.json
 pnpm exec wrangler d1 execute DB --remote --env production --config wrangler.json --json --command "$totali" |
   jq -e '.[0] | select(.success) | .results[0]' > "$backup_dir/conteggi.json"
-pnpm exec wrangler d1 export DB --remote --env production --config wrangler.json --output "$backup_dir/backup.sql"
-(cd "$backup_dir" && sha256sum backup.sql > backup.sql.sha256)
+pnpm exec wrangler d1 export DB --remote --env production --config wrangler.json --no-data --output "$backup_dir/schema.sql"
+pnpm exec wrangler d1 export DB --remote --env production --config wrangler.json --no-schema --output "$backup_dir/dati.sql"
+(cd "$backup_dir" && sha256sum schema.sql dati.sql > backup.sha256)
 ```
 
-Nella stessa sessione crea un D1 locale vuoto su quel volume. Verifica checksum, conteggi e vincoli relazionali. Conserva nel registro l’esito e il tempo di ripristino. Gestisci la copia di prova con gli stessi controlli di accesso e conservazione dell’export.
+Esegui entrambi gli export nella stessa finestra senza scritture, compresi i cron. Crea un D1 locale vuoto sul volume privato e importa prima lo schema, poi i dati. Un dump unico può inserire una registrazione prima che esista la tabella D1 a cui è collegata. Verifica checksum, conteggi e vincoli relazionali. Conserva nel registro l’esito e il tempo di ripristino. Gestisci la copia di prova con gli stessi controlli di accesso e conservazione dell’export.
 
 ```bash
-(cd "$backup_dir" && sha256sum --check backup.sql.sha256)
+(cd "$backup_dir" && sha256sum --check backup.sha256)
 restore_dir="$(mktemp -d "$backup_dir/prova-XXXXXXXX")"
 pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json \
-  --file "$backup_dir/backup.sql" > "$backup_dir/importazione.log" 2>&1
+  --file "$backup_dir/schema.sql" > "$backup_dir/importazione.log" 2>&1
+pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json \
+  --file "$backup_dir/dati.sql" >> "$backup_dir/importazione.log" 2>&1
 pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json --json --command "$totali" |
   jq -e '.[0] | select(.success) | .results[0]' > "$backup_dir/conteggi-ripristinati.json"
 diff "$backup_dir/conteggi.json" "$backup_dir/conteggi-ripristinati.json"
@@ -125,6 +144,13 @@ pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wr
 Se fallisce il rilascio, controlla lo stato del D1 e i log del Worker. Una versione precedente del Worker può essere riattivata da **Deployments** quando resta compatibile con lo schema corrente. Per un problema ai dati valuta riparazione mirata, export o Time Travel e identifica le scritture successive al punto di recupero.
 
 [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) · [Esportazione e importazione D1](https://developers.cloudflare.com/d1/best-practices/import-export-data/) · [Rollback Worker](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/)
+
+## Monitoraggio operativo
+
+- Configura un controllo HTTP esterno sul dominio effettivo del Worker. Richiedi `GET /api/health` con HTTP 200 e `schema: ready`. Segnala due tentativi consecutivi falliti al responsabile del rilascio.
+- Nei log del Worker cerca `iron.sync.request_failed` per errori lato server nelle scritture sincronizzate e `iron.cron.failed` per guasti dei job. Imposta un avviso per questi eventi tramite il destinatario operativo configurato nell’account. Una coda bloccata o in conflitto su un singolo dispositivo resta visibile all’atleta in Copia locale.
+- Per `iron.reminders.dispatch` controlla `retry` e `backlog`. L’ultimo turno ha `lastTick: true`. Se il backlog è ancora positivo, restano promemoria da consegnare a fine finestra. Si possono tentare fino a 30 invii ogni cinque minuti e fino a 360 tentativi nella finestra. Le ripetizioni riducono la capacità disponibile.
+- Attiva un controllo sull’assenza del riepilogo nell’ora locale prevista dopo aver configurato VAPID. Verifica gli avvisi di esito, di errore e di mancata esecuzione su staging con il canale del responsabile. I riepiloghi contengono numeri aggregati e orari, senza i dati degli iscritti o riferimenti alle sottoscrizioni.
 
 Le guide `ACCESSO_PASSWORD.md` e `AUDIT_SITO_2026-10-22.md` descrivono anche verifiche effettuate durante la consegna originale. La convalida di un nuovo ambiente si basa sul suo database, sul suo indirizzo pubblico e sui risultati della sua esecuzione.
 

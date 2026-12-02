@@ -41,5 +41,10 @@ try{
  const template=[{id:'seat',label:'Seduta',type:'number',value:'3'},{id:'support',label:'Appoggio',type:'number',value:'4'}],saved=[{...template[0],value:''},{id:'personal-mono',label:'Mono',type:'boolean',value:'yes'}];
  const merged=mergeMachineSettings(template,saved);assert.equal(merged[0].value,'');assert.equal(merged[1].value,'4');assert.equal(merged[2].value,'yes');
  const retained=mergeMachineSettings([],saved);assert.equal(retained.find(f=>f.label==='Seduta').id,'personal-seat');assert.equal(retained.find(f=>f.label==='Mono').id,'personal-mono');
+ const booleanTemplate={...template[0],type:'boolean',value:'yes'};
+ const changed=mergeMachineSettings([booleanTemplate],[{...template[0],value:'8'},{id:'personal-seat',label:'Seduta',type:'text',value:'Alta'}]);
+ assert.deepEqual(changed,[booleanTemplate,
+  {id:'personal-seat',label:'Seduta (precedente)',type:'text',value:'Alta'},
+  {id:'personal-seat-2',label:'Seduta (precedente 2)',type:'number',value:'8'}]);
  console.log('Migrazione verificata: schede, annotazioni, record e macchinari precedenti conservati; valori personali e predefiniti corretti.');
 }finally{db.close();await rm(resolve('.sites-runtime/machine-migration'),{recursive:true,force:true});}

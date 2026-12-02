@@ -47,11 +47,65 @@
 .offline-status-row { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem 1rem; }
 .offline-issue { display: grid; gap: .5rem; padding-block-start: .75rem; border-top: 1px solid var(--border); }
 
+input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
+.app-footer { color: #9096a3; }
+.profile [data-slot=avatar-fallback] { color: #aab1bf; }
+.item-number { color: #8790a0; }
+.page-heading h1:focus-visible { outline: 2px solid #f27878; outline-offset: 4px; }
+.workout-results:focus-visible { outline: 2px solid #f27878; outline-offset: 4px; }
+[data-slot=dialog-content]:has(> [data-slot=dialog-close]) > [data-slot=dialog-header] { padding-inline-end: 2.5rem; }
+
+.entry-login .entry-copy { grid-area: 1 / 1; min-width: 0; }
+.entry-login .entry-form { grid-area: 1 / 2; min-width: 0; }
+.entry-login .entry-title {
+  font-family: Impact, 'Arial Narrow', Arial, sans-serif;
+  font-weight: 900;
+  font-size: clamp(44px, 5vw, 70px);
+  line-height: 1.1;
+  letter-spacing: -1.8px;
+  overflow-wrap: anywhere;
+}
+.entry-login .entry-form h1 { font-size: 25px; font-weight: 700; letter-spacing: -.6px; margin-bottom: 12px; }
+.entry-login .entry-footer { color: #9096a3; }
+
+@media (max-width: 767px) {
+  .entry-login .entry-brand { padding-bottom: 0; }
+  .entry-login .entry-layout { grid-template-columns: minmax(0, 1fr); margin-block: 24px 36px; }
+  .entry-login .entry-copy,
+  .entry-login .entry-form { grid-area: auto; }
+  .entry-login .entry-symbol { display: none; }
+  .entry-login .entry-title { font-size: clamp(30px, 10.5vw, 44px); }
+}
+
+.mode-options {
+  display: flex;
+  width: 100%;
+  min-height: 44px;
+  padding: 3px;
+  border: 1px solid #303138;
+  border-radius: 8px;
+  background: #101114;
+}
+.mode-options button { flex: 1; color: #aeb1bd; font-size: 14px; border-radius: 6px; }
+.mode-options button[aria-pressed=true] { background: #2b2c32; color: #fff; }
+.mode-options button:focus-visible { outline: 2px solid #f27878; outline-offset: 2px; }
+
 .members-panel {
   container: members / inline-size;
 }
+.members-panel table, .entry-history table { table-layout: fixed; }
+.members-panel :is(th, td), .entry-history :is(th, td) { white-space: normal; overflow-wrap: anywhere; }
+.members-panel th:first-child { width: 19%; }
+.members-panel th:last-child { width: 26%; }
+.members-panel .member-cell { max-width: 100%; }
+.members-panel .member-cell > span:last-child { min-width: 0; overflow-wrap: anywhere; }
+.members-panel .table-actions { justify-content: flex-start; flex-wrap: wrap; gap: 6px; }
+.members-panel .table-actions button, .entry-history .icon-button { min-height: 44px; }
+.entry-history .icon-button { min-width: 44px; }
+.entry-history { container: entry-history / inline-size; }
+.entry-history th:last-child:has(.sr-only) { width: 72px; }
 
-.mobile-member-label {
+.mobile-member-label, .entry-history-label {
   display: none;
 }
 
@@ -112,6 +166,23 @@
     min-height: 44px;
   }
 }
+
+@container entry-history (max-width: 52rem) {
+  .entry-history table, .entry-history tbody { display: block; }
+  .entry-history thead { position: absolute; width: 1px; height: 1px; overflow: hidden; clip-path: inset(50%); }
+  .entry-history tbody tr {
+    display: grid;
+    grid-template-columns: repeat(auto-fit, minmax(min(100%, 7.5rem), 1fr));
+    gap: 12px 16px;
+    padding: 16px;
+  }
+  .entry-history td { display: block; min-width: 0; padding: 0; }
+  .entry-history .note-cell, .entry-history .entry-history-actions { grid-column: 1 / -1; }
+  .entry-history .entry-history-label { display: block; margin-bottom: 3px; color: #a6a9b5; font-size: 13px; }
+}
+
+.csv-file { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
+.csv-file [role=status] { min-width: 0; overflow-wrap: anywhere; }
 
 .workout-dialog .field select {
   max-width: 100%;
@@ -241,8 +312,9 @@
 .settings-card dd { margin-top: 5px; font-size: 18px; font-weight: 600; overflow-wrap: anywhere; }
 .settings-actions { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0; }
 
-.workout-launch { min-height: 48px; margin-bottom: 16px; }
-.workout-variant-launch { min-height: 48px; margin: 0 0 16px 8px; }
+.workout-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 8px; margin-bottom: 16px; }
+.workout-actions:empty { display: none; }
+.workout-launch, .workout-variant-launch, .workout-actions .btn { min-height: 48px; }
 .workout-variant-badge { color: #b7b7be; font-weight: 600; margin-bottom: 6px; }
 .workout-time-history { margin-top: 24px; }
 .workout-time-history li > div:first-child { min-width: 0; overflow-wrap: anywhere; }

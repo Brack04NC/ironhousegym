@@ -1,9 +1,10 @@
 'use client';
-import {useCallback,useEffect,useRef,useState} from 'react';
+import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {GymData} from '@/lib/gym-types';
 
 type Route = {view:string;mode:string;memberId:string;detailId:string};
 type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean};
+type ViewPosition = {scrollY:number;focusId?:string};
 const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
 const adminViews = ['members','machines','official','notifications'];
 const sharedViews = ['home','workouts','statistics','catalog','exercises','records','workout','training','exercise','record','settings'];
@@ -32,8 +33,21 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
  const latest=useRef(data);
  const revision=useRef(0);
  const fetching=useRef(false);
+ const heading=useRef<HTMLHeadingElement>(null);
+ const positions=useRef(new Map<number,ViewPosition>());
+ const nextPosition=useRef<ViewPosition>(undefined);
  const account=data?.member?.id;
  useEffect(()=>{latest.current=data;},[data]);
+
+ useLayoutEffect(()=>{
+  const position=nextPosition.current;
+  if(!position)return;
+  nextPosition.current=undefined;
+  window.scrollTo({top:position.scrollY,behavior:'instant'});
+  const origin=position.focusId?document.getElementById(position.focusId):null;
+  const focus=origin??(position.scrollY===0?heading.current:null);
+  focus?.focus({preventScroll:true});
+ },[route]);
 
  const visit=useCallback(async(next:Visit,operation:'push'|'replace'|'restore'|'pop')=>{
   const old=current.current;
@@ -47,6 +61,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
    if(operation==='pop' && old)window.history.go(old.position-next.position);
    return false;
   }
+  const priorPosition={scrollY:window.scrollY,focusId:document.activeElement?.id||undefined};
 
   const serial=++revision.current;
   if(fetching.current || snapshot.selectedMember?.id!==(target.memberId || next.account)){
@@ -72,6 +87,10 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   if(operation!=='push' && (target.view==='exercise'||target.view==='record') && !snapshot.exercises.some(e=>e.id===target.detailId)){
    target={...target,view:target.view==='record'?'records':'exercises',detailId:''};
   }
+  if(operation!=='restore'&&old&&!sameRoute(old.route,target)){
+   positions.current.set(old.position,priorPosition);
+   nextPosition.current=operation==='pop'?positions.current.get(next.position)??{scrollY:0}:{scrollY:0};
+  }
   const destination={...next,route:target};
   const state={...window.history.state,gymVisit:destination};
   if(operation==='push' && old && !sameRoute(old.route,target))window.history.pushState(state,'');
@@ -87,6 +106,9 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
 
  useEffect(()=>{
   if(!account)return;
+  const restoration=window.history.scrollRestoration;
+  const savedPositions=positions.current;
+  window.history.scrollRestoration='manual';
   const saved=readVisit(window.history.state,account);
   const first:Visit={account,position:0,route:home};
   current.current=first;
@@ -104,6 +126,8 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
    revision.current=0;
    current.current=null;
    fetching.current=false;
+   savedPositions.clear();
+   window.history.scrollRestoration=restoration;
    window.removeEventListener('popstate',onPop);
    window.removeEventListener('beforeunload',beforeUnload);
   };
@@ -125,5 +149,5 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   if(entry.fromWorkout)window.history.back();
   else void navigate({view:'workout',detailId:entry.route.detailId},true);
  },[navigate]);
- return {route,navigate,closeTraining};
+ return {route,navigate,closeTraining,heading};
 }

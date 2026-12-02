@@ -44,6 +44,7 @@ try {
     stdin: {resolveDir: process.cwd(), contents: `
       export * as guest from './app/api/workout-shares/[token]/request-invite/route.ts';
       export * as staff from './app/api/admin/invite-requests/route.ts';
+      export {pendingInviteRequestCutoff, removeExpiredInviteRequests} from './lib/workout-invite-requests.ts';
     `},
     outfile, bundle: true, platform: 'node', format: 'esm', target: 'node22', logLevel: 'silent',
     plugins: [{
@@ -57,7 +58,7 @@ try {
       },
     }],
   });
-  const {guest, staff} = await import(pathToFileURL(outfile).href);
+  const {guest, staff, pendingInviteRequestCutoff, removeExpiredInviteRequests} = await import(pathToFileURL(outfile).href);
   const origin = 'https://gym.test';
   const tokenA = 'a'.repeat(43), tokenB = 'b'.repeat(43);
   const timestamp = new Date().toISOString();
@@ -168,6 +169,28 @@ try {
   const bounded = await (await list()).json();
   assert.equal(bounded.pendingCount, 62);
   assert.equal(bounded.requests.length, 50);
+  const pageParams = new URLSearchParams({beforeDate:bounded.next.date,beforeId:bounded.next.id});
+  const older = await (await list(adminHeaders, '?' + pageParams)).json();
+  assert.equal(older.pendingCount, 62);
+  assert.equal(older.requests.length, 12);
+  assert.equal(new Set([...bounded.requests,...older.requests].map(row => row.id)).size, 62);
+  assert.equal(older.next, undefined);
+  assert.equal((await list(adminHeaders, '?beforeDate=invalid')).status, 400);
+
+  const addExpired = db.prepare(`INSERT INTO workout_invite_requests
+    (id,share_id,name,email,shared_title,shared_by,status,created_at)
+    VALUES (?,'one','Richiesta sintetica',?,'Scheda','Autore','pending','2000-01-01T00:00:00.000Z')`);
+  const cleanupId = crypto.randomUUID();
+  const resubmitId = crypto.randomUUID();
+  addExpired.run(cleanupId,'expiry-cleanup@example.test');
+  addExpired.run(resubmitId,'expiry-resubmit@example.test');
+  assert.deepEqual(await (await list(adminHeaders, '?count=1')).json(), {pendingCount: 62});
+  assert.equal((await handle('dismiss',cleanupId)).status,404);
+  db.exec('DELETE FROM auth_rate_limits');
+  await accepted(await submit('expiry-resubmit@example.test'));
+  assert.notEqual(db.prepare('SELECT id FROM workout_invite_requests WHERE email=?').get('expiry-resubmit@example.test').id,resubmitId);
+  await removeExpiredInviteRequests(globalThis.__inviteRequestDb,pendingInviteRequestCutoff());
+  assert.equal(db.prepare('SELECT id FROM workout_invite_requests WHERE id=?').get(cleanupId),undefined);
   await Promise.all(globalThis.__inviteRequestPushes);
   console.log('Richieste di invito: deduplicazione, autorizzazioni, risoluzione e quote verificate.');
 } finally {

@@ -1,5 +1,5 @@
 import {matchesMuscle} from './gym-types';
-import type {Exercise,Entry,WorkoutItem,Workout} from './gym-types';
+import type {Exercise,Entry,WorkoutItem,Workout,ExerciseHistorySummary} from './gym-types';
 export const EXERCISE_ORDERS=[
  {value:'name-asc',label:'Nome · A–Z'}, {value:'name-desc',label:'Nome · Z–A'},
  {value:'muscle',label:'Gruppo muscolare'}, {value:'record-desc',label:'Record · dal più alto'},
@@ -7,8 +7,9 @@ export const EXERCISE_ORDERS=[
  {value:'workouts',label:'Più schede attive'}, {value:'entries',label:'Più registrazioni'},
 ] as const;
 export type ExerciseOrder=typeof EXERCISE_ORDERS[number]['value'];
-export function exerciseList(exercises:Exercise[],entries:Entry[],items:WorkoutItem[],workouts:Workout[],query:string,muscle:string,order:ExerciseOrder){
- const metrics=new Map<string,{record:number|null;recent:string|null;entryCount:number;workouts:Set<string>}>();
+export function exerciseList(exercises:Exercise[],entries:Entry[],items:WorkoutItem[],workouts:Workout[],query:string,muscle:string,order:ExerciseOrder,history?:ExerciseHistorySummary[]){
+ const metrics=new Map<string,{record:number|null;recent:string|null;entryCount:number;workouts:Set<string>}>(
+  history?.map(({id,record,recent,entryCount})=>[id,{record,recent,entryCount,workouts:new Set<string>()}]));
  const metric=(id:string)=>{let m=metrics.get(id);if(!m){m={record:null,recent:null,entryCount:0,workouts:new Set()};metrics.set(id,m);}return m;};
  entries.forEach(e=>{const m=metric(e.exercise_id);if(!e.kind||e.kind==='weight')m.record=m.record===null?e.weight:Math.max(m.record,e.weight);m.recent=m.recent===null||e.performed_at>m.recent?e.performed_at:m.recent;m.entryCount++;});
  const active=new Set(workouts.filter(w=>!w.archived).map(w=>w.id));

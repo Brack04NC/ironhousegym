@@ -47,18 +47,12 @@ type LoginProps = {
 
 export function GymLogin({ googleClientId, activationToken, onDismiss, chatgptEnabled = false }: LoginProps) {
   return (
-    <div className="entry-page">
-      <div className="entry-brand"><GymBrand/></div>
-      <div className="entry-layout">
-        <div className="entry-copy">
-          <span className="eyebrow">IRON HOUSE GYM · OSIMO</span>
-          <h1>IL TUO<br/>ALLENAMENTO.<br/><em>I TUOI PROGRESSI.</em></h1>
-          <div className="entry-rule"/>
-          <p>Schede, carichi e record personali.<br/>Tutto quello che ti serve, anche in sala pesi.</p>
-        </div>
+    <div className="entry-page entry-login">
+      <header className="entry-brand"><GymBrand/></header>
+      <main className="entry-layout">
         <div className="entry-form">
-          <div className="entry-symbol"><Dumbbell size={30}/></div>
-          <h2>{activationToken ? 'Attiva il tuo accesso' : 'Entra nella tua area'}</h2>
+          <div className="entry-symbol"><Dumbbell size={30} aria-hidden="true"/></div>
+          <h1>{activationToken ? 'Attiva il tuo accesso' : 'Entra nella tua area'}</h1>
           <p>{activationToken ? 'Imposta le tue credenziali personali.' : 'Accedi con nome utente o email e password.'}</p>
           <PasswordLogin key={activationToken || 'login'} activationToken={activationToken}/>
           {!activationToken && googleClientId && <>
@@ -73,8 +67,14 @@ export function GymLogin({ googleClientId, activationToken, onDismiss, chatgptEn
           {activationToken && <button type="button" className="text-button" onClick={onDismiss}>Torna all’accesso</button>}
           <div className="entry-note"><ShieldCheck size={17}/>Puoi scegliere quali schede condividere con un link.</div>
         </div>
-      </div>
-      <div className="entry-footer">IRON HOUSE GYM OSIMO<span>AREA ALLENAMENTO</span><a href="/privacy">Informativa privacy</a></div>
+        <div className="entry-copy">
+          <span className="eyebrow">IRON HOUSE GYM · OSIMO</span>
+          <div className="entry-title">IL TUO<br/>ALLENAMENTO.<br/><em>I TUOI PROGRESSI.</em></div>
+          <div className="entry-rule"/>
+          <p>Schede, carichi e record personali.<br/>Tutto quello che ti serve, anche in sala pesi.</p>
+        </div>
+      </main>
+      <footer className="entry-footer">IRON HOUSE GYM OSIMO<span>AREA ALLENAMENTO</span><a href="/privacy">Informativa privacy</a></footer>
     </div>
   );
 }

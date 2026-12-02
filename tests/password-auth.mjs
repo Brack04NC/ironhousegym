@@ -97,6 +97,18 @@ try{
  let g=await gym.GET(new Request(origin+'/api/gym?member=owner',{headers:{Cookie:alice.session}}));equal(g.status,403,'member cannot read other members');
  g=await gym.GET(new Request(origin+'/api/gym',{headers:{Cookie:alice.session}}));const data=await g.json();equal(g.status,200,'password gym data');equal(data.member.id,'alice','same app member');ok(!JSON.stringify(data).includes('password_hash'),'hashes not returned');
  const role=await gym.POST(new Request(origin+'/api/gym',{method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:alice.session},body:JSON.stringify({action:'member',name:'Malicious admin',email:'attack@example.test',role:'admin',status:'active'})}));equal(role.status,403,'member cannot grant admin');
+ const memberAccess=(overrides,session=owner.session)=>gym.POST(new Request(origin+'/api/gym',{
+  method:'POST',headers:{Origin:origin,'Content-Type':'application/json',Cookie:session},
+  body:JSON.stringify({action:'member',id:'bob',name:'bob',email:'bob@example.test',role:'user',status:'active',...overrides}),
+ }));
+ equal((await memberAccess({subscription_type:'Prova'})).status,200,'ordinary profile edits do not ask for password');
+ equal((await memberAccess({status:'suspended'})).status,403,'changing access needs reauthentication');
+ equal((await memberAccess({status:'suspended',currentPassword:'wrong password'})).status,401,'incorrect confirmation fails');
+ equal(db.prepare('SELECT count(*) n FROM member_access_audit').get().n,0,'no audit entry for rejected or ordinary edits');
+ equal((await memberAccess({status:'suspended',currentPassword:pw})).status,200,'password confirmation suspends access');
+ const change=db.prepare('SELECT actor_member_id,subject_member_id,previous_role,new_role,previous_status,new_status FROM member_access_audit').get();
+ equal({...change},{actor_member_id:'owner',subject_member_id:'bob',previous_role:'user',new_role:'user',previous_status:'active',new_status:'suspended'},'audit records the committed transition');
+ equal((await memberAccess({currentPassword:pw})).status,200,'reactivation also requires confirmation');
  const csrf=await gym.POST(new Request(origin+'/api/gym',{method:'POST',headers:{'Content-Type':'application/json',Cookie:alice.session},body:JSON.stringify({action:'entry'})}));equal(csrf.status,403,'password gym actions require origin');
  resetLimits();await post({action:'save',username:'alice.new',password:pw2,currentPassword:'bad'},{Cookie:alice.session},401);
  const saved=await post({action:'save',username:'Alice.New',password:pw2,currentPassword:pw},{Cookie:alice.session});
@@ -116,6 +128,12 @@ try{
  db.prepare("UPDATE members SET google_subject='google-owner' WHERE id='owner'").run();globalThis.__passwordEnv.GOOGLE_CLIENT_ID='123-valid.apps.googleusercontent.com';
  const googleToken=auth.secret();db.prepare("INSERT INTO google_sessions(token_hash,member_id,expires_at,created_at,provider) VALUES(?,?,?,?,'google')").run(await auth.hash(googleToken),'owner',Math.floor(Date.now()/1000)+3600,new Date().toISOString());
  const googleCookie=auth.GOOGLE_SESSION_COOKIE+'='+googleToken;
+ const googleHash=await auth.hash(googleToken);
+ db.prepare('UPDATE google_sessions SET created_at=? WHERE token_hash=?').run(new Date(Date.now()-11*60*1000).toISOString(),googleHash);
+ equal((await memberAccess({role:'admin'},googleCookie)).status,403,'stale Google session cannot change role unaided');
+ equal((await memberAccess({role:'admin',currentPassword:pw},googleCookie)).status,200,'linked password can confirm a stale Google session');
+ db.prepare('UPDATE google_sessions SET created_at=? WHERE token_hash=?').run(new Date().toISOString(),googleHash);
+ equal((await memberAccess({},googleCookie)).status,200,'recent Google login confirms role change');
  const recovered=await post({action:'save',username:'owner.gym',password:pw2},{Cookie:googleCookie});ok(recovered.session,'Google password recovery');equal(await auth.gymIdentity(new Headers({Cookie:owner.session})),null,'recovery revokes old password sessions');
  resetLimits();await login('owner.gym',pw,401);await login('owner.gym',pw2);
  console.log(JSON.stringify({passed:checks,verified:['migration','scrypt salts','username/email login','Google recovery','single-use activation','expiry','activation race','duplicate username rollback','CSRF','roles and data ownership','suspension','session rotation','logout','rate limits','request limits']}));

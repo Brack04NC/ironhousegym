@@ -37,10 +37,12 @@ self.addEventListener('fetch', event => {
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === shell)) {
-    event.respondWith(fetch(request).catch(async () => {
-      const cache = await caches.open(CACHE);
-      return (await cache.match(shell)) || Response.error();
-    }));
+    event.respondWith((async () => {
+      const online = await fetch(request).catch(() => undefined);
+      if (online && online.status < 500) return online;
+      const saved = await caches.match(shell, {cacheName: CACHE}).catch(() => undefined);
+      return saved || online || Response.error();
+    })());
     return;
   }
   if (ASSETS.includes(url.pathname) && !url.search) {

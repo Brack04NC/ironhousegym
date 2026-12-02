@@ -3,6 +3,7 @@ import assert from 'node:assert/strict';
 import {DatabaseSync} from 'node:sqlite';
 import {readFile,readdir,mkdir,rm} from 'node:fs/promises';
 import {resolve} from 'node:path';
+import {scryptSync} from 'node:crypto';
 const folder=(await readdir('node_modules/.pnpm')).find(x=>x.startsWith('esbuild@'));
 const {build}=await import(pathToFileURL(resolve('node_modules/.pnpm',folder,'node_modules/esbuild/lib/main.js')).href);
 const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON');
@@ -64,7 +65,32 @@ try{
  const second=await member('Second athlete','second@example.test');const changing=await post({...base,memberId:second,expectedEmail:'second@example.test'});
  let response=await gym.POST(req('/api/gym',{action:'member',id:second,name:'Second athlete',email:'changed@example.test',role:'user',status:'active'}));equal(response.status,200,'unactivated email changed');await activate(changing,400);equal((await history(second)).history[0].status,'revoked','email change revokes old link');
  const suspended=await post({...base,memberId:second,expectedEmail:'changed@example.test'});
- response=await gym.POST(req('/api/gym',{action:'member',id:second,name:'Second athlete',email:'changed@example.test',role:'user',status:'suspended'}));equal(response.status,200,'member suspended');await activate(suspended,400);await post({...base,memberId:second,expectedEmail:'changed@example.test'},400);
+ const adminPassword='Password amministratore per il test';
+ const salt='00'.repeat(16);
+ const hash=scryptSync(adminPassword,salt,32,{N:16384,r:8,p:5,maxmem:32*1024*1024}).toString('hex');
+ db.prepare("INSERT INTO member_credentials (member_id,password_hash,updated_at) VALUES ('admin',?,?)")
+  .run('scrypt$16384$8$5$'+salt+'$'+hash,new Date().toISOString());
+ response=await gym.POST(req('/api/gym',{action:'member',id:second,name:'Second athlete',email:'changed@example.test',role:'user',status:'suspended',currentPassword:adminPassword}));equal(response.status,200,'member suspended');await activate(suspended,400);await post({...base,memberId:second,expectedEmail:'changed@example.test'},400);
+
+ const moving=await member('Third athlete','previous-address@example.test');
+ const newEmail='current-address@example.test';
+ const batch=testEnv.DB.batch;
+ let concurrentInvitation;
+ testEnv.DB.batch=async statements=>{
+  if(statements.some(statement=>statement.sql.includes('INSERT INTO password_setup_tokens'))){
+   testEnv.DB.batch=batch;
+   const edit=await gym.POST(req('/api/gym',{action:'member',id:moving,name:'Third athlete',email:newEmail,role:'user',status:'active'}));
+   equal(edit.status,200,'concurrent email correction');
+   concurrentInvitation=await post({...base,memberId:moving,expectedEmail:newEmail});
+  }
+  return batch(statements);
+ };
+ try{await post({...base,memberId:moving,expectedEmail:'previous-address@example.test'},409);}
+ finally{testEnv.DB.batch=batch;}
+ const currentInvitation=(await history(moving)).history[0];
+ equal(currentInvitation.id,concurrentInvitation.invitationId,'only current invitation exists');
+ equal(currentInvitation.status,'pending','outdated request did not revoke the current invitation');
+ await activate(concurrentInvitation);
  testEnv.PUBLIC_APP_URL='https://canonical.example.test';const canonical=await post(base);ok(canonical.url.startsWith('https://canonical.example.test/#attiva='),'canonical public origin');
  db.prepare('UPDATE member_invitations SET expires_at=0 WHERE id=?').run(canonical.invitationId);equal((await history(mid)).history.find(x=>x.id===canonical.invitationId).status,'expired','expired status');
  response=await invitations.POST(req('/api/admin/invitations',{...base,currentPassword:'x'.repeat(5000)}));equal(response.status,413,'bounded request body');

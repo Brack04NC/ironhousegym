@@ -38,7 +38,7 @@ const env = globalThis.__pushTestEnv = {
   WEB_PUSH_PUBLIC_KEY: await raw(vapid.publicKey),
   WEB_PUSH_PRIVATE_KEY: (await crypto.subtle.exportKey('jwk', vapid.privateKey)).d,
 };
-const {GET, POST, hash, clearGoogleSession, scheduledReminder, dispatchReminders, notifyAdminInviteRequests, validPushEndpoint} =
+const {GET, POST, hash, clearGoogleSession, scheduledReminder, dispatchReminders, notifyAdminInviteRequests, removeInactivePushSubscriptions, validPushEndpoint} =
   await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
 assert.equal(scheduledReminder(Date.parse('2026-03-29T06:00:00Z')).kind, 'morning');
 assert.equal(scheduledReminder(Date.parse('2026-03-29T07:00:00Z')), null);
@@ -131,6 +131,15 @@ try {
   await notifyAdminInviteRequests(env);
   assert.deepEqual(invites(),[otherEndpoint]);
   assert.deepEqual(await (await request({action:'status',endpoint:otherEndpoint},'two')).json(),{morning:true,evening:false,inviteRequests:false});
+
+  assert.equal((await request(inviteOptions,'two')).status,200);
+  db.prepare("UPDATE google_sessions SET expires_at=unixepoch()-1 WHERE member_id='two'").run();
+  const countBeforeExpiry = deliveries.length;
+  await dispatchReminders(env,Date.parse('2026-12-02T07:00:00Z'));
+  await notifyAdminInviteRequests(env);
+  assert.equal(deliveries.length,countBeforeExpiry,'expired sessions cannot dispatch reminders or staff notices');
+  await removeInactivePushSubscriptions(env.DB);
+  assert.equal(db.prepare('SELECT count(*) n FROM push_subscriptions').get().n,0,'expired registrations are purged');
 } finally {
   globalThis.fetch = originalFetch;
   db.close();

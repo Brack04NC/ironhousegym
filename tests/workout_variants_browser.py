@@ -41,13 +41,21 @@ def check_workout_variants(playwright, origin, passwords):
             ],
         })
         athlete = _login(browser, origin, 3, passwords[3])
+        athlete.get_by_role("button", name="Impostazioni", exact=True).click()
+        copy = athlete.get_by_role("region", name="Copia locale")
+        copy.get_by_role("checkbox", name="Questo è il mio dispositivo personale").check()
+        copy.get_by_role("button", name="Attiva la copia offline").click()
+        expect(copy).to_contain_text("App pronta offline", timeout=20000)
         official_item = official["itemIds"][0]
         _gym(athlete, origin, expected=201, data={
             "action": "entry", "kind": "weight", "workoutId": official["id"], "itemId": official_item,
             "exerciseId": "bench", "sets": 3, "reps": 8, "weight": 50, "date": "2026-01-10",
         })
+        annotation = next(row for row in _gym(athlete, origin)["annotations"] if row["item_id"] == official_item)
         _gym(athlete, origin, data={
-            "action": "annotation", "itemId": official_item, "weight": 52.5, "note": "Appunto personale della fonte",
+            "action": "annotation", "workoutId": official["id"], "exerciseId": "bench", "itemId": official_item,
+            "annotationRevision": annotation.get("revision") or annotation["updated_at"],
+            "weight": 52.5, "note": "Appunto personale della fonte",
         })
         athlete.reload()
 

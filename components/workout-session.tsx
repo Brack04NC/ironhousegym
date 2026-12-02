@@ -60,12 +60,14 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
   const timeNameInput = useRef<HTMLInputElement>(null);
   const renameAttempt = useRef<{name: string; operationId: string}>(undefined);
   const version = useRef<SessionVersion>(undefined);
+  const memoryOnly = useRef(false);
   const stale = useRef(false);
   const editing = useRef(false);
   const writes = useRef(Promise.resolve());
   const swipeStart = useRef<{id: number; x: number; y: number} | null>(null);
 
   function checkpoint(state?: WorkoutSession) {
+    if (memoryOnly.current) return Promise.resolve();
     const snapshot = state && pauseWorkout(state, workoutClockNow());
     const write = writes.current.then(async () => {
       if (stale.current || !version.current) throw new ChangedWorkoutSession();
@@ -113,13 +115,17 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     void readWorkoutCheckpoint(owner, workoutId).then(({session: saved, version: initial, copyDisabled: disabled}) => {
       if (!active) return;
       version.current = initial;
+      memoryOnly.current = disabled;
       setCopyDisabled(disabled);
       current.current = saved;
       setSession(saved);
       setNotify(!!saved?.notifications && notificationAvailable() && Notification.permission === 'granted');
       setPhase('intro');
     }).catch(() => {
-      if (active) setConflict('Impossibile leggere la sessione su questo dispositivo. Torna alla scheda e riprova.');
+      if (!active) return;
+      memoryOnly.current = true;
+      setCopyDisabled(true);
+      setPhase('intro');
     });
     const timer = window.setInterval(() => {
       if (current.current?.runningSince != null) saveOnHide();
@@ -489,7 +495,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         {selected && <div className="training-preview"><h2>{item.name}</h2>{description}
           {session && <p>Serie {series} di {item.sets} · {formatWorkoutTime(elapsed)}</p>}</div>}
         <p>Premi Tempo per registrare il parziale della serie.</p>
-        {copyDisabled && <p>Con la copia offline disattivata, il cronometro conserva su questo browser la sessione in corso per consentirti di riprenderla. Termina la sessione per rimuoverla.</p>}
+        {copyDisabled && <p>Con la copia offline disattivata, il cronometro resta disponibile nella finestra aperta. Salva i tempi prima di chiuderla.</p>}
         <button type="button" className="training-start" onClick={() => {
           setNotificationMessage('');
           if (session) setPhase('training');
@@ -500,7 +506,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
             setPhase('countdown');
           }
         }}><Play size={22}/>{session ? 'Apri sessione in pausa' : 'Inizia'}</button>
-        {notificationAvailable() && <button type="button" className="training-notify" aria-pressed={notify} onClick={() => void toggleNotifications()}>
+        {!copyDisabled && notificationAvailable() && <button type="button" className="training-notify" aria-pressed={notify} onClick={() => void toggleNotifications()}>
           <Bell size={19}/> Mostra nel pannello notifiche
         </button>}
       </div>}

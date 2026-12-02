@@ -53,9 +53,9 @@ function UsernameField({value,onChange,serverError}:{value:string;onChange:(valu
  </div>;
 }
 
-function PasswordField({label,value,onChange,newValue=false,required=true}:{label:string;value:string;onChange:(value:string)=>void;newValue?:boolean;required?:boolean}){
+function PasswordField({label,value,onChange,newValue=false,required=true,name}:{label:string;value:string;onChange:(value:string)=>void;newValue?:boolean;required?:boolean;name?:string}){
  const [visible,setVisible]=useState(false);
- return <label className="field"><span>{label}</span><span className="password-input"><input aria-label={label} name={newValue?'new-password':'password'} type={visible?'text':'password'} autoComplete={newValue?'new-password':'current-password'} value={value} onChange={e=>onChange(e.target.value)} required={required} minLength={newValue?15:undefined} maxLength={128}/><button type="button" className="icon-button" aria-label={visible?'Nascondi password':'Mostra password'} aria-pressed={visible} onClick={()=>setVisible(v=>!v)}>{visible?<EyeOff size={17}/>:<Eye size={17}/>}</button></span>{newValue&&<small>Da 15 a 128 caratteri. Puoi usare una frase con spazi.</small>}</label>;
+ return <label className="field"><span>{label}</span><span className="password-input"><input aria-label={label} name={name??(newValue?'new-password':'password')} type={visible?'text':'password'} autoComplete={newValue?'new-password':'current-password'} value={value} onChange={e=>onChange(e.target.value)} required={required} minLength={newValue?15:undefined} maxLength={128}/><button type="button" className="icon-button" aria-label={visible?'Nascondi password':'Mostra password'} aria-pressed={visible} onClick={()=>setVisible(v=>!v)}>{visible?<EyeOff size={17}/>:<Eye size={17}/>}</button></span>{newValue&&<small>Da 15 a 128 caratteri. Puoi usare una frase con spazi.</small>}</label>;
 }
 export function PasswordLogin({activationToken=''}:{activationToken?:string}){
  const [identifier,setIdentifier]=useState(''),[password,setPassword]=useState(''),[confirm,setConfirm]=useState(''),[busy,setBusy]=useState(false),[error,setError]=useState(''),[help,setHelp]=useState(false);
@@ -83,6 +83,27 @@ export function PasswordLogin({activationToken=''}:{activationToken?:string}){
  </form>;
 }
 type Status={username:string;hasPassword:boolean;recentGoogle:boolean};
+export function MemberAccessConfirmation({provider}:{provider?:'google'|'password'|'chatgpt'}){
+ const [status,setStatus]=useState<Status>(),[password,setPassword]=useState(''),[failed,setFailed]=useState(false);
+ useEffect(()=>{
+  const controller=new AbortController();
+  void fetch('/api/auth/password',{cache:'no-store',signal:controller.signal}).then(async response=>{
+   if(!response.ok)throw new Error();
+   const state:Status=await response.json();
+   if(!controller.signal.aborted)setStatus(state);
+  }).catch(()=>{if(!controller.signal.aborted)setFailed(true);});
+  return()=>controller.abort();
+ },[]);
+ if(!status&&!failed)return <p className="settings-help" role="status">Verifica del metodo di conferma…</p>;
+ const recent=provider==='google'&&status?.recentGoogle;
+ return <>
+  {recent?<p className="settings-help">Puoi confermare con l’accesso Google recente.</p>
+   : status&&!status.hasPassword?<p className="settings-help">Accedi nuovamente con Google per confermare il cambio di ruolo o accesso.</p>
+   : <p className="settings-help">Per confermare un cambio di ruolo o accesso, inserisci la tua password attuale.</p>}
+  {(status?.hasPassword||failed)&&<PasswordField name="member-access-password" label="La tua password attuale"
+   value={password} onChange={setPassword} required={!recent&&!failed}/>}
+ </>;
+}
 type AccountDialogProps={open:boolean;onClose:()=>void;memberId?:string;memberName?:string};
 export function PasswordAccountDialog(props:AccountDialogProps){return props.open?<PasswordAccountForm key={props.memberId||'self'} {...props}/>:null;}
 function PasswordAccountForm({open,onClose,memberId,memberName}:AccountDialogProps){

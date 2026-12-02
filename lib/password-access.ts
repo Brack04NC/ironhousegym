@@ -50,6 +50,15 @@ export async function requireInvitationAdmin(headers:Headers){
 export async function confirmInvitationAdmin(req:Request,currentPassword:string){
  const {who,account}=await requireInvitationAdmin(req.headers);await reauthenticate(req,who,account,currentPassword);return account;
 }
+export async function confirmMemberAccessChange(req:Request,who:GymIdentity,currentPassword:string):Promise<void>{
+ const account=await accountFor(who);
+ if(account.role!=='admin')throw new AuthError(403,'Questa operazione è riservata all’amministratore.');
+ if(who.provider==='google'&&recentGoogle(who))return;
+ if(!account.password_hash)throw new AuthError(403,'Accedi nuovamente con Google per confermare il cambio di ruolo o accesso.');
+ if(!currentPassword)throw new AuthError(403,'Conferma con la tua password per cambiare il ruolo o l’accesso.');
+ await throttle(req,account.id,'member-access-change');
+ if(!await passwordMatches(currentPassword,account.password_hash))throw new AuthError(401,'La password attuale non è corretta.');
+}
 export async function passwordSignIn(req:Request,identifier:string,password:string):Promise<string>{
  const normalized=identifier.trim().toLowerCase();
  await throttle(req,normalized,'password-login');
@@ -90,10 +99,14 @@ export async function createPasswordLink(req:Request,memberId:string,currentPass
  if(!member||member.status!=='active')throw new AuthError(400,'Scegli un iscritto attivo.');
  if(expectedEmail&&expectedEmail!==member.email)throw new AuthError(409,'L’email dell’iscritto è cambiata. Riapri la finestra prima di inviare.');
  const token=secret(),tokenHash=await hash(token),expiry=now()+86400,date=new Date().toISOString(),invitationId=crypto.randomUUID(),purpose=member.has_password?'reset':'invite';
+ const eligibleMember=`SELECT m.id FROM members m WHERE m.id=? AND m.email=? AND m.status='active'
+  AND EXISTS (SELECT 1 FROM member_credentials c WHERE c.member_id=m.id)=?
+  AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active')`;
+ const eligibleParams=[memberId,member.email,member.has_password,admin.id];
  const results=await db.batch([
-  db.prepare('UPDATE member_invitations SET revoked_at=? WHERE member_id=? AND accepted_at IS NULL AND revoked_at IS NULL').bind(date,memberId),
-  db.prepare('DELETE FROM password_setup_tokens WHERE member_id=? OR expires_at<=?').bind(memberId,now()),
-  db.prepare("INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at) SELECT ?,id,?,? FROM members WHERE id=? AND email=? AND status='active'").bind(tokenHash,expiry,date,memberId,member.email),
+  db.prepare(`UPDATE member_invitations SET revoked_at=? WHERE member_id IN (${eligibleMember}) AND accepted_at IS NULL AND revoked_at IS NULL`).bind(date,...eligibleParams),
+  db.prepare(`DELETE FROM password_setup_tokens WHERE member_id IN (${eligibleMember}) OR expires_at<=?`).bind(...eligibleParams,now()),
+  db.prepare(`INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at) SELECT ?,recipient.id,?,? FROM (${eligibleMember}) recipient`).bind(tokenHash,expiry,date,...eligibleParams),
   db.prepare('INSERT INTO member_invitations (id,member_id,created_by,token_hash,email,purpose,created_at,delivery,expires_at) SELECT ?,member_id,?,?,?,?,?,?,expires_at FROM password_setup_tokens WHERE token_hash=?').bind(invitationId,admin.id,tokenHash,member.email,purpose,date,delivery,tokenHash),
  ]);
  if(!results[2].meta.changes)throw new AuthError(409,'L’iscritto è stato aggiornato. Riapri la finestra e riprova.');

@@ -40,7 +40,7 @@ export function OfflineStatus({state, disconnected, shell, syncing, error, copyE
       Ultima copia online {new Date(state.savedAt).toLocaleString('it-IT')}. Include fino a {OFFLINE_HISTORY_LIMIT} registrazioni già sincronizzate.
     </p>}
     {pwa.updateAvailable && <p role="status">Aggiornamento disponibile. Salva il lavoro, poi chiudi e riapri tutte le finestre dell’app.</p>}
-    {pwa.install && !pwa.installed && ready && !disconnected &&
+    {pwa.install && !pwa.installed && pwa.readiness === 'ready' && !disconnected &&
       <button className="btn btn-outline" onClick={pwa.install}>Installa l’app</button>}
     {(!pwa.installed || onManageCopy) && !disconnected && <details>
       <summary>Installazione e dati sul dispositivo</summary>

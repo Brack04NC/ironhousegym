@@ -15,6 +15,7 @@ type PwaStatus = {
 const PwaContext = createContext<PwaStatus>({
   readiness: 'preparing', updateAvailable: false, installed: false, install: null, retry: () => {},
 });
+const updateInterval = 5 * 60 * 1000;
 
 export const usePwaStatus = () => useContext(PwaContext);
 
@@ -74,6 +75,7 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
     let disposed = false;
     let revision = 0;
     let registering = false;
+    let updateCheckedAt = -Infinity;
 
     async function refresh() {
       if (disposed) return;
@@ -92,10 +94,10 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
       void refresh();
     }
 
-    async function register(update: boolean) {
+    async function register(mode: 'initial' | 'check' | 'repair') {
       if (registering || disposed) return;
       registering = true;
-      if (update || !workers.controller) setReadiness('preparing');
+      if (mode === 'repair' || !workers.controller) setReadiness('preparing');
       try {
         if (!registration) {
           const result = await workers.register('/sw.js', {updateViaCache: 'none'});
@@ -103,10 +105,11 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
           registration = result;
           registration.addEventListener('updatefound', onUpdate);
           onUpdate();
-        } else if (update) {
+        } else if (mode !== 'initial' && !registration.installing && !registration.waiting) {
+          updateCheckedAt = performance.now();
           await registration.update();
         }
-        if (update && workers.controller) await checkOfflineCache(workers.controller, true);
+        if (mode === 'repair' && workers.controller) await checkOfflineCache(workers.controller, true);
       } catch {
         // Readiness is still measured against the actual controlling worker.
       } finally {
@@ -115,18 +118,29 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
       }
     }
 
-    retryRef.current = () => void register(true);
+    function onReturn() {
+      void refresh();
+      if (navigator.onLine && performance.now() - updateCheckedAt >= updateInterval) void register('check');
+    }
+
+    function onVisibility() {
+      if (document.visibilityState === 'visible') onReturn();
+    }
+
+    retryRef.current = () => void register('repair');
     workers.addEventListener('controllerchange', refresh);
-    window.addEventListener('focus', refresh);
-    window.addEventListener('online', refresh);
-    void register(false);
+    window.addEventListener('focus', onReturn);
+    window.addEventListener('online', onReturn);
+    document.addEventListener('visibilitychange', onVisibility);
+    void register('initial');
     return () => {
       disposed = true;
       workers.removeEventListener('controllerchange', refresh);
       registration?.removeEventListener('updatefound', onUpdate);
       installing?.removeEventListener('statechange', refresh);
-      window.removeEventListener('focus', refresh);
-      window.removeEventListener('online', refresh);
+      window.removeEventListener('focus', onReturn);
+      window.removeEventListener('online', onReturn);
+      document.removeEventListener('visibilitychange', onVisibility);
       retryRef.current = () => {};
     };
   }, []);

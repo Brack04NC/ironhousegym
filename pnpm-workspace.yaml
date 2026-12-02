@@ -1,6 +1,10 @@
 # Copied Sites are standalone projects and cannot inherit the monorepo policy.
 minimumReleaseAge: 10080
 minimumReleaseAgeIgnoreMissingTime: false
+# Exact registry release identified by GHSA-ghv9-86vm-4v8m. It reaches
+# the usual seven-day window on 2026-12-05 at 18:48 UTC.
+minimumReleaseAgeExclude:
+  - cross-spawn@7.1.0
 trustLockfile: false
 strictDepBuilds: true
 allowBuilds:
@@ -20,3 +24,9 @@ optimisticRepeatInstall: false
 overrides:
   miniflare>sharp: 0.35.5
   satori>fflate: 0.7.5
+  '@esbuild-kit/core-utils>esbuild': 0.25.12
+  cross-spawn@7.0.6: 7.1.0
+  minimatch@10.2.5: 11.0.8
+  terser@5.47.1: 5.51.3
+  ws@8.21.0: 8.23.0
+  ws@8.22.0: 8.23.0

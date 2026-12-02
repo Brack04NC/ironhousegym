@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import {workoutLapEntryId, workoutTimeNameLimit} from './workout-session';
+import {compareEntriesNewest} from './gym-progress';
 import type { Entry, GymData, Workout, WorkoutItem } from './gym-types';
 
 const title = z.string().trim().min(2).max(100);
@@ -24,6 +25,7 @@ const entry = z.object({
   distance: z.number().positive().max(1000).nullable().optional(),
   speed: z.number().positive().max(200).nullable().optional(),
   seriesNumber: z.number().int().min(1).max(100).optional(),
+  annotationRevision: z.string().min(1).max(100).nullable().optional(),
 });
 const renameTime = z.object({
   action: z.literal('rename-time'), lapId: z.uuid().toLowerCase(),
@@ -43,9 +45,7 @@ export const OFFLINE_HISTORY_LIMIT = 100;
 const ITEM_ALIAS_LIMIT = 600;
 
 function recentEntries(entries: Entry[]) {
-  return entries.sort((a, b) =>
-    b.performed_at.localeCompare(a.performed_at) || b.created_at.localeCompare(a.created_at) || b.id.localeCompare(a.id)
-  ).slice(0, OFFLINE_HISTORY_LIMIT);
+  return entries.sort(compareEntriesNewest).slice(0, OFFLINE_HISTORY_LIMIT);
 }
 
 export function personalSnapshot(data: GymData): GymData | null {
@@ -106,11 +106,13 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
     // A replayed receipt can refer to an entry outside the cached history.
     // Keep an authoritative annotation saved after this local operation.
     const savedAnnotation = data.annotations.find(a => a.item_id === body.itemId);
-    const hasNewerAnnotation = savedAnnotation && Date.parse(savedAnnotation.updated_at) > Date.parse(op.createdAt);
-    if (body.kind === 'weight' && body.itemId && !hasNewerAnnotation && data.items.some(i =>
+    const annotationRevision = savedAnnotation?.revision ?? savedAnnotation?.updated_at ?? null;
+    const canApplyAnnotation = (body.annotationRevision ?? null) === annotationRevision;
+    if (body.kind === 'weight' && body.itemId && canApplyAnnotation && data.items.some(i =>
       i.id === body.itemId && i.workout_id === body.workoutId && i.exercise_id === body.exerciseId)) {
       data.annotations = [
-        { member_id: data.member!.id, item_id: body.itemId, weight: body.weight, note: body.note, updated_at: op.createdAt },
+        { member_id: data.member!.id, item_id: body.itemId, weight: body.weight, note: body.note, updated_at: op.createdAt,
+          revision: op.operationId, source_entry_id: id, weight_updated_at: op.createdAt },
         ...data.annotations.filter(a => a.item_id !== body.itemId),
       ];
     }
@@ -156,6 +158,7 @@ function workoutDetails(data: GymData, description: string, items: Pick<WorkoutI
 export function deviceState(account: Account) {
   const data = structuredClone(account.snapshot);
   for (const op of account.queue) applyOperation(data, op);
+  data.entries.sort(compareEntriesNewest);
   const issues = account.queue.filter(op => !!op.error).map(op => {
     const current = account.snapshot.workouts.find(w => w.id === workoutId(op));
     const exercise = op.body.action === 'entry' ? op.body.exerciseId : null;

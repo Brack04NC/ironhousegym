@@ -137,7 +137,7 @@ try {
   afterMemberRead = { sql: 'SELECT * FROM members WHERE id=?', run() {
     db.prepare('UPDATE members SET google_subject=? WHERE id=?').run('race-identity', raceId);
   } };
-  await gymPost(ownerHeaders, { action: 'member', id: raceId, name: 'Race fixture', email: originalEmail, role: 'user', status: 'suspended' }, 409);
+  await gymPost(ownerHeaders, { action: 'member', id: raceId, name: 'Race fixture', email: originalEmail, role: 'user', status: 'active' }, 409);
   const protectedMember = db.prepare('SELECT email,status FROM members WHERE id=?').get(raceId);
   equal([protectedMember.email, protectedMember.status], [changedEmail, 'active'], 'activation during admin email change preserves member');
   db.prepare('DELETE FROM members WHERE id=?').run(raceId);
@@ -218,9 +218,24 @@ try {
   truth(googleOwner.members.length > 0, 'admin views members');
   await gymPost({ Cookie: linkedOwner.session }, { action: 'member', name: 'Google admin invite', email: 'invite@gmail.com', role: 'user', status: 'active' });
   await gymPost(ownerHeaders, { action: 'member', id: aliceId, name: 'Alice', email: 'changed@gmail.com', role: 'user', status: 'active' }, 400);
-  await gymPost(ownerHeaders, { action: 'member', id: aliceId, name: 'Alice', email: 'alice@gmail.com', role: 'user', status: 'suspended' });
+  const memberStatus = {action:'member',id:aliceId,name:'Alice',email:'alice@gmail.com',role:'user'};
+  const aliceSignIn = await start();
+  const batch = testEnv.DB.batch;
+  testEnv.DB.batch = async statements => {
+    if (statements.some(statement => statement.sql.includes('INSERT INTO google_sessions'))) {
+      testEnv.DB.batch = batch;
+      await gymPost({Cookie:linkedOwner.session},{...memberStatus,status:'suspended'});
+    }
+    return batch(statements);
+  };
+  try {
+    const interruptedSignIn = await sign(aliceSignIn, {}, {Cookie:linkedOwner.session+'; '+aliceSignIn.state}, 409);
+    equal(interruptedSignIn.session, undefined, 'suspension before commit returns no session');
+  } finally { testEnv.DB.batch = batch; }
+  equal(db.prepare('SELECT COUNT(*) n FROM google_sessions WHERE member_id=?').get(aliceId).n,0,'suspension preserves session revocation');
+  equal((await gymGet({Cookie:linkedOwner.session})).member.id,googleOwner.member.id,'failed rotation retains the previous session');
   await gymGet(googleAliceHeaders, 401); await sign(await start(), {}, {}, 403);
-  await gymPost(ownerHeaders, { action: 'member', id: aliceId, name: 'Alice', email: 'alice@gmail.com', role: 'user', status: 'active' });
+  await gymPost({Cookie:linkedOwner.session},{...memberStatus,status:'active'});
   db.prepare('UPDATE google_sessions SET expires_at=0 WHERE member_id=?').run(aliceId);
   await gymGet(googleAliceHeaders, 401); equal(await auth.gymIdentity(new Headers({ Cookie: signed.session, ...ownerHeaders })), null, 'expired session does not switch accounts');
   const rotationStart = await start(), rotation = await sign(rotationStart);
