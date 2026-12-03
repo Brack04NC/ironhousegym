@@ -374,6 +374,16 @@ def check_release_update(playwright, origin, directory, password, start_server, 
             page.goto(origin)
             expect(page.get_by_text("Secondo atleta", exact=True).first).to_be_visible()
         page.wait_for_function("!!navigator.serviceWorker.controller", polling=200)
+        open_settings(page)
+        copy = page.get_by_role("region", name="Copia locale")
+        expect(copy).to_be_visible()
+        personal_device = copy.get_by_role("checkbox", name="Questo è il mio dispositivo personale")
+        opted_in = personal_device.is_visible()
+        if opted_in:
+            personal_device.check()
+            copy.get_by_role("button", name="Attiva la copia offline").click()
+        expect(copy).to_contain_text("App pronta offline", timeout=20000)
+        page.go_back()
         cache_before = page.evaluate("caches.keys()")
 
         context.set_offline(True)
@@ -409,10 +419,20 @@ def check_release_update(playwright, origin, directory, password, start_server, 
         )
         open_settings(page)
         copy = page.get_by_role("region", name="Copia locale")
-        expect(copy).to_contain_text("Copia offline disattivata")
-        expect(copy).to_contain_text("1 modifica da recuperare da una copia precedente.")
-        copy.get_by_role("button", name="Sincronizza modifiche precedenti").click()
-        expect(copy.get_by_role("button", name="Sincronizza modifiche precedenti")).to_have_count(0, timeout=20000)
+        if opted_in:
+            expect(copy).to_contain_text("App pronta offline", timeout=20000)
+            page.wait_for_function("""async title => {
+                const response = await fetch('/api/gym?compact=1', {cache: 'no-store'});
+                if (!response.ok) return false;
+                const {workouts} = await response.json();
+                return workouts.some(workout => workout.title === title);
+            }""", arg=stored_title)
+            expect(copy).to_contain_text("Nessuna modifica in attesa.")
+        else:
+            expect(copy).to_contain_text("Copia offline disattivata")
+            expect(copy).to_contain_text("1 modifica da recuperare da una copia precedente.")
+            copy.get_by_role("button", name="Sincronizza modifiche precedenti").click()
+            expect(copy.get_by_role("button", name="Sincronizza modifiche precedenti")).to_have_count(0, timeout=20000)
         assert sum(w["title"] == stored_title for w in server_data(context, origin)["workouts"]) == 1
 
 
