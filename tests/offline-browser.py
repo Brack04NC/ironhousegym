@@ -154,6 +154,46 @@ def swipe_touch(page, start, end):
         session.detach()
 
 
+def check_feedback_settings(page):
+    feedback = page.get_by_role("region", name="Segnalazioni e suggerimenti", exact=True)
+    expect(feedback).to_contain_text("supporto@double.it")
+    category = feedback.get_by_role("combobox", name="Tipo di segnalazione")
+    expect(category.locator("option")).to_have_text(["Bug", "Miglioramento", "Nuova funzionalità"])
+    title = feedback.get_by_role("textbox", name="Titolo", exact=True)
+    description = feedback.get_by_role("textbox", name="Descrizione", exact=True)
+    copy = feedback.get_by_role("button", name="Copia segnalazione", exact=True)
+    page.evaluate("""() => {
+        window.copiedFeedback = [];
+        Object.defineProperty(navigator, 'clipboard', {value: {
+            writeText: async text => {window.copiedFeedback.push(text);},
+        }});
+    }""")
+
+    # Required fields prevent the email submitter from opening an external app.
+    feedback.get_by_role("button", name="Apri email", exact=True).tap()
+    expect(title).to_be_focused()
+    assert title.evaluate("field => field.validity.valueMissing")
+    title_text = "Timer: ripresa & pausa?"
+    title.fill(title_text)
+    copy.tap()
+    expect(description).to_be_focused()
+    assert description.evaluate("field => field.validity.valueMissing")
+    description.fill("   ")
+    copy.tap()
+    expect(feedback.get_by_role("alert")).to_be_visible()
+    expect(description).to_be_focused()
+    assert page.evaluate("window.copiedFeedback") == []
+
+    category.select_option(label="Nuova funzionalità")
+    description_text = "Aggiungerei un’opzione per le serie.\nPuò funzionare anche offline?"
+    description.fill(description_text)
+    copy.tap()
+    expect(feedback.get_by_role("status")).to_have_text("Segnalazione copiata.")
+    assert page.evaluate("window.copiedFeedback") == [
+        f"Iron House Gym Osimo · Nuova funzionalità · {title_text}\n\n{description_text}"
+    ]
+
+
 def check_sidebar_after_login(playwright, origin, passwords):
     executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
     with playwright.chromium.launch(executable_path=executable) as browser:
@@ -192,6 +232,7 @@ def check_sidebar_after_login(playwright, origin, passwords):
         expect(about.get_by_role("link", name="doublen.it", exact=True)).to_have_attribute("href", "https://doublen.it/")
         expect(about.get_by_role("link", name="info@doublen.it", exact=True)).to_have_attribute("href", "mailto:info@doublen.it")
         expect(about.get_by_role("link", name="338 280 9016", exact=True)).to_have_attribute("href", "tel:+393382809016")
+        check_feedback_settings(mobile)
         mobile.get_by_role("button", name="Gestisci accesso e password").tap()
         account = mobile.get_by_role("dialog", name="Accesso e password")
         expect(account.get_by_role("button", name="Salva accesso")).to_be_visible()
@@ -217,6 +258,7 @@ def check_sidebar_after_login(playwright, origin, passwords):
         check_admin_mobile(admin)
         open_settings(admin)
         expect(admin.get_by_role("region", name="About", exact=True)).to_be_visible()
+        expect(admin.get_by_role("region", name="Segnalazioni e suggerimenti", exact=True)).to_be_visible()
         copy = admin.get_by_role("region", name="Copia locale")
         expect(copy).to_contain_text("L’account amministratore usa i dati online")
         expect(copy.get_by_role("button")).to_have_count(0)

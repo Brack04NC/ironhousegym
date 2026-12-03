@@ -7,6 +7,9 @@ import type {Member} from '@/lib/gym-types';
 import {GoogleLogin} from '@/components/google-login';
 import {ReminderSettings} from '@/components/reminder-settings';
 import {ProfilePhotoSettings} from '@/components/profile-photo-settings';
+import {FeedbackSettings} from '@/components/feedback-settings';
+
+const doubleNEmail = 'info@doublen.it';
 
 type Props = {
   member: Member;
@@ -43,6 +46,7 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
     <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
     {workoutImport}
     {localCopy}
+    <FeedbackSettings email="supporto@double.it"/>
     <AboutSettings/>
   </div>;
 }
@@ -68,8 +72,8 @@ function AboutSettings() {
         <a className="btn btn-outline" href="https://doublen.it/" target="_blank" rel="noopener noreferrer">
           <Globe size={16} aria-hidden="true"/>doublen.it
         </a>
-        <a className="btn btn-outline" href="mailto:info@doublen.it">
-          <Mail size={16} aria-hidden="true"/>info@doublen.it
+        <a className="btn btn-outline" href={`mailto:${doubleNEmail}`}>
+          <Mail size={16} aria-hidden="true"/>{doubleNEmail}
         </a>
         <a className="btn btn-outline" href="tel:+393382809016">
           <Phone size={16} aria-hidden="true"/>338 280 9016
