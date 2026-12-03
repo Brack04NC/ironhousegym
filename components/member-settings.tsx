@@ -1,7 +1,8 @@
 'use client';
 
 import type {ReactNode} from 'react';
-import {BadgeCheck, ImageIcon, LockKeyhole} from 'lucide-react';
+import Image from 'next/image';
+import {BadgeCheck, Globe, ImageIcon, Info, LockKeyhole, Mail, Phone} from 'lucide-react';
 import type {Member} from '@/lib/gym-types';
 import {GoogleLogin} from '@/components/google-login';
 import {ReminderSettings} from '@/components/reminder-settings';
@@ -42,5 +43,38 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
     <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
     {workoutImport}
     {localCopy}
+    <AboutSettings/>
   </div>;
+}
+
+function AboutSettings() {
+  return <section className="panel settings-card" aria-labelledby="about-settings">
+    <h2 id="about-settings"><Info size={19} aria-hidden="true"/>About</h2>
+    <h3 className="font-semibold">Iron House Gym Osimo</h3>
+    <div className="settings-actions">
+      <a className="btn btn-outline" href="https://ironhousegymosimo.it/" target="_blank" rel="noopener noreferrer">
+        <Globe size={16} aria-hidden="true"/>ironhousegymosimo.it
+      </a>
+      <a className="btn btn-outline" href="tel:+393464799470">
+        <Phone size={16} aria-hidden="true"/>346 479 9470
+      </a>
+    </div>
+    <div className="mt-4 border-t border-border pt-4">
+      <h3 className="mb-3 font-semibold">Crediti</h3>
+      <Image src="/doublen-logo.svg" alt="DoubleN Digital Solutions" width={195} height={48}
+        className="h-auto max-w-full" unoptimized/>
+      <p className="mt-2">Sviluppo della WebApp e della PWA a cura di DoubleN.</p>
+      <div className="settings-actions">
+        <a className="btn btn-outline" href="https://doublen.it/" target="_blank" rel="noopener noreferrer">
+          <Globe size={16} aria-hidden="true"/>doublen.it
+        </a>
+        <a className="btn btn-outline" href="mailto:info@doublen.it">
+          <Mail size={16} aria-hidden="true"/>info@doublen.it
+        </a>
+        <a className="btn btn-outline" href="tel:+393382809016">
+          <Phone size={16} aria-hidden="true"/>338 280 9016
+        </a>
+      </div>
+    </div>
+  </section>;
 }

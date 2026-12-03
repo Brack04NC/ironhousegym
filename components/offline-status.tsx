@@ -17,20 +17,23 @@ export function OfflineStatus({state, disconnected, shell, syncing, error, copyE
   const pwa = usePwaStatus();
   const count = state?.pending ?? 0;
   const ready = pwa.readiness === 'ready' && !!state;
-  const availability = !copyEnabled ? 'Copia offline disattivata'
-    : ready ? 'App pronta offline'
+  const availability = ready ? 'App pronta offline'
     : pwa.readiness === 'preparing' ? 'Preparazione offline in corso'
     : pwa.readiness === 'unsupported' ? 'Offline non disponibile in questo browser'
     : 'Preparazione offline incompleta';
   const label = syncing ? 'Sincronizzazione in corso'
     : count ? count === 1 ? '1 modifica in attesa di sincronizzazione' : `${count} modifiche in attesa di sincronizzazione`
     : disconnected ? 'Salvato sul dispositivo' : 'Sincronizzato';
+  const manageCopy = copyEnabled ? onManageCopy : undefined;
+  const showInstallDetails = !disconnected && (!pwa.installed || !!manageCopy);
+  if (!copyEnabled && !state && !pwa.updateAvailable && !showInstallDetails && !error) return null;
+
   return <section className="offline-status" aria-label="Disponibilità offline">
-    <div className="offline-status-row">
+    {copyEnabled && <div className="offline-status-row">
       <p><strong>{availability}</strong></p>
-      {copyEnabled && pwa.readiness !== 'unsupported' && !ready && !disconnected &&
+      {pwa.readiness !== 'unsupported' && !ready && !disconnected &&
         <button className="btn btn-outline" onClick={() => {pwa.retry(); if (!state) onRetrySnapshot?.();}}>Riprova preparazione</button>}
-    </div>
+    </div>}
     {state && <div className="offline-status-row">
       <p role="status"><strong>{label}</strong>{disconnected && ' · Modalità offline'}</p>
       {!disconnected && count > 0 && <button className="btn btn-outline" disabled={syncing} onClick={onSync}>Sincronizza</button>}
@@ -42,10 +45,10 @@ export function OfflineStatus({state, disconnected, shell, syncing, error, copyE
     {pwa.updateAvailable && <p role="status">Aggiornamento disponibile. Salva il lavoro, poi chiudi e riapri tutte le finestre dell’app.</p>}
     {pwa.install && !pwa.installed && pwa.readiness === 'ready' && !disconnected &&
       <button className="btn btn-outline" onClick={pwa.install}>Installa l’app</button>}
-    {(!pwa.installed || onManageCopy) && !disconnected && <details>
+    {showInstallDetails && <details>
       <summary>Installazione e dati sul dispositivo</summary>
       {!pwa.installed && <p>Su iPhone, apri il sito in Safari e scegli Condividi → Aggiungi alla schermata Home. Su Android usa il menu di Chrome → Installa app o Aggiungi alla schermata Home.</p>}
-      {onManageCopy && <button className="btn btn-outline" onClick={onManageCopy}>Gestisci copia locale</button>}
+      {manageCopy && <button className="btn btn-outline" onClick={manageCopy}>Gestisci copia locale</button>}
     </details>}
     {error && <p role="alert">{error}</p>}
     {state?.issues.map(issue => <div key={issue.operationId} className="offline-issue">

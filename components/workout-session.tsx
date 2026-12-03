@@ -495,7 +495,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         {selected && <div className="training-preview"><h2>{item.name}</h2>{description}
           {session && <p>Serie {series} di {item.sets} · {formatWorkoutTime(elapsed)}</p>}</div>}
         <p>Premi Tempo per registrare il parziale della serie.</p>
-        {copyDisabled && <p>Con la copia offline disattivata, il cronometro resta disponibile nella finestra aperta. Salva i tempi prima di chiuderla.</p>}
+        {copyDisabled && <p>Salva i tempi del cronometro prima di chiudere questa finestra.</p>}
         <button type="button" className="training-start" onClick={() => {
           setNotificationMessage('');
           if (session) setPhase('training');

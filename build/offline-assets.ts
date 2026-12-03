@@ -15,7 +15,7 @@ export function offlineAssets(): Plugin {
       if (!assets.some(path => path.endsWith('.js'))) {
         this.error('Il bundle client per la modalità offline è vuoto.');
       }
-      const publicFiles = ['/manifest.webmanifest', '/favicon.svg', '/icon-192.png', '/icon-512.png'];
+      const publicFiles = ['/manifest.webmanifest', '/favicon.svg', '/icon-192.png', '/icon-512.png', '/doublen-logo.svg'];
       const worker = readFileSync(new URL('./offline-service-worker.js', import.meta.url), 'utf8');
       this.emitFile({
         type: 'asset',
