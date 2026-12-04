@@ -156,7 +156,7 @@ def swipe_touch(page, start, end):
 
 def check_feedback_settings(page):
     feedback = page.get_by_role("region", name="Segnalazioni e suggerimenti", exact=True)
-    expect(feedback).to_contain_text("supporto@double.it")
+    expect(feedback).to_contain_text("supporto@doublen.it")
     category = feedback.get_by_role("combobox", name="Tipo di segnalazione")
     expect(category.locator("option")).to_have_text(["Bug", "Miglioramento", "Nuova funzionalità"])
     title = feedback.get_by_role("textbox", name="Titolo", exact=True)

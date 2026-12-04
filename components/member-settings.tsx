@@ -46,7 +46,7 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
     <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
     {workoutImport}
     {localCopy}
-    <FeedbackSettings email="supporto@double.it"/>
+    <FeedbackSettings email="supporto@doublen.it"/>
     <AboutSettings/>
   </div>;
 }
