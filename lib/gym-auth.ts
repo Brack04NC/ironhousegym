@@ -117,6 +117,7 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
     throw new AuthError(403, 'La palestra deve essere configurata dall’amministratore prima dell’accesso Google.');
   }
   const email = payload.email.trim().toLowerCase();
+  const googleControlsEmail = email.endsWith('@gmail.com') || (typeof payload.hd === 'string' && payload.hd.length > 0);
   let member = await first<AuthMember>(db, 'SELECT * FROM members WHERE google_subject=?', payload.sub);
   if (!member) {
     member = await first<AuthMember>(db, 'SELECT * FROM members WHERE email=?', email);
@@ -128,7 +129,7 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
     const sameNativeAccount = (native && native.email === email && (!member.auth_id || member.auth_id === native.authId)) ||
       (passwordUser?.provider === 'password' && passwordUser.memberId === member.id && passwordUser.email === email);
     // For third-party email addresses Google cannot attest continued ownership. Require an existing account session.
-    if (!email.endsWith('@gmail.com') && !(typeof payload.hd === 'string' && payload.hd.length > 0) && !sameNativeAccount) {
+    if (!googleControlsEmail && !sameNativeAccount) {
       throw new AuthError(403, 'Per collegare questa email, accedi prima con la tua password o con ChatGPT usando la stessa email, poi scegli Collega Google.');
     }
     const linked = await db.prepare('UPDATE members SET google_subject=? WHERE id=? AND email=? AND google_subject IS NULL AND status=?').bind(payload.sub, member.id, email, 'active').run();
@@ -143,6 +144,10 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
       SELECT ?,id,?,? FROM members WHERE id=? AND google_subject=? AND status='active'`)
       .bind(tokenHash, seconds() + SESSION_SECONDS, new Date().toISOString(), member.id, payload.sub),
   ];
+  if (googleControlsEmail) {
+    statements.push(db.prepare(`UPDATE members SET recovery_email=email WHERE id=? AND email=?
+      AND EXISTS (SELECT 1 FROM google_sessions WHERE token_hash=?)`).bind(member.id, email, tokenHash));
+  }
   if (validSecret(previous)) {
     const previousHash = await hash(previous!);
     const issued = 'EXISTS (SELECT 1 FROM google_sessions WHERE token_hash=?)';

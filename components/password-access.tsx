@@ -11,7 +11,7 @@ class PasswordRequestError extends Error {
 
 async function request(body:Record<string,unknown>){
  const response=await fetch('/api/auth/password',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});
- const result=await response.json() as {error?:string;field?:'username';url?:string;expiresAt?:string};
+ const result=await response.json() as {error?:string;field?:'username';url?:string;expiresAt?:string;verified?:boolean;queued?:boolean};
  if(!response.ok)throw new PasswordRequestError(result.error||'Operazione non riuscita. Riprova.',result.field);
  return result;
 }
@@ -79,10 +79,64 @@ export function PasswordLogin({activationToken=''}:{activationToken?:string}){
   {activation&&<PasswordField label="Ripeti la nuova password" value={confirm} onChange={setConfirm} newValue/>}
   {error&&<p className="auth-error" role="alert">{error}</p>}
   <button className="btn btn-primary wide" disabled={busy}>{busy?<LoaderCircle size={17} className="spin"/>:<LockKeyhole size={17}/ >}{busy?'Attendi…':activation?'Attiva accesso':'Accedi'}</button>
-  {!activation&&<><button type="button" className="text-button password-help" aria-expanded={help} onClick={()=>setHelp(v=>!v)}>Prima volta o password dimenticata?</button>{help&&<p className="settings-help">Se hai collegato Google, accedi con Google e apri “Accesso e password”. In alternativa chiedi alla palestra un link di attivazione o ripristino. Il tuo account deve essere già presente tra gli iscritti.</p>}</>}
+  {!activation&&<><button type="button" className="text-button password-help" aria-expanded={help} onClick={()=>setHelp(v=>!v)}>Prima volta o password dimenticata?</button>{help&&<p className="settings-help">Per il primo accesso chiedi un invito alla palestra. Se hai dimenticato la password, accedi con Google se l’hai collegato e apri “Accesso e password”. La palestra può anche richiedere un’email di recupero quando hai già verificato il recapito e l’invio automatico è attivo.</p>}</>}
  </form>;
 }
-type Status={username:string;hasPassword:boolean;recentGoogle:boolean};
+type RecoveryStatus={address:string;verified:boolean;available:boolean};
+type Status={username:string;hasPassword:boolean;recentGoogle:boolean;recoveryEmail?:RecoveryStatus};
+
+function RecoveryEmailSettings({status,needsPassword,needsGoogle}:{status:RecoveryStatus;needsPassword:boolean;needsGoogle:boolean}){
+ const [verified,setVerified]=useState(status.verified);
+ const [currentPassword,setCurrentPassword]=useState('');
+ const [code,setCode]=useState('');
+ const [checking,setChecking]=useState(false);
+ const [busy,setBusy]=useState(false);
+ const [notice,setNotice]=useState('');
+ const [error,setError]=useState('');
+
+ async function send(event:FormEvent<HTMLFormElement>){
+  event.preventDefault();
+  setBusy(true);setError('');setNotice('');
+  try{
+   const result=await request({action:'request-recovery-email',currentPassword});
+   if(result.verified)setVerified(true);
+   else{
+    setChecking(true);
+    setNotice(result.queued?'Controlla la tua casella. Il codice dura 15 minuti.':'Invio non confermato. Controlla la casella e riprova se il codice non arriva.');
+   }
+   setCurrentPassword('');
+  }catch(e){setError((e as Error).message);}finally{setBusy(false);}
+ }
+
+ async function verify(event:FormEvent<HTMLFormElement>){
+  event.preventDefault();
+  setBusy(true);setError('');setNotice('');
+  try{
+   await request({action:'verify-recovery-email',code});
+   setVerified(true);setCode('');
+  }catch(e){setError((e as Error).message);}finally{setBusy(false);}
+ }
+
+ return <section className="password-form" aria-label="Email di recupero">
+  <h3>Email di recupero</h3>
+  {verified?<p className="settings-help" role="status">{status.address} · Verificata</p>:<>
+   <p className="settings-help">{status.address}{status.available?' · Da verificare':' · Verifica non disponibile'}</p>
+   {status.available&&<>
+    {needsGoogle?<p className="settings-help">Accedi nuovamente con Google per richiedere il codice.</p>:
+     <form className="password-form" onSubmit={send}>
+      {needsPassword&&<PasswordField name="recovery-verification-password" label="Password attuale per verificare l’email" value={currentPassword} onChange={setCurrentPassword}/>}
+      <button className="btn btn-outline" disabled={busy}>{checking?'Invia un nuovo codice':'Invia codice di verifica'}</button>
+     </form>}
+    {checking?<form className="password-form" onSubmit={verify}>
+     <label className="field"><span>Codice di 8 cifre</span><input name="recovery-code" inputMode="numeric" autoComplete="one-time-code" pattern="[0-9]{8}" required maxLength={8} value={code} onChange={event=>setCode(event.target.value)} /></label>
+     <button className="btn btn-outline" disabled={busy}>Verifica email</button>
+    </form>:<button type="button" className="text-button" onClick={()=>setChecking(true)}>Ho già un codice</button>}
+   </>}
+  </>}
+  {notice&&<p className="settings-help" role="status">{notice}</p>}
+  {error&&<p className="auth-error" role="alert">{error}</p>}
+ </section>;
+}
 export function MemberAccessConfirmation({provider}:{provider?:'google'|'password'|'chatgpt'}){
  const [status,setStatus]=useState<Status>(),[password,setPassword]=useState(''),[failed,setFailed]=useState(false);
  useEffect(()=>{
@@ -131,17 +185,18 @@ function PasswordAccountForm({open,onClose,memberId,memberName}:AccountDialogPro
  }
  const needsPassword=!!status?.hasPassword&&!status.recentGoogle;
  const needsGoogle=!!status&&!status.hasPassword&&!status.recentGoogle;
- return <Dialog open={open} onOpenChange={value=>{if(!value&&!busy)onClose();}}><DialogContent className="password-dialog"><DialogHeader><DialogTitle>{invitation?'Attiva o ripristina accesso':'Accesso e password'}</DialogTitle><DialogDescription>{invitation?`Crea un link personale per ${memberName||'l’iscritto'}.`:'Imposta un nome utente e una password per accedere anche senza Google.'}</DialogDescription></DialogHeader>
+ return <Dialog open={open} onOpenChange={value=>{if(!value&&!busy)onClose();}}><DialogContent className="password-dialog"><DialogHeader><DialogTitle>{invitation?'Invita al primo accesso':'Accesso e password'}</DialogTitle><DialogDescription>{invitation?`Crea un link personale per ${memberName||'l’iscritto'}.`:'Imposta un nome utente e una password per accedere anche senza Google.'}</DialogDescription></DialogHeader>
   {!status&&!error&&<p className="password-loading"><LoaderCircle size={18} className="spin"/>Caricamento…</p>}
   {status&&!link&&<form className="password-form" onSubmit={submit}>
    {needsGoogle&&<p className="settings-help" role="status">Per confermare la tua identità, esci e accedi nuovamente con Google, poi riapri questa finestra.</p>}
    {!invitation&&<><UsernameField value={username} onChange={next=>{setUsername(next);setUsernameError('');}} serverError={usernameError}/><PasswordField label="Nuova password" value={password} onChange={setPassword} newValue/><PasswordField label="Ripeti la nuova password" value={confirm} onChange={setConfirm} newValue/></>}
    {needsPassword&&<PasswordField label={invitation?'La tua password amministratore':'Password attuale'} value={current} onChange={setCurrent}/>}
-   {invitation&&<p className="settings-help">Il link scade dopo 24 ore e sostituisce eventuali link precedenti. Consegnalo direttamente all’iscritto: sceglierà la propria password. La password attuale resta valida fino all’utilizzo del link.</p>}
+   {invitation&&<p className="settings-help">Il link scade dopo 24 ore e sostituisce gli inviti precedenti. Consegnalo direttamente all’iscritto per fargli scegliere la propria password.</p>}
    {!invitation&&<p className="settings-help">Il salvataggio chiude le altre sessioni del tuo account. L’accesso Google collegato resta disponibile.</p>}
    {error&&<p className="auth-error" role="alert">{error}</p>}
    <div className="dialog-actions"><button type="button" className="btn btn-quiet" onClick={onClose} disabled={busy}>Annulla</button><button className="btn btn-primary" disabled={busy||needsGoogle}>{busy?<LoaderCircle size={16} className="spin"/>:<LockKeyhole size={16}/ >}{busy?'Attendi…':invitation?'Genera link':'Salva accesso'}</button></div>
   </form>}
+  {!invitation&&status?.recoveryEmail&&<RecoveryEmailSettings status={status.recoveryEmail} needsPassword={needsPassword} needsGoogle={needsGoogle}/>}
   {error&&!status&&<p className="auth-error" role="alert">{error}</p>}
   {link&&<div className="password-form"><p role="status">Link pronto. Condividilo soltanto con {memberName||'l’iscritto'}.</p><label className="field"><span>Link personale · valido 24 ore</span><textarea className="password-link" readOnly rows={4} value={link} onFocus={e=>e.target.select()}/></label><button className="btn btn-primary" onClick={()=>{void navigator.clipboard.writeText(link).then(()=>setCopied(true)).catch(()=>setError('Seleziona e copia il link dal campo qui sopra.'));}}>{copied?<Check size={16}/>:<Copy size={16}/ >}{copied?'Copiato':'Copia link'}</button>{error&&<p role="alert">{error}</p>}<button className="btn btn-quiet" onClick={onClose}>Chiudi</button></div>}
  </DialogContent></Dialog>;

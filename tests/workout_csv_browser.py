@@ -4,6 +4,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+from urllib.parse import parse_qs, urlparse
 
 from playwright.sync_api import expect
 
@@ -125,11 +126,28 @@ def check_workout_csv_import(playwright, origin, passwords):
         sign_in(admin, origin, 2, passwords[2])
         admin.get_by_role("button", name="Gestione palestra", exact=True).click()
         expect(admin.get_by_role("heading", name="La tua palestra", exact=True)).to_be_visible()
+        recipient_requests = []
+        def capture_recipients(request):
+            params = parse_qs(urlparse(request.url).query)
+            if params.get("adminList") == ["recipients"]:
+                recipient_requests.append(params)
+        admin.on("request", capture_recipients)
         dialog = open_import(admin)
+        expect(dialog.get_by_label("Tipo di scheda")).to_have_value("personal")
+        assert not recipient_requests, "Impostazioni e import personale non caricano i destinatari"
         dialog.get_by_label("Tipo di scheda").select_option("official")
         title = "Importazione CSV ufficiale di prova"
         upload_sheet(dialog, title)
         expect(dialog.get_by_role("button", name=re.compile("Apri nell.editor"))).to_be_disabled()
+        search = dialog.get_by_role("searchbox", name="Cerca destinatario")
+        with admin.expect_response(lambda response: "paged=1" in response.url and "query=user1" in response.url):
+            search.fill("user1")
+        expect(dialog.get_by_label("Assegna a").locator("option[value='athlete-2']")).to_have_count(0)
         dialog.get_by_label("Assegna a").select_option("athlete-1")
+        with admin.expect_response(lambda response: "paged=1" in response.url and "query=user2" in response.url):
+            search.fill("user2")
+        expect(dialog.get_by_label("Assegna a").locator("option[value='athlete-2']")).to_have_count(1)
+        expect(dialog.get_by_label("Assegna a")).to_have_value("athlete-1")
+        assert all(params.get("paged") == ["1"] for params in recipient_requests)
         confirm_import(admin, dialog, title, official=True)
         verify_saved_sheet(admin, title, official=True)

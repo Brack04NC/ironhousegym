@@ -320,6 +320,10 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
 .workout-time-history li > div:first-child { min-width: 0; overflow-wrap: anywhere; }
 .workout-time-actions { display: flex; align-items: center; gap: 8px; flex-shrink: 0; }
 .workout-time-actions .icon-button { min-width: 44px; min-height: 44px; }
+.entry-history-actions .icon-button:disabled,
+.workout-time-actions .icon-button:disabled { opacity: .48; cursor: default; }
+.history-delete-help { margin: 8px 0; }
+.personal-weight-help { grid-column: 1 / -1; margin: 0; }
 .workout-time-history ul,
 .training-summary ul { list-style: none; margin: 0; padding: 0; }
 .workout-time-history li,
@@ -461,6 +465,7 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
   overflow-wrap: anywhere;
 }
 .training-toast svg { flex: none; }
+.training-series-message { margin: 0 0 4px; color: #e5d7dc; font-size: .85rem; }
 .training-name-form { display: grid; gap: 10px; }
 .training-name-form input { width: 100%; padding: 9px 12px; border: 1px solid var(--input); border-radius: 8px; }
 .training-name-form p[role=alert] { color: #ffb0ac; }
@@ -491,11 +496,9 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
 .training-edge-up { top: env(safe-area-inset-top); border-radius: 0 0 14px 14px; }
 .training-edge-down { bottom: env(safe-area-inset-bottom); border-radius: 14px 14px 0 0; }
 .training-buttons, .training-secondary-buttons { display: grid; gap: 8px; }
+.training-buttons { container-type: inline-size; }
 .training-secondary-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
 .training-secondary-buttons svg { flex: none; }
-@media (max-width: 23rem) {
-  .training-secondary-buttons svg { display: none; }
-}
 .training-buttons button {
   display: flex;
   align-items: center;
@@ -508,11 +511,17 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
   border: 1px solid #ffffff24;
   background: #29262d;
   font-weight: 700;
+  white-space: nowrap;
+}
+@container (max-width: 18rem) {
+  .training-secondary-buttons svg { display: none; }
+  .training-secondary-buttons button { padding-inline: 3px; font-size: .875rem; }
 }
 .training-edge:disabled,
 .training-buttons button:disabled { opacity: .42; }
 .training-buttons button[aria-disabled=true] { opacity: .42; cursor: default; }
 .training-buttons .training-stop { background: #ad2638; border-color: #e16870; }
+.training-buttons .training-log-series { white-space: normal; }
 .training-buttons .training-play { min-height: 70px; font-size: 1.16rem; background: #f8eae6; color: #211a1b; border-color: #fff1ec; }
 .training-series { align-self: center; font-weight: 690; }
 .training-series small { display: block; color: #c1bbc1; font-weight: 500; }
@@ -525,16 +534,14 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
   .training-clock { min-height: 92px; }
   .training-buttons button { min-height: 44px; }
   .training-buttons .training-play { min-height: 54px; }
-}
-@media (max-height: 28rem) {
   .training-screen[data-navigation] .training-stage {
     display: grid;
     grid-template-columns: repeat(2, minmax(0, 1fr));
     grid-template-areas:
       "back back"
-      "exercise time"
-      "exercise state"
-      "series series"
+      "exercise exercise"
+      "time series"
+      "state series"
       "controls controls"
       "feedback feedback";
     align-content: start;
@@ -545,12 +552,14 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
   .training-error,
   .training-message { grid-column: 1 / -1; }
   .training-exercise { grid-area: exercise; }
-  .training-exercise h1 { font-size: clamp(1.25rem, 3.8vw, 2rem); }
+  .training-exercise h1 { font-size: clamp(1.125rem, 3.75vw, 1.5rem); }
+  .training-exercise .training-reps { font-size: 1rem; margin-top: 4px; }
+  .training-exercise .training-weight { margin-top: 2px; }
   .training-clock { display: contents; }
-  .training-time { grid-area: time; align-self: end; font-size: clamp(2.1rem, 9.5vw, 4rem); }
+  .training-time { grid-area: time; align-self: end; font-size: clamp(1.6rem, 7vw, 3.25rem); }
   .training-clock-state { grid-area: state; align-self: start; margin: 0; }
   .training-series { grid-area: series; }
-  .training-controls { grid-area: controls; gap: 5px; }
+  .training-controls { grid-area: controls; align-self: start; gap: 5px; }
   .training-feedback { grid-area: feedback; min-height: 0; margin: 0; }
   .training-countdown span { font-size: min(54vw, 65svh); }
 }

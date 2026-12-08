@@ -9,21 +9,26 @@ Il sito offre l’accesso con Google e con password sullo stesso profilo. Schede
 3. Scegli un nome utente facoltativo e una password, poi ripetila.
 4. Premi **Salva accesso**. La sessione viene rinnovata e potrai usare nome utente oppure email e password.
 
-Per il primo amministratore usa l’account Google già invitato l’account Google autorizzato. Non viene creata una password predefinita e non devi comunicarla in chat.
+Per il primo amministratore usa l’account Google già autorizzato. Conserva la password nel tuo gestore di credenziali.
 
 Il nome utente accetta da 3 a 32 caratteri: lettere, numeri, punto, trattino e underscore. Maiuscole e minuscole sono equivalenti. Puoi lasciarlo vuoto e usare soltanto l’email. La password accetta da 15 a 128 caratteri, anche frasi con spazi; maiuscole e minuscole sono distinte.
 
-## Abilita un iscritto senza Google o ripristina una password
+## Abilita un iscritto senza Google
 
 1. In area Admin apri **Iscritti** e aggiungi l’iscritto, se manca.
-2. Nella sua riga premi **Password**.
-3. Conferma la tua password amministratore se richiesta e premi **Genera link**.
-4. Copia il link personale e consegnalo direttamente alla persona corretta.
+2. Nella sua riga premi **Invito e accesso**.
+3. Conferma la tua password amministratore se richiesta.
+4. Prepara una bozza o consegna direttamente il link all’iscritto. Se il servizio email è configurato, puoi anche inviare l’invito dal sito.
 5. L’iscritto apre il link e sceglie nome utente facoltativo e password, poi entra nel proprio profilo.
 
-Il link scade dopo 24 ore, è monouso e sostituisce eventuali link precedenti. La password esistente resta valida fino all’utilizzo del link. Il ripristino chiude tutte le sessioni precedenti del destinatario. Il token è nel frammento `#attiva=...` e il database conserva soltanto il suo hash. Tratta il link come una credenziale temporanea e non pubblicarlo. L’app non invia email automaticamente.
+Il link scade dopo 24 ore, è monouso e sostituisce eventuali inviti precedenti. Il token è nel frammento `#attiva=...` e il database ne conserva soltanto l’hash. Custodisci l’invito come una credenziale temporanea.
 
-Se hai dimenticato la password e hai collegato Google, puoi accedere con Google e impostarne una nuova da **Accesso e password**. L’accesso Google deve essere avvenuto da meno di 10 minuti: altrimenti esci e accedi nuovamente. L’amministratore può generare un link di ripristino per gli altri iscritti.
+## Verifica il recapito e recupera l’accesso
+
+- Se hai collegato Google, accedi con Google e imposta una nuova password da **Accesso e password** entro dieci minuti dal login.
+- Per abilitare il recupero via email, da **Accesso e password** chiedi un codice al recapito del profilo, inseriscilo entro 15 minuti e premi **Verifica email**. La funzione richiede il servizio email configurato. Una prima attivazione via email inviata dal sito verifica il recapito alla conferma del link. Un login con Gmail o Google Workspace verifica l’indirizzo quando corrisponde a quello del profilo.
+- Se hai verificato l’email, un amministratore può avviare il recupero con **Invia email di recupero**. Vede lo stato dell’invio. Il link monouso arriva soltanto alla casella dell’atleta e scade dopo 30 minuti. Il cambio password chiude le sessioni precedenti.
+- Se l’invio automatico è disabilitato, l’accesso Google già collegato resta una via di recupero. Se hai perso la password e il profilo è privo di Google e di email verificata, contatta il titolare per una verifica di identità e una presa in carico individuale. Lo staff gestisce la richiesta senza raccogliere o comunicare credenziali in chiaro.
 
 ## Cambio credenziali e sicurezza
 
@@ -35,7 +40,11 @@ Se hai dimenticato la password e hai collegato Google, puoi accedere con Google 
 - Nome utente e password non conferiscono ruoli aggiuntivi: i permessi di amministratore e la proprietà delle schede sono verificati sul server.
 - Il collegamento Google rimane utilizzabile. La schermata di accesso mostra anche il pulsante Google già configurato.
 
-## Database e verifica
+## Migrazioni
+
+`0020_verified_recovery_email.sql` invalida i vecchi link pendenti dei profili già attivati. I primi inviti ancora validi restano utilizzabili e le credenziali esistenti sono conservate. In caso di rollback, mantieni una versione del Worker che protegga il recupero dei profili attivi.
+
+## Cronologia del rilascio originale
 
 La migrazione `0008_password_access.sql` è stata applicata al D1 collegato. Aggiunge credenziali, link di attivazione, limiti dei tentativi e il tipo di sessione, mantenendo gli iscritti e le sessioni Google esistenti. Le migrazioni applicate sono nove. Non devi ricreare il database o ripetere il seed.
 

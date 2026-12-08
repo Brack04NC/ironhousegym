@@ -11,9 +11,16 @@ let beforeAnnotationWrite;
 class Statement{
  constructor(sql,params=[]){this.sql=sql;this.params=params;}
  bind(...params){return new Statement(this.sql,params);}
- async first(){return db.prepare(this.sql).get(...this.params)??null;}
+ async first(){await this.beforeWrite();return db.prepare(this.sql).get(...this.params)??null;}
  async all(){const result=db.prepare(this.sql).all(...this.params);return {success:true,results:result,meta:{changes:/^\s*SELECT/i.test(this.sql)?0:Number(db.prepare('SELECT changes() n').get().n)}};}
- async run(){if(beforeAnnotationWrite&&/INSERT INTO annotations/.test(this.sql)){const edit=beforeAnnotationWrite;beforeAnnotationWrite=undefined;await edit();}const result=db.prepare(this.sql).run(...this.params);return {success:true,results:[],meta:{changes:Number(result.changes)}};}
+ async run(){await this.beforeWrite();const result=db.prepare(this.sql).run(...this.params);return {success:true,results:[],meta:{changes:Number(result.changes)}};}
+ async beforeWrite(){
+  if(beforeAnnotationWrite&&/INSERT INTO annotations/.test(this.sql)){
+   const edit=beforeAnnotationWrite;
+   beforeAnnotationWrite=undefined;
+   await edit();
+  }
+ }
 }
 let queue=Promise.resolve();
 globalThis.__gymTestEnv={DB:{prepare:sql=>new Statement(sql),batch:statements=>{const operation=queue.then(async()=>{db.exec('BEGIN');try{const results=[];for(const s of statements)results.push(await s.all());db.exec('COMMIT');return results;}catch(e){db.exec('ROLLBACK');throw e;}});queue=operation.catch(()=>{});return operation;}}};
@@ -72,7 +79,11 @@ try{
  al=await request(alice,null);let w=al.workouts.find(w=>w.id===created.id),item=al.items.find(i=>i.workout_id===w.id);
  await request(alice,{...official,id:w.id,version:w.version,title:'Manomissione'},403);
  const initialAnnotation={action:'annotation',itemId:item.id,workoutId:w.id,exerciseId:'bench',annotationRevision:null,weight:42.5,note:'Nota atleta'};
- await request(alice,initialAnnotation);await request(bob,{...initialAnnotation,weight:999,note:'Tentativo di modifica'},403);
+ const savedAnnotation=await request(alice,{...initialAnnotation,expectedMemberId:al.member.id});
+ assert.equal(savedAnnotation.annotation.note,initialAnnotation.note);
+ assert.ok(savedAnnotation.annotation.revision);
+ await request(alice,{...initialAnnotation,expectedMemberId:bo.member.id,annotationRevision:savedAnnotation.annotation.revision,weight:999},403);
+ await request(bob,{...initialAnnotation,weight:999,note:'Tentativo di modifica'},403);
  al=await request(alice,null);assert.equal(al.annotations[0].weight,42.5);assert.equal(al.items[0].notes,'Nota trainer');assert.equal(al.entries.length,0);
  const date=new Intl.DateTimeFormat('en-CA',{timeZone:'Europe/Rome',year:'numeric',month:'2-digit',day:'2-digit'}).format(new Date());
  const log={action:'entry',exerciseId:'bench',workoutId:w.id,itemId:item.id,weight:45,reps:8,sets:3,note:'Progressione vera',date};
@@ -519,6 +530,16 @@ try{
  const {recipients}=await administration({adminList:'recipients'});
  assert.ok(recipients.length>40&&recipients.every(row=>row.status==='active'));
  assert.deepEqual(Object.keys(recipients[0]).sort(),['email','id','name','status']);
+ const recipientPage=await administration({adminList:'recipients',paged:'1'});
+ assert.equal(recipientPage.items.length,40);
+ const recipientNext=await administration({adminList:'recipients',paged:'1',beforeTime:recipientPage.next.time,beforeId:recipientPage.next.id});
+ assert.equal(recipientNext.next,null);
+ assert.deepEqual([...recipientPage.items,...recipientNext.items],recipients);
+ const recipientOutsideFirst=recipientNext.items[0];
+ const recipientSearch=await administration({adminList:'recipients',paged:'1',query:recipientOutsideFirst.email.toUpperCase()});
+ assert.deepEqual(recipientSearch.items,[recipientOutsideFirst]);
+ const recipientNameSearch=await administration({adminList:'recipients',paged:'1',query:'àtleta special'});
+ assert.deepEqual(recipientNameSearch.items.map(row=>row.id),['page-member-01']);
  const recipientLookup=await administration({adminList:'recipients',email:'  PAGINA45@example.test '});
  assert.equal(recipientLookup.member.id,'page-member-45');
  assert.equal(recipientLookup.member.status,'suspended');
@@ -529,6 +550,67 @@ try{
  await administration({adminList:'members'},null,401);
  checks++;
 
+ const editableWorkout=await request(alice,{...official,official:false,title:'Scheda per correggere una registrazione',
+  items:[{...official.items[0],exerciseId:'incline'}]},201);
+ const editableItem=editableWorkout.itemIds[0];
+ const editableLog={...log,exerciseId:'incline',workoutId:editableWorkout.id,itemId:editableItem,weight:550,note:'Prestazione da correggere'};
+ const editableWeight=await request(alice,editableLog,201);
+ await request(alice,{...editableLog,itemId:undefined,weight:90},201);
+ const editableSeries=await request(alice,{...editableLog,expectedMemberId:al.member.id,operationId:crypto.randomUUID(),
+  weight:45,sets:1,seriesNumber:2,note:'Serie registrata dal cronometro'},201);
+ const readEntry=id=>({...db.prepare('SELECT * FROM entries WHERE id=?').get(id)});
+ const readReference=()=>({...db.prepare('SELECT * FROM annotations WHERE member_id=? AND item_id=?').get(al.member.id,editableItem)});
+ const originalEntry=readEntry(editableWeight.id);
+ const reference=readReference();
+ assert.equal(reference.source_entry_id,editableWeight.id);
+ await request(alice,{action:'annotation',itemId:editableItem,workoutId:editableWorkout.id,exerciseId:'incline',
+  annotationRevision:reference.revision,weight:550,note:'Appunto distinto dallo storico'});
+ await request(alice,{action:'archive',id:editableWorkout.id,archived:true});
+ const weightEdit={action:'edit-entry',id:editableWeight.id,kind:'weight',
+  expected:{weight:550,reps:8,sets:3,note:editableLog.note},changes:{weight:55,reps:9,sets:3,note:'Carico corretto'}};
+ await request(null,weightEdit,401);
+ await request(bob,weightEdit,404);
+ await request(admin,weightEdit,404);
+ await request(alice,{...weightEdit,changes:{...weightEdit.changes,weight:-1}},400);
+ await request(alice,weightEdit);
+ const correctedReference=readReference();
+ assert.deepEqual(readEntry(editableWeight.id),{...originalEntry,...weightEdit.changes});
+ assert.equal(correctedReference.weight,55);
+ assert.equal(correctedReference.note,'Appunto distinto dallo storico');
+ assert.equal(correctedReference.weight_updated_at,reference.weight_updated_at);
+ assert.equal(correctedReference.source_entry_id,editableWeight.id);
+ await request(alice,weightEdit);
+ assert.deepEqual(readReference(),correctedReference);
+ await request(alice,{...weightEdit,changes:{...weightEdit.changes,weight:60}},409);
+ const readHistory=async exercise=>{
+  const response=await api.GET(new Request('https://gym.test/api/gym?history=1&exercise='+exercise,{
+   headers:{'oai-authenticated-user-id':alice.id,'oai-authenticated-user-email':alice.email},
+  }));
+  assert.equal(response.status,200);
+  return response.json();
+ };
+ const correctedHistory=await readHistory('incline');
+ assert.equal(correctedHistory.record.weight,90);
+ assert.deepEqual(correctedHistory.weightDays,[{performed_at:date,weight:90}]);
+ assert.equal(correctedHistory.entries.find(e=>e.id===editableWeight.id).workout_id,editableWorkout.id);
+ await request(alice,{...weightEdit,id:lap.id},404);
+ const seriesBefore=readEntry(editableSeries.id);
+ const seriesEdit={...weightEdit,id:editableSeries.id,
+  expected:{weight:45,reps:8,sets:1,note:seriesBefore.note},changes:{weight:49,reps:10,sets:1,note:seriesBefore.note}};
+ await request(alice,{...seriesEdit,changes:{...seriesEdit.changes,sets:2}},409);
+ await request(alice,seriesEdit);
+ assert.deepEqual(readEntry(editableSeries.id),{...seriesBefore,...seriesEdit.changes});
+ assert.equal(seriesBefore.series_number,2);
+ assert.deepEqual(readReference(),correctedReference);
+
+ const cardioEditId=db.prepare("SELECT id FROM entries WHERE note='Velocità macchinario'").get().id;
+ const cardioBefore=readEntry(cardioEditId);
+ const cardioEdit={action:'edit-entry',id:cardioEditId,kind:'cardio',
+  expected:{duration:900,distance:null,speed:8.5,note:cardioBefore.note},
+  changes:{duration:1050,distance:2.5,speed:null,note:' Velocità ricalcolata '},date:'2020-01-01',workoutId:editableWorkout.id};
+ await request(alice,cardioEdit);
+ const correctedCardio=(await readHistory('cardio-treadmill')).cardioEntries.find(e=>e.id===cardioEditId);
+ assert.deepEqual(correctedCardio,{...cardioBefore,...cardioEdit.changes,note:'Velocità ricalcolata'});
  const adminStepUp=await recentGoogleSession(a.member.id);
  await request(null,{action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'suspended'},200,'',adminStepUp);await request(bob,null,403);await request(bob,{action:'exercise',name:'Tentativo',muscle:'Core'},403);
  const secondAdmin=await request(null,{action:'member',name:'Secondo amministratore',email:'secondadmin@example.test',role:'admin',status:'active'},200,'',adminStepUp);
@@ -558,5 +640,5 @@ try{
   {previous_role:'admin',new_role:'user'});
  await request(admin,{action:'member',id:a.member.id,name:'Admin',email:admin.email,role:'user',status:'active'},400);
  await request(admin,{action:'exercise',name:'Origine esterna',muscle:'Core'},403,'',{Origin:'https://attacker.test'});
- console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));
+ console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti e correggibili','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));
 }finally{db.close();await rm(compiled,{force:true});}

@@ -5,8 +5,9 @@ import {resolve} from 'node:path';
 import {pathToFileURL} from 'node:url';
 const folder=(await readdir('node_modules/.pnpm')).find(x=>x.startsWith('esbuild@'));
 const {build}=await import(pathToFileURL(resolve('node_modules/.pnpm',folder,'node_modules/esbuild/lib/main.js')).href);
+const migrations=(await readdir('drizzle')).filter(x=>x.endsWith('.sql')).sort();
 const db=new DatabaseSync(':memory:');db.exec('PRAGMA foreign_keys=ON');
-for(const file of (await readdir('drizzle')).filter(x=>x.endsWith('.sql')).sort())db.exec(await readFile('drizzle/'+file,'utf8'));
+for(const file of migrations)db.exec(await readFile('drizzle/'+file,'utf8'));
 class Statement{
  constructor(sql,params=[]){this.sql=sql;this.params=params;}
  bind(...params){return new Statement(this.sql,params.map(param=>param instanceof ArrayBuffer?new Uint8Array(param):param));}
@@ -38,6 +39,26 @@ async function login(identifier,passwordValue=pw,expected=200){return post({acti
 function tokenFrom(data){return new URLSearchParams(new URL(data.url).hash.slice(1)).get('attiva');}
 async function invite(session,id='alice',expected=200,currentPassword=pw){return post({action:'invite',memberId:id,currentPassword},{Cookie:session},expected);}
 try{
+ const legacy=new DatabaseSync(':memory:');
+ try{
+  legacy.exec('PRAGMA foreign_keys=ON');
+  for(const file of migrations.filter(file=>file<'0010'))legacy.exec(await readFile('drizzle/'+file,'utf8'));
+  legacy.exec(`INSERT INTO members(id,auth_id,google_subject,name,email,role,created_at) VALUES
+   ('staff','old-auth',NULL,'Staff','staff@example.test','admin','2026-01-01'),
+   ('password',NULL,NULL,'Password','password@example.test','user','2026-01-01'),
+   ('google',NULL,'old-google','Google','google@example.test','user','2026-01-01'),
+   ('pending',NULL,NULL,'Pending','pending@example.test','user','2026-01-01');
+   INSERT INTO member_credentials(member_id,password_hash,updated_at) VALUES('password','old-hash','2026-01-01');
+   INSERT INTO password_setup_tokens(token_hash,member_id,expires_at,created_at)
+    SELECT id,id,2000000000,'2026-01-01' FROM members;
+   INSERT INTO member_invitations(id,token_hash,member_id,created_by,email,purpose,created_at,expires_at)
+    SELECT id,id,id,'staff',email,CASE WHEN id='password' THEN 'reset' ELSE 'invite' END,'2026-01-01',2000000000 FROM members;`);
+  legacy.exec(await readFile('drizzle/0020_verified_recovery_email.sql','utf8'));
+  equal(legacy.prepare('SELECT member_id FROM password_setup_tokens').all().map(row=>row.member_id),['pending'],'migration keeps only first-invitation links');
+  equal(legacy.prepare('SELECT member_id FROM member_invitations WHERE revoked_at IS NOT NULL ORDER BY member_id').all().map(row=>row.member_id),['google','password','staff'],'migration marks activated accounts’ legacy links revoked');
+  equal(legacy.prepare("SELECT password_hash FROM member_credentials WHERE member_id='password'").get().password_hash,'old-hash','migration preserves existing credentials');
+  equal(legacy.prepare('PRAGMA foreign_key_check').all(),[],'recovery migration preserves foreign keys');
+ }finally{legacy.close();}
  db.prepare("INSERT INTO gym(id,owner_auth_id,created_at) VALUES('main','owner',?)").run(new Date().toISOString());
  for(const [id,email,role,status]of [['owner','owner@gmail.com','admin','active'],['alice','alice@example.test','user','active'],['bob','bob@example.test','user','active'],['blocked','blocked@example.test','user','suspended']])db.prepare('INSERT INTO members(id,auth_id,name,email,role,status,created_at) VALUES(?,?,?,?,?,?,?)').run(id,id==='owner'?'owner':null,id,email,role,status,new Date().toISOString());
  const encoded=await hashing.passwordHash(pw),encoded2=await hashing.passwordHash(pw);

@@ -7,11 +7,13 @@ const eslintConfig = defineConfig([
   ...nextTs,
   // Override default ignores of eslint-config-next.
   globalIgnores([
-    // Default ignores of eslint-config-next:
     ".next/**",
+    ".sites-runtime/**",
     "out/**",
-    "build/**",
     "next-env.d.ts",
+    // Next.js excludes this directory by default. It contains our Worker sources.
+    "!build/",
+    "!build/**",
   ]),
   {
     files: ["components/ui/**/*.{ts,tsx}", "hooks/use-mobile.ts"],

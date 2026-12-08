@@ -29,8 +29,26 @@ let checks=0;const equal=(a,b,label)=>{assert.deepEqual(a,b,label);checks++;},ok
 function req(path,body,headers=admin){return new Request(origin+path,{method:'POST',headers:{'Content-Type':'application/json',Origin:origin,...headers},body:JSON.stringify(body)});}
 async function post(body,status=200,headers=admin){db.exec('DELETE FROM auth_rate_limits');const response=await invitations.POST(req('/api/admin/invitations',body,headers));const data=await response.json();equal(response.status,status,data.error||'invitation action');return data;}
 async function history(memberId,status=200,headers=admin){const response=await invitations.GET(new Request(origin+'/api/admin/invitations?member='+encodeURIComponent(memberId),{headers}));const data=await response.json();equal(response.status,status,data.error||'history');return data;}
+async function compareInvitationViews(memberId,expectedStatus){
+ const response=await gym.GET(new Request(origin+'/api/gym?adminList=members',{headers:admin}));
+ equal(response.status,200,'admin roster loads');
+ const roster=await response.json();
+ equal(roster.items.find(row=>row.id===memberId)?.last_invitation_status,expectedStatus,'roster shows latest invitation status');
+ equal((await history(memberId)).history[0]?.status,expectedStatus,'invitation detail agrees with roster');
+}
 async function member(name,email){const response=await gym.POST(req('/api/gym',{action:'member',name,email,role:'user',status:'active'}));const data=await response.json();equal(response.status,200,'member create');ok(data.id,'created member ID returned to invitation UI');return data.id;}
-async function activate(result,status=200){const token=new URLSearchParams(new URL(result.url).hash.slice(1)).get('attiva');const response=await password.POST(req('/api/auth/password',{action:'activate',token,username:'',password:'Frase personale per gli inviti 2026'},{}));const data=await response.json();equal(response.status,status,data.error||'activation');return data;}
+const athletePassword='Frase personale per gli inviti 2026';
+async function passwordAction(body,headers={},status=200){
+ const response=await password.POST(req('/api/auth/password',body,headers));
+ const data=await response.json();equal(response.status,status,data.error||'password response');
+ return {data,session:response.headers.getSetCookie().find(value=>value.startsWith('__Host-iron-google='))?.split(';')[0]};
+}
+async function activate(result,status=200){
+ const token=new URLSearchParams(new URL(result.url).hash.slice(1)).get('attiva');
+ return passwordAction({action:'activate',token,username:'',password:athletePassword},{},status);
+}
+const emailLink=message=>({url:message.text.match(/https:\/\/[^\s]+\/#attiva=[A-Za-z0-9_-]+/)[0]});
+const statusOnly=(response,label)=>equal([response.url,response.email],[undefined,undefined],label);
 try{
  db.exec("INSERT INTO gym(id,owner_auth_id,created_at) VALUES('main','admin','2026-01-01');INSERT INTO members(id,auth_id,name,email,role,status,created_at) VALUES('admin','admin','Admin','admin@gmail.com','admin','active','2026-01-01'),('user','user','User','user@example.test','user','active','2026-01-01')");
  await history('user',401,{});await history('user',403,user);
@@ -48,20 +66,63 @@ try{
  await post({...base,delivery:'email'},503);equal((await history(mid)).history.length,1,'unconfigured email does not invalidate current invite');
  await post({...base,expectedEmail:'changed@example.test'},409);equal(db.prepare('SELECT COUNT(*) n FROM password_setup_tokens WHERE member_id=?').get(mid).n,1,'email mismatch preserves existing token');
  const newer=await post({...base,delivery:'link'});state=await history(mid);equal(state.history.find(x=>x.id===draft.invitationId).status,'revoked','new link revokes previous');await activate(draft,400);
- await activate(newer);state=await history(mid);equal(state.history.find(x=>x.id===newer.invitationId).status,'accepted','activation tracked');
+ const athlete=await activate(newer);state=await history(mid);equal(state.history.find(x=>x.id===newer.invitationId).status,'accepted','activation tracked');
+ await compareInvitationViews(mid,'accepted');
+ equal([state.member.activated,state.member.recoveryEmailVerified],[1,false],'manual invite does not verify the mailbox');
  await post({action:'revoke',memberId:mid,invitationId:newer.invitationId},409);
+ await post(base,409);
+ await post({...base,delivery:'link'},409);
+ await post({...base,delivery:'email'},503);
+ await passwordAction({action:'invite',memberId:mid},admin,409);
+ const verifyRequest={action:'request-recovery-email',currentPassword:athletePassword};
+ const athleteHeaders={Cookie:athlete.session};
+ await passwordAction(verifyRequest,athleteHeaders,503);
  const delivered=[];testEnv.INVITE_EMAIL_ENABLED='true';testEnv.INVITE_EMAIL_FROM='inviti@example.test';testEnv.EMAIL={send:async message=>{delivered.push(message);return {messageId:'local-test-message'};}};
- const queued=await post({...base,delivery:'email'});equal(queued.delivery,'queued','service acceptance is not labelled delivery');equal(delivered.length,1,'one message per explicit send');equal(delivered[0].to,'athlete@example.test','server chooses recipient');equal(delivered[0].from.email,'inviti@example.test','configured sender');ok(delivered[0].text&&delivered[0].html,'plain text and HTML');equal(queued.purpose,'reset','existing password gets reset wording');equal(db.prepare('SELECT message_id FROM member_invitations WHERE id=?').get(queued.invitationId).message_id,'local-test-message','provider ID retained');
+ await post({...base,delivery:'email'},409);
+ await passwordAction(verifyRequest,{},401);
+ await passwordAction({...verifyRequest,currentPassword:'incorrect'},athleteHeaders,401);
+ const verification=await passwordAction(verifyRequest,athleteHeaders);
+ equal(verification.data,{verified:false,queued:true},'verification only returns send status');
+ equal(delivered[0].to,'athlete@example.test','verification is sent only to the enrolled address');
+ const code=delivered[0].text.match(/\b\d{8}\b/)[0];
+ const confirmCode={action:'verify-recovery-email',code};
+ await passwordAction(confirmCode,{},401);
+ await passwordAction(confirmCode,admin,400);
+ equal((await passwordAction(confirmCode,athleteHeaders)).data,{verified:true},'only the signed-in athlete can confirm possession');
+ await passwordAction(confirmCode,athleteHeaders,400);
+ equal((await history(mid)).member.recoveryEmailVerified,true,'verified mailbox visible to staff as status');
+ const legacyToken='L'.repeat(43),legacyHash=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(legacyToken))).toString('hex');
+ db.prepare("INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at) VALUES (?,?,?,?)").run(legacyHash,mid,Math.floor(Date.now()/1000)+3600,new Date().toISOString());
+ await passwordAction({action:'activate',token:legacyToken,username:'',password:athletePassword},{},400);
+ const queued=await post({...base,delivery:'email'});equal(queued.delivery,'queued','service acceptance is not labelled delivery');equal(delivered.length,2,'one message per explicit send');equal(delivered[1].to,'athlete@example.test','server chooses recipient');equal(delivered[1].from.email,'inviti@example.test','configured sender');ok(delivered[1].text&&delivered[1].html,'plain text and HTML');equal(queued.purpose,'reset','existing password gets reset wording');equal(db.prepare('SELECT message_id FROM member_invitations WHERE id=?').get(queued.invitationId).message_id,'local-test-message','provider ID retained');
+ statusOnly(queued,'email recovery does not return the link or mail body to staff');
+ await compareInvitationViews(mid,'pending');
  db.exec("CREATE TRIGGER reject_receipt BEFORE UPDATE OF message_id ON member_invitations BEGIN SELECT RAISE(ABORT,'mock receipt storage unavailable'); END;");
  const uncertain=await post({...base,delivery:'email'});
  equal(uncertain.delivery,'queued','provider acceptance survives receipt write failure');
+ statusOnly(uncertain,'receipt failure does not expose the link or mail body to staff');
  ok(uncertain.deliveryError.includes('local-test-message'),'provider receipt remains available for reconciliation');
  equal((await history(mid)).history.find(row=>row.id===uncertain.invitationId).delivery,'unconfirmed','history warns of unrecorded outcome');
- equal(delivered.length,2,'receipt storage error does not resend the email');
+ equal(delivered.length,3,'receipt storage error does not resend the email');
  db.exec('DROP TRIGGER reject_receipt');
+ const recovered=await activate(emailLink(delivered[2]));ok(recovered.session,'direct email enables account recovery');
+ const staleSession=await password.GET(new Request(origin+'/api/auth/password',{headers:athleteHeaders}));
+ equal(staleSession.status,401,'successful recovery revokes the previous session');
  testEnv.EMAIL={send:async()=>{throw new Error('mock service failure');}};
- const failed=await post({...base,delivery:'email'});equal(failed.delivery,'unconfirmed','unknown send outcome visible');ok(failed.deliveryError,'send failure explained');ok(failed.url,'manual fallback retained');await activate(failed);
- const cancel=await post(base);await post({action:'revoke',memberId:mid,invitationId:cancel.invitationId},200);await activate(cancel,400);equal((await history(mid)).history.find(x=>x.id===cancel.invitationId).status,'revoked','manual revocation tracked');
+ const failed=await post({...base,delivery:'email'});equal(failed.delivery,'unconfirmed','unknown send outcome visible');ok(failed.deliveryError,'send failure explained');statusOnly(failed,'send failure does not expose credentials');
+ const cancelMid=await member('Cancellation athlete','cancel@example.test');
+ const cancel=await post({...base,memberId:cancelMid,expectedEmail:'cancel@example.test'});
+ await post({action:'revoke',memberId:cancelMid,invitationId:cancel.invitationId},200);await activate(cancel,400);equal((await history(cancelMid)).history.find(x=>x.id===cancel.invitationId).status,'revoked','manual revocation tracked');
+ const googleMid=await member('Google athlete','google@example.test');
+ const googleBase={...base,memberId:googleMid,expectedEmail:'google@example.test'};
+ const beforeGoogle=await post(googleBase);
+ await compareInvitationViews(googleMid,'pending');
+ db.prepare("UPDATE members SET google_subject='google-linked' WHERE id=?").run(googleMid);
+ await compareInvitationViews(googleMid,'revoked');
+ await activate(beforeGoogle,400);
+ await post(googleBase,409);
+ await passwordAction({action:'invite',memberId:googleMid},admin,409);
+ equal((await history(googleMid)).member.activated,1,'linked Google alone counts as activated');
  const second=await member('Second athlete','second@example.test');const changing=await post({...base,memberId:second,expectedEmail:'second@example.test'});
  let response=await gym.POST(req('/api/gym',{action:'member',id:second,name:'Second athlete',email:'changed@example.test',role:'user',status:'active'}));equal(response.status,200,'unactivated email changed');await activate(changing,400);equal((await history(second)).history[0].status,'revoked','email change revokes old link');
  const suspended=await post({...base,memberId:second,expectedEmail:'changed@example.test'});
@@ -91,8 +152,15 @@ try{
  equal(currentInvitation.id,concurrentInvitation.invitationId,'only current invitation exists');
  equal(currentInvitation.status,'pending','outdated request did not revoke the current invitation');
  await activate(concurrentInvitation);
- testEnv.PUBLIC_APP_URL='https://canonical.example.test';const canonical=await post(base);ok(canonical.url.startsWith('https://canonical.example.test/#attiva='),'canonical public origin');
- db.prepare('UPDATE member_invitations SET expires_at=0 WHERE id=?').run(canonical.invitationId);equal((await history(mid)).history.find(x=>x.id===canonical.invitationId).status,'expired','expired status');
+ testEnv.PUBLIC_APP_URL='https://canonical.example.test';const canonical=await post({...base,memberId:cancelMid,expectedEmail:'cancel@example.test'});ok(canonical.url.startsWith('https://canonical.example.test/#attiva='),'canonical public origin');
+ db.prepare('UPDATE member_invitations SET expires_at=0 WHERE id=?').run(canonical.invitationId);equal((await history(cancelMid)).history.find(x=>x.id===canonical.invitationId).status,'expired','expired status');
+ await compareInvitationViews(cancelMid,'expired');
+ testEnv.EMAIL={send:async message=>{delivered.push(message);return {messageId:'local-test-message'};}};
+ const firstMail=await post({...base,memberId:cancelMid,expectedEmail:'cancel@example.test',delivery:'email'});
+ equal(firstMail.purpose,'invite','first invitation keeps its purpose');
+ statusOnly(firstMail,'automatic first invitation hides the secret and mail body from staff');
+ await activate(emailLink(delivered.at(-1)));
+ equal((await history(cancelMid)).member.recoveryEmailVerified,true,'an automatic first invitation verifies the mailbox');
  response=await invitations.POST(req('/api/admin/invitations',{...base,currentPassword:'x'.repeat(5000)}));equal(response.status,413,'bounded request body');
 
  const adoptionRequest = headers => adoption.GET(new Request(origin+'/api/admin/adoption', {headers}));
@@ -142,5 +210,5 @@ try{
  equal(await adoptionResponse.json(), {
    invitations:{count:1,total:3},firstWorkout:{count:2,total:3},repeatWorkouts:{count:2,total:4},
  },'aggregate windows handle replaced invites, duplicate workout dates, admins, and late events');
- console.log(JSON.stringify({passed:checks,verified:['admin-only invitations','canonical recipient','email draft and mailto','HTML escaping','automatic sender readiness','provider acceptance vs delivery','email failure fallback','activation tracking','revocation','replacement','changed email','suspension','expiry','request limits','private aggregate adoption cohorts']}));
+ console.log(JSON.stringify({passed:checks,verified:['admin-only invitations','canonical recipient','email draft and mailto','HTML escaping','automatic sender readiness','provider acceptance vs delivery','athlete mailbox verification','private recovery link','no reset from legacy links','Google-only account protection','activation tracking','revocation','replacement','changed email','suspension','expiry','request limits','private aggregate adoption cohorts']}));
 }finally{db.close();await rm(compiled,{force:true});}

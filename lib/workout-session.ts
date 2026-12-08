@@ -11,6 +11,17 @@ export type WorkoutLap = {
   date: string;
 };
 
+export type WorkoutSeriesLog = {
+  id: string;
+  itemId: string;
+  exerciseId: string;
+  name: string;
+  series: number;
+  date: string;
+  weight: number;
+  reps: number;
+};
+
 export type WorkoutSession = {
   id: string;
   itemId: string;
@@ -22,11 +33,24 @@ export type WorkoutSession = {
   previousLap: number;
   laps: WorkoutLap[];
   pending?: WorkoutLap;
+  pendingSeries?: WorkoutSeriesLog;
+  loggedSeries?: Pick<WorkoutSeriesLog, 'itemId' | 'series'>[];
   notifications: boolean;
 };
 
 export function workoutLapEntryId(owner: string, operationId: string) {
   return 'tempo:' + owner + ':' + operationId;
+}
+
+export function workoutSeriesEntryId(owner: string, operationId: string) {
+  return 'serie:' + owner + ':' + operationId;
+}
+
+export function workoutSeriesMutation(series: WorkoutSeriesLog, workoutId: string, itemId: string) {
+  return {
+    action: 'entry', kind: 'weight', workoutId, exerciseId: series.exerciseId, itemId,
+    seriesNumber: series.series, weight: series.weight, reps: series.reps, sets: 1, note: '', date: series.date,
+  } as const;
 }
 
 export const workoutTimeNameLimit = 100;

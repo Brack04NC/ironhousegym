@@ -266,4 +266,22 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(a.queue.length,0);
   assert.equal(a.snapshot.entries.find(entry=>entry.id===entryId).note,rename.body.name);
 }
+{
+  const series = {
+    operationId: crypto.randomUUID(), createdAt: '2026-01-02T10:00:00Z',
+    body: {...log.body, workoutId: 'official', itemId: 'official-item', seriesNumber: 2, sets: 1, weight: 45, note: ''},
+  };
+  const state = structuredClone({ownerId: owner, snapshot, queue: [series]});
+  state.snapshot.items.find(row => row.id === 'official-item').sets = 3;
+  validateOwnership(state.snapshot, series.body);
+  assert.throws(() => validateOwnership(state.snapshot, {...series.body, seriesNumber: 4}));
+  const entryId = `serie:${owner}:${series.operationId}`;
+  assert.equal(deviceState(state).data.entries.find(row => row.id === entryId).series_number, 2);
+  assert.deepEqual(deviceState(state).data.annotations, [annotation]);
+  assert.throws(() => acknowledge(state, series, {id: 'wrong-entry'}));
+  assert.equal(state.queue.length, 1);
+  acknowledge(state, series, {id: entryId});
+  assert.equal(state.snapshot.entries.find(row => row.id === entryId).weight, 45);
+  assert.deepEqual(state.snapshot.annotations, [annotation]);
+}
 console.log('OK: isolamento della copia locale, ID riconciliati, conflitti, recupero delle registrazioni e replay tardivo.');

@@ -7,7 +7,7 @@ import {
   resolveOffline, saveOfflineSnapshot, setOfflineCopyEnabled, syncOffline, type OfflineState,
 } from '@/lib/offline-store';
 
-export function useOfflineGym(offlineShell: boolean) {
+export function useOfflineGym(offlineShell: boolean, expectedOwner?: string) {
   const [state, setState] = useState<OfflineState | null>(null);
   const [online, setOnline] = useState(true);
   const [ready, setReady] = useState(false);
@@ -24,7 +24,7 @@ export function useOfflineGym(offlineShell: boolean) {
     window.addEventListener('offline', onConnectionChange);
     queueMicrotask(() => { if (!cancelled) onConnectionChange(); });
     if (offlineShell) {
-      void readOffline()
+      void readOffline(expectedOwner, {verifiedSession: true})
         .then(result => { if (!cancelled) { setState(result); setCopyEnabled(!!result); } })
         .catch(() => { if (!cancelled) setError('Impossibile leggere i dati salvati sul dispositivo.'); })
         .finally(() => { if (!cancelled) setReady(true); });
@@ -34,7 +34,7 @@ export function useOfflineGym(offlineShell: boolean) {
       window.removeEventListener('online', onConnectionChange);
       window.removeEventListener('offline', onConnectionChange);
     };
-  }, [offlineShell]);
+  }, [offlineShell, expectedOwner]);
 
   const snapshot = useCallback(async (data: GymData) => {
     if (!data.member || data.member.id !== data.selectedMember?.id) return;

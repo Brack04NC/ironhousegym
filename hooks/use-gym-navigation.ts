@@ -1,6 +1,7 @@
 'use client';
 import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {GymData} from '@/lib/gym-types';
+import {saveNotesBeforeNavigation,unsavedNoteCards} from '@/lib/personal-notes-autosave';
 
 type Route = {view:string;mode:string;memberId:string;detailId:string};
 type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean};
@@ -9,11 +10,11 @@ const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
 const adminViews = ['members','machines','official','notifications'];
 const sharedViews = ['home','workouts','statistics','catalog','exercises','records','workout','training','exercise','record','settings'];
 
-function hasUnsavedWork(){
- return !!document.querySelector('[data-unsaved-notes="true"], [data-unsaved-workout="true"]');
+function hasUnsavedWork(savedNotes?: ReadonlySet<Element>){
+ return unsavedNoteCards().some(card=>!savedNotes?.has(card)) || !!document.querySelector('[data-unsaved-workout="true"]');
 }
-export function mayLeaveGymView(){
- return !hasUnsavedWork() || window.confirm('Hai appunti o modifiche alla scheda non salvati. Vuoi scartarli?');
+export function mayLeaveGymView(savedNotes?: ReadonlySet<Element>){
+ return !hasUnsavedWork(savedNotes) || window.confirm('Hai appunti o modifiche alla scheda non salvati. Vuoi scartarli?');
 }
 function sameRoute(a:Route,b:Route){
  return a.mode===b.mode && a.view===b.view && a.memberId===b.memberId && a.detailId===b.detailId;
@@ -32,6 +33,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
  const current=useRef<Visit|null>(null);
  const latest=useRef(data);
  const revision=useRef(0);
+ const navigation=useRef({serial:0});
  const fetching=useRef(false);
  const heading=useRef<HTMLHeadingElement>(null);
  const positions=useRef(new Map<number,ViewPosition>());
@@ -57,9 +59,17 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   if(snapshot.member.role!=='admin' && (target.mode==='admin' || target.memberId || adminViews.includes(target.view)))target=home;
   if(target.mode!=='admin' && (target.memberId || adminViews.includes(target.view)))target=home;
   const change=!old || !sameRoute(old.route,target);
-  if(operation!=='restore' && change && !mayLeaveGymView()){
-   if(operation==='pop' && old)window.history.go(old.position-next.position);
-   return false;
+  const intent=++navigation.current.serial;
+  if(operation!=='restore' && change){
+   const cards=unsavedNoteCards();
+   const saved=cards.length ? await saveNotesBeforeNavigation(cards) : undefined;
+   if(intent!==navigation.current.serial)return false;
+   if(!mayLeaveGymView(saved)){
+    if(operation==='pop' && old)window.history.go(old.position-next.position);
+    return false;
+   }
+   snapshot=latest.current;
+   if(snapshot?.member?.id!==next.account)return false;
   }
   const priorPosition={scrollY:window.scrollY,focusId:document.activeElement?.id||undefined};
 
@@ -107,6 +117,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
  useEffect(()=>{
   if(!account)return;
   const restoration=window.history.scrollRestoration;
+  const navigationState=navigation.current;
   const savedPositions=positions.current;
   window.history.scrollRestoration='manual';
   const saved=readVisit(window.history.state,account);
@@ -123,6 +134,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   window.addEventListener('popstate',onPop);
   window.addEventListener('beforeunload',beforeUnload);
   return ()=>{
+   navigationState.serial++;
    revision.current=0;
    current.current=null;
    fetching.current=false;

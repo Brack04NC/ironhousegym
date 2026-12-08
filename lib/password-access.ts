@@ -2,11 +2,13 @@ import {z} from 'zod';
 import {database,first} from './gym-db';
 import {AuthError,hash,secret,SESSION_SECONDS,requireGymIdentity,type GymIdentity} from './gym-auth';
 import {passwordHash,passwordMatches} from './password-hash';
+import {deliverRecoveryEmailVerification,invitationEmailStatus} from './invitation-email';
+import {memberHasAccess} from './member-invitation-sql';
 import {env} from 'cloudflare:workers';
 
-type Account={id:string;email:string;name:string;role:string;status:string;username:string|null;password_hash:string|null};
+type Account={id:string;email:string;recovery_email:string|null;name:string;role:string;status:string;username:string|null;password_hash:string|null};
 const now=()=>Math.floor(Date.now()/1000);
-const accountSql=`SELECT m.id,m.email,m.name,m.role,m.status,c.username,c.password_hash
+const accountSql=`SELECT m.id,m.email,m.recovery_email,m.name,m.role,m.status,c.username,c.password_hash
  FROM members m LEFT JOIN member_credentials c ON c.member_id=m.id`;
 export const newPassword=z.string().min(15,'Usa almeno 15 caratteri.').max(128,'Usa al massimo 128 caratteri.');
 export const usernameInput=z.string().trim().toLowerCase().max(32).refine(v=>!v||/^[a-z0-9][a-z0-9._-]{2,31}$/.test(v),'Usa 3–32 caratteri: lettere, numeri, punto, trattino o underscore.');
@@ -40,7 +42,8 @@ async function reauthenticate(req:Request,who:GymIdentity,account:Account,curren
 }
 export async function credentialStatus(headers:Headers){
  const who=await requireGymIdentity(headers),account=await accountFor(who);
- return {username:account.username||'',hasPassword:!!account.password_hash,recentGoogle:recentGoogle(who)};
+ return {username:account.username||'',hasPassword:!!account.password_hash,recentGoogle:recentGoogle(who),
+  recoveryEmail:{address:account.email,verified:account.recovery_email===account.email,available:invitationEmailStatus().ready}};
 }
 export async function requireInvitationAdmin(headers:Headers){
  const who=await requireGymIdentity(headers),account=await accountFor(who);
@@ -93,20 +96,73 @@ export async function saveCredentials(req:Request,username:string,password:strin
  if(!result[0].meta.changes)throw new AuthError(409,'L’account è stato aggiornato. Ricarica e riprova.');
  return token;
 }
+export async function invitationMember(db:D1Database,memberId:string){
+ return first<{id:string;status:string;email:string;name:string;activated:number;recovery_email:string|null}>(db,
+  `SELECT m.id,m.status,m.email,m.name,${memberHasAccess} AS activated,m.recovery_email FROM members m WHERE m.id=?`,memberId);
+}
+
+export async function requestRecoveryEmailVerification(req:Request,currentPassword:string){
+ const who=await requireGymIdentity(req.headers),account=await accountFor(who);
+ if(account.recovery_email===account.email)return {verified:true,queued:false};
+ if(!invitationEmailStatus().ready)throw new AuthError(503,'La verifica email non è disponibile. Puoi usare l’accesso Google già collegato.');
+ await reauthenticate(req,who,account,currentPassword);
+ await throttle(req,account.id,'recovery-email-send');
+ const random=crypto.getRandomValues(new Uint32Array(2));
+ const code=Array.from(random,n=>(n%10000).toString().padStart(4,'0')).join('');
+ const tokenHash=await hash(`recovery-email:${account.id}:${account.email}:${code}`);
+ const db=database();
+ const results=await db.batch([
+  db.prepare("DELETE FROM password_setup_tokens WHERE purpose='verify-email' AND (member_id=? OR expires_at<=?)").bind(account.id,now()),
+  db.prepare(`INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at,purpose)
+   SELECT ?,m.id,?,?,'verify-email' FROM members m LEFT JOIN member_credentials c ON c.member_id=m.id
+   WHERE m.id=? AND m.email=? AND m.status='active' AND c.password_hash IS ?`)
+   .bind(tokenHash,now()+900,new Date().toISOString(),account.id,account.email,account.password_hash),
+ ]);
+ if(!results[1].meta.changes)throw new AuthError(409,'L’account è stato aggiornato. Ricarica e riprova.');
+ try{
+  await deliverRecoveryEmailVerification(account.email,code);
+  return {verified:false,queued:true};
+ }catch{
+  return {verified:false,queued:false};
+ }
+}
+
+export async function verifyRecoveryEmail(req:Request,code:string){
+ const who=await requireGymIdentity(req.headers),account=await accountFor(who);
+ await throttle(req,account.id,'recovery-email-confirm');
+ const db=database(),tokenHash=await hash(`recovery-email:${account.id}:${account.email}:${code}`),time=now();
+ const results=await db.batch([
+  db.prepare(`UPDATE members SET recovery_email=email WHERE id=? AND email=? AND status='active'
+   AND EXISTS (SELECT 1 FROM password_setup_tokens WHERE token_hash=? AND member_id=members.id AND purpose='verify-email' AND expires_at>?)`)
+   .bind(account.id,account.email,tokenHash,time),
+  db.prepare("DELETE FROM password_setup_tokens WHERE token_hash=? AND member_id=? AND purpose='verify-email'").bind(tokenHash,account.id),
+ ]);
+ if(!results[0].meta.changes)throw new AuthError(400,'Codice errato o scaduto. Controlla l’email o richiedi un nuovo codice.');
+ return {verified:true};
+}
+
 export async function createPasswordLink(req:Request,memberId:string,currentPassword:string,expectedEmail?:string,delivery:'link'|'draft_ready'|'unconfirmed'='link'){
  const admin=await confirmInvitationAdmin(req,currentPassword);
- const db=database(),member=await first<{id:string;status:string;email:string;name:string;has_password:number}>(db,'SELECT m.id,m.status,m.email,m.name,EXISTS(SELECT 1 FROM member_credentials c WHERE c.member_id=m.id) has_password FROM members m WHERE m.id=?',memberId);
+ const db=database(),member=await invitationMember(db,memberId);
  if(!member||member.status!=='active')throw new AuthError(400,'Scegli un iscritto attivo.');
  if(expectedEmail&&expectedEmail!==member.email)throw new AuthError(409,'L’email dell’iscritto è cambiata. Riapri la finestra prima di inviare.');
- const token=secret(),tokenHash=await hash(token),expiry=now()+86400,date=new Date().toISOString(),invitationId=crypto.randomUUID(),purpose=member.has_password?'reset':'invite';
+ const automatic=delivery==='unconfirmed';
+ if(member.activated&&!automatic)throw new AuthError(409,'Questo profilo è già attivato. Per il recupero usa l’invio automatico all’email verificata.');
+ if(automatic&&!invitationEmailStatus().ready)throw new AuthError(503,member.activated?
+  'Recupero via email non disponibile. L’iscritto può rientrare con Google, se collegato, e cambiare la password dalle impostazioni.':
+  'Invio automatico non attivo. Per il primo accesso puoi preparare l’email dal tuo programma di posta.');
+ if(member.activated&&member.recovery_email!==member.email)throw new AuthError(409,'L’iscritto deve verificare l’email di recupero dal proprio account.');
+ const purpose=member.activated?'reset':'invite';
+ const tokenPurpose=member.activated?'email-reset':automatic?'email-invite':'invite';
+ const token=secret(),tokenHash=await hash(token),expiry=now()+(member.activated?1800:86400),date=new Date().toISOString(),invitationId=crypto.randomUUID();
  const eligibleMember=`SELECT m.id FROM members m WHERE m.id=? AND m.email=? AND m.status='active'
-  AND EXISTS (SELECT 1 FROM member_credentials c WHERE c.member_id=m.id)=?
+  AND ${memberHasAccess}=? AND (?=0 OR m.recovery_email=m.email)
   AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active')`;
- const eligibleParams=[memberId,member.email,member.has_password,admin.id];
+ const eligibleParams=[memberId,member.email,member.activated,member.activated,admin.id];
  const results=await db.batch([
   db.prepare(`UPDATE member_invitations SET revoked_at=? WHERE member_id IN (${eligibleMember}) AND accepted_at IS NULL AND revoked_at IS NULL`).bind(date,...eligibleParams),
-  db.prepare(`DELETE FROM password_setup_tokens WHERE member_id IN (${eligibleMember}) OR expires_at<=?`).bind(...eligibleParams,now()),
-  db.prepare(`INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at) SELECT ?,recipient.id,?,? FROM (${eligibleMember}) recipient`).bind(tokenHash,expiry,date,...eligibleParams),
+  db.prepare(`DELETE FROM password_setup_tokens WHERE (member_id IN (${eligibleMember}) AND purpose<>'verify-email') OR expires_at<=?`).bind(...eligibleParams,now()),
+  db.prepare(`INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at,purpose) SELECT ?,recipient.id,?,?,? FROM (${eligibleMember}) recipient`).bind(tokenHash,expiry,date,tokenPurpose,...eligibleParams),
   db.prepare('INSERT INTO member_invitations (id,member_id,created_by,token_hash,email,purpose,created_at,delivery,expires_at) SELECT ?,member_id,?,?,?,?,?,?,expires_at FROM password_setup_tokens WHERE token_hash=?').bind(invitationId,admin.id,tokenHash,member.email,purpose,date,delivery,tokenHash),
  ]);
  if(!results[2].meta.changes)throw new AuthError(409,'L’iscritto è stato aggiornato. Riapri la finestra e riprova.');
@@ -118,19 +174,25 @@ export async function activatePassword(req:Request,setupToken:string,username:st
  await throttle(req,'activation:'+setupToken.slice(0,12),'password-activation');
  if(!validToken(setupToken))throw new AuthError(400,'Link non valido o scaduto. Chiedi un nuovo link alla palestra.');
  const db=database(),tokenHash=await hash(setupToken),time=now();
- const invitation=await first<{member_id:string}>(db,`SELECT t.member_id FROM password_setup_tokens t JOIN members m ON m.id=t.member_id WHERE t.token_hash=? AND t.expires_at>? AND m.status='active'`,tokenHash,time);
+ const redeemable=`SELECT t.member_id FROM password_setup_tokens t JOIN members m ON m.id=t.member_id
+  WHERE t.token_hash=? AND t.expires_at>? AND m.status='active' AND (
+   (t.purpose IN ('invite','email-invite') AND NOT ${memberHasAccess}) OR
+   (t.purpose='email-reset' AND m.recovery_email=m.email AND ${memberHasAccess}))`;
+ const invitation=await first<{member_id:string}>(db,redeemable,tokenHash,time);
  if(!invitation)throw new AuthError(400,'Link non valido o scaduto. Chiedi un nuovo link alla palestra.');
  const encoded=await passwordHash(password),token=secret(),date=new Date().toISOString(),mid=invitation.member_id;
- const valid=`EXISTS (SELECT 1 FROM password_setup_tokens t JOIN members m ON m.id=t.member_id WHERE t.token_hash=? AND t.expires_at>? AND m.status='active')`;
+ const changed='EXISTS (SELECT 1 FROM member_credentials WHERE member_id=? AND password_hash=?)';
  const result=await db.batch([
   db.prepare(`INSERT INTO member_credentials (member_id,username,password_hash,updated_at)
-   SELECT t.member_id,?,?,? FROM password_setup_tokens t JOIN members m ON m.id=t.member_id WHERE t.token_hash=? AND t.expires_at>? AND m.status='active'
+   SELECT member_id,?,?,? FROM (${redeemable}) WHERE 1
    ON CONFLICT(member_id) DO UPDATE SET username=excluded.username,password_hash=excluded.password_hash,updated_at=excluded.updated_at`).bind(username||null,encoded,date,tokenHash,time),
-  db.prepare(`DELETE FROM google_sessions WHERE member_id=? AND ${valid} AND EXISTS (SELECT 1 FROM member_credentials WHERE member_id=? AND password_hash=?)`).bind(mid,tokenHash,time,mid,encoded),
+  db.prepare(`UPDATE members SET recovery_email=email WHERE id=? AND ${changed}
+   AND EXISTS (SELECT 1 FROM password_setup_tokens WHERE token_hash=? AND purpose='email-invite')`).bind(mid,mid,encoded,tokenHash),
+  db.prepare(`DELETE FROM google_sessions WHERE member_id=? AND ${changed}`).bind(mid,mid,encoded),
   db.prepare(`INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at,provider)
-   SELECT ?,member_id,?,?,'password' FROM member_credentials WHERE member_id=? AND password_hash=? AND ${valid}`).bind(await hash(token),time+SESSION_SECONDS,date,mid,encoded,tokenHash,time),
-  db.prepare(`UPDATE member_invitations SET accepted_at=? WHERE token_hash=? AND ${valid} AND EXISTS (SELECT 1 FROM member_credentials WHERE member_id=? AND password_hash=?)`).bind(date,tokenHash,tokenHash,time,mid,encoded),
-  db.prepare('DELETE FROM password_setup_tokens WHERE member_id=? AND EXISTS (SELECT 1 FROM member_credentials WHERE member_id=? AND password_hash=?)').bind(mid,mid,encoded),
+   SELECT ?,member_id,?,?,'password' FROM member_credentials WHERE member_id=? AND password_hash=?`).bind(await hash(token),time+SESSION_SECONDS,date,mid,encoded),
+  db.prepare(`UPDATE member_invitations SET accepted_at=? WHERE token_hash=? AND ${changed}`).bind(date,tokenHash,mid,encoded),
+  db.prepare(`DELETE FROM password_setup_tokens WHERE member_id=? AND ${changed}`).bind(mid,mid,encoded),
  ]);
  if(!result[0].meta.changes)throw new AuthError(400,'Link già usato o scaduto. Chiedi un nuovo link alla palestra.');
  return token;

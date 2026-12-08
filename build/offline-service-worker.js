@@ -1,9 +1,32 @@
-/* global CACHE, ASSETS */
+/* global CACHE, ASSETS, ASSET_DIGESTS */
 const shell = '/offline';
+const cachePrefix = 'iron-house-public-';
 
-async function prepare(cache) {
+async function reuseAsset(cache, path, previousCaches) {
+  const expected = ASSET_DIGESTS[path];
+  if (!expected) return false;
+  for (const cacheName of previousCaches) {
+    const response = await caches.match(path, {cacheName});
+    if (!response?.ok || response.redirected) continue;
+    const bytes = await response.clone().arrayBuffer();
+    const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', bytes));
+    const actual = Array.from(hash, byte => byte.toString(16).padStart(2, '0')).join('');
+    if (actual === expected) {
+      await cache.put(path, response);
+      return true;
+    }
+  }
+  return false;
+}
+
+async function prepare(cache, previousCaches = []) {
   const options = { credentials: 'omit', cache: 'reload', redirect: 'error' };
-  const missing = await Promise.all(ASSETS.map(async path => (await cache.match(path))?.ok ? null : path));
+  const missing = await Promise.all(ASSETS.map(async path => {
+    if ((await cache.match(path))?.ok) return null;
+    // The old release remains readable while installation stages a complete new copy.
+    // Any unreadable cached response falls back to the version currently served.
+    return await reuseAsset(cache, path, previousCaches).catch(() => false) ? null : path;
+  }));
   await cache.addAll(missing.filter(Boolean).map(path => new Request(path, options)));
   if ((await cache.match(shell))?.ok) return;
   const html = await fetch(new Request(shell, { ...options, headers: { Accept: 'text/html' } }));
@@ -17,7 +40,8 @@ self.addEventListener('install', event => {
   event.waitUntil((async () => {
     const cache = await caches.open(CACHE);
     try {
-      await prepare(cache);
+      const previousCaches = (await caches.keys()).filter(name => name.startsWith(cachePrefix) && name !== CACHE).reverse();
+      await prepare(cache, previousCaches);
     } catch (error) {
       await caches.delete(CACHE);
       throw error;
@@ -27,22 +51,83 @@ self.addEventListener('install', event => {
 self.addEventListener('activate', event => {
   event.waitUntil((async () => {
     for (const name of await caches.keys()) {
-      if (name.startsWith('iron-house-public-') && name !== CACHE) await caches.delete(name);
+      if (name.startsWith(cachePrefix) && name !== CACHE) await caches.delete(name);
     }
     await self.clients.claim();
   })());
 });
+// A slow home navigation keeps its original HTTP result. The public waiting
+// document exposes a second, independently authenticated way to open a local copy.
+const pendingHome = new Map();
+const slowNavigationMs = 3000;
+
+async function navigationResponse(request) {
+  const online = await fetch(request).catch(() => undefined);
+  if (online && online.status < 500) return online;
+  return await caches.match(shell, {cacheName: CACHE}).catch(() => undefined) || online || Response.error();
+}
+
+async function openHome(event) {
+  const result = navigationResponse(event.request);
+  let timer;
+  const response = await Promise.race([
+    result,
+    new Promise(resolve => { timer = setTimeout(resolve, slowNavigationMs); }),
+  ]);
+  clearTimeout(timer);
+  if (response) return response;
+  const cached = await caches.match(shell, {cacheName: CACHE}).catch(() => undefined);
+  if (!cached) return result;
+
+  const key = crypto.randomUUID();
+  const next = '/?riprendi=' + key;
+  const encoder = new TextEncoder();
+  let closed = false;
+  const body = new ReadableStream({
+    start(controller) {
+      controller.enqueue(encoder.encode(`<!doctype html><html lang="it"><meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1"><meta name="color-scheme" content="dark">
+        <title>Connessione lenta · Iron House Gym Osimo</title>
+        <style nonce="${key}">html{background:#17191d;color:#fff;font:1rem/1.5 system-ui,sans-serif}
+        main{max-width:32rem;margin:14vh auto;padding:1.5rem}h1{line-height:1.15}a{color:#fff;
+        display:inline-block;padding:.65rem 1rem;border:1px solid currentColor;border-radius:.5rem}</style>
+        <main><h1>La connessione è lenta</h1><p>Stiamo aprendo la tua area allenamento.</p>
+        <a href="/offline/personale">Apri la copia personale</a></main>
+        <noscript><a href="/?online=1">Continua online</a></noscript>`.padEnd(2048, ' ')));
+      result.then(original => {
+        if (closed) return;
+        // Only this transition can consume the response. A lost or expired
+        // continuation goes through ordinary authenticated navigation again.
+        const expires = setTimeout(() => pendingHome.delete(key), 30000);
+        pendingHome.set(key, {response: original, clientId: event.resultingClientId, expires});
+        controller.enqueue(encoder.encode(`<script nonce="${key}">location.replace('${next}' + location.hash)</script></html>`));
+        controller.close();
+      });
+    },
+    cancel() { closed = true; },
+  });
+  return new Response(body, {headers: {
+    'Content-Type': 'text/html; charset=utf-8', 'Cache-Control': 'no-store', 'Referrer-Policy': 'no-referrer',
+    'Content-Security-Policy': `default-src 'none'; script-src 'nonce-${key}'; style-src 'nonce-${key}'; frame-ancestors 'self'; base-uri 'none'`,
+    'X-Content-Type-Options': 'nosniff',
+  }});
+}
+
 self.addEventListener('fetch', event => {
   const request = event.request;
   const url = new URL(request.url);
   if (request.method !== 'GET' || url.origin !== self.location.origin) return;
   if (request.mode === 'navigate' && (url.pathname === '/' || url.pathname === shell)) {
-    event.respondWith((async () => {
-      const online = await fetch(request).catch(() => undefined);
-      if (online && online.status < 500) return online;
-      const saved = await caches.match(shell, {cacheName: CACHE}).catch(() => undefined);
-      return saved || online || Response.error();
-    })());
+    const key = url.searchParams.get('riprendi');
+    const pending = url.pathname === '/' && key && pendingHome.get(key);
+    const previousClient = event.replacesClientId || event.clientId;
+    if (pending && (!previousClient || !pending.clientId || previousClient === pending.clientId)) {
+      pendingHome.delete(key);
+      clearTimeout(pending.expires);
+      event.respondWith(pending.response);
+    } else {
+      event.respondWith(url.pathname === '/' && !url.search ? openHome(event) : navigationResponse(request));
+    }
     return;
   }
   if (ASSETS.includes(url.pathname) && !url.search) {

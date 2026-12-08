@@ -141,6 +141,13 @@
       "when": 1796225215943,
       "tag": "0019_admin_listing_and_weight_timestamps",
       "breakpoints": true
+    },
+    {
+      "idx": 20,
+      "version": "6",
+      "when": 1796467004466,
+      "tag": "0020_verified_recovery_email",
+      "breakpoints": true
     }
   ]
 }

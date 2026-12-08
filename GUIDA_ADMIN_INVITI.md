@@ -1,12 +1,12 @@
 # Iron House Gym Osimo — guida Admin per gli inviti
 
-Guida del 22 ottobre 2026, recuperata dalla chat di sviluppo. Le schermate descritte sono nel sorgente di questa consegna. La pubblicazione precedente degli inviti non è confermata.
+Guida ai primi inviti e al recupero di un profilo già attivato. Lo stato dell’invio automatico dipende dalla configurazione del target Cloudflare.
 
 ## Cosa è disponibile
 
-L’amministratore può creare l’iscritto, preparare un’email personale di attivazione o ripristino, aprirla nel proprio programma di posta, copiarne il testo, controllare l’utilizzo del link e annullarlo. È presente anche il codice per l’invio automatico tramite Cloudflare Email Service: il pulsante compare quando il servizio è configurato.
+Per il primo accesso l’amministratore può creare l’iscritto, preparare un’email di attivazione, aprirla nel proprio programma di posta, copiare il testo, controllare l’utilizzo del link e annullarlo. Il pulsante di invio dal sito compare quando Cloudflare Email Service è configurato.
 
-Al momento l’invio automatico è disabilitato: nell’account Cloudflare collegato non risultano domini e l’API Email Sending ha restituito un errore di autorizzazione. L’email preparata dall’app può essere inviata subito dalla tua casella personale. Non è stata inviata alcuna email reale durante le verifiche.
+Con l’invio automatico disabilitato, puoi inviare il primo invito dalla tua casella usando la bozza. Per il recupero dei profili già attivati, la palestra può chiedere al servizio di inviare un link soltanto al recapito verificato dall’atleta.
 
 ## 1. Primo accesso dell’amministratore
 
@@ -28,7 +28,7 @@ Le operazioni sugli inviti richiedono la tua password amministratore oppure un a
 7. Se richiesto, inserisci la tua password amministratore.
 8. Premi **Prepara email**. L’app crea un link personale e mostra destinatario, oggetto, testo e scadenza.
 
-Se l’iscritto esiste già, cerca il suo nome o la sua email nell’elenco e premi **Invito e accesso** nella sua riga. Non devi creare un secondo profilo per reinviare un invito o ripristinare la password. L’email duplicata viene rifiutata.
+Se l’iscritto esiste già, cerca il suo nome o la sua email nell’elenco e premi **Invito e accesso** nella sua riga. Da lì puoi reinviare l’invito di un profilo ancora da attivare o gestire il recupero del profilo attivo.
 
 ## 3. Invia l’email con la tua casella
 
@@ -71,9 +71,11 @@ Apri **Admin → Iscritti → Invito e accesso → Ultimi inviti**. Lo storico m
 
 **Email preparata** identifica una bozza da inviare dal proprio programma di posta. **Email accettata dal servizio** conferma che il servizio ha preso in carico il messaggio. Per verificarne la consegna, consulta il servizio di posta. Con **Invio da verificare**, controlla il registro del servizio prima di inviare un’altra email. Se il servizio ha accettato il messaggio ma lo storico della palestra non si è aggiornato, la finestra mostra un riferimento da conservare per la verifica. Gli inviti più vecchi possono riportare **Invio email non confermato**.
 
-Per annullare un link ancora valido, premi **Annulla invito**, inserisci la password amministratore se richiesta e premi **Conferma annullamento**. Per reinviare o ripristinare una password, premi di nuovo **Prepara email**: il nuovo invito sostituisce i precedenti. Invia il messaggio appena generato, perché i link più vecchi non funzioneranno più.
+Per annullare un link ancora valido, premi **Annulla invito**, inserisci la password amministratore se richiesta e premi **Conferma annullamento**. Per reinviare il primo invito, premi di nuovo **Prepara email**. Il nuovo link sostituisce i precedenti.
 
-Se il profilo ha già una password, il nuovo messaggio serve a reimpostarla. La vecchia password continua a funzionare fino all’uso del nuovo link. Se l’iscritto viene sospeso, gli inviti vengono annullati e le sessioni revocate. Se l’email di un profilo ancora non attivato viene corretta, i vecchi inviti vengono annullati: preparane uno per il nuovo indirizzo.
+Se sospendi un iscritto, l’app annulla gli inviti e revoca le sessioni. Se correggi l’email di un profilo ancora da attivare, prepara un nuovo invito per il nuovo indirizzo.
+
+Per un profilo già attivato, **Invia email di recupero** è disponibile quando l’atleta ha verificato il recapito e l’invio automatico è attivo. Il link di recupero, valido per 30 minuti, arriva all’atleta. Lo staff vede l’esito dell’invio. L’atleta può anche rientrare con Google, se collegato, e aprire **Accesso e password**. Se entrambi i percorsi sono indisponibili, coinvolgi il titolare per una verifica di identità e una presa in carico individuale. Conserva il profilo e il suo storico durante la presa in carico.
 
 Lo stato dell’invito riguarda il collegamento della password: un iscritto può aver già effettuato l’accesso con Google. Usa **Aggiorna stato** per rileggere lo storico.
 
@@ -98,7 +100,7 @@ Questo passaggio richiede una configurazione aggiuntiva. Non è stato attivato u
 7. Riapri **Invito e accesso**: comparirà **Invia email dal sito**. Controlla il destinatario, conferma la tua identità e premi quel pulsante per richiedere l’invio direttamente dall’app.
 8. Controlla l’esito e, per i problemi di consegna, il registro del servizio email. Per disabilitare l’invio automatico imposta `INVITE_EMAIL_ENABLED=false`, oppure esegui `node scripts/configure-invitation-email.mjs --target staging --disable` e pubblica di nuovo.
 
-Il binding nativo non richiede di salvare un’API key email nel codice. La migrazione D1 `0009_member_invitations.sql` gestisce lo storico degli inviti; va applicata al D1 di destinazione prima del deploy, seguendo il `README.md`.
+Il binding nativo usa la configurazione Cloudflare. Applica le migrazioni prima del deploy seguendo il `README.md`. `0009_member_invitations.sql` gestisce lo storico. `0020_verified_recovery_email.sql` aggiunge il recapito verificato e annulla i vecchi link dei profili già attivati.
 
 ## Problemi comuni
 

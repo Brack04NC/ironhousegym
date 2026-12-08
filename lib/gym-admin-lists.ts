@@ -1,6 +1,7 @@
 import {z} from 'zod';
 import {first, rows} from './gym-db';
 import type {AdminList, AdminSummary, Member, Workout, WorkoutRecipient} from './gym-types';
+import {memberInvitationStatus} from './member-invitation-sql';
 
 const pageSize = 40;
 const memberFields = 'm.id,m.name,m.email,m.role,m.status,m.created_at,m.subscription_type';
@@ -8,10 +9,7 @@ const memberRows = `SELECT ${memberFields},
   (SELECT COUNT(*) FROM workouts w WHERE w.member_id=m.id AND w.official=1 AND w.archived=0) workout_count,
   (SELECT COUNT(*) FROM entries e WHERE e.member_id=m.id) entry_count,
   (SELECT MAX(performed_at) FROM entries e WHERE e.member_id=m.id) last_entry,
-  (SELECT CASE WHEN i.accepted_at IS NOT NULL THEN 'accepted'
-               WHEN i.revoked_at IS NOT NULL THEN 'revoked'
-               WHEN i.expires_at <= unixepoch() THEN 'expired'
-               ELSE 'pending' END
+  (SELECT ${memberInvitationStatus}
    FROM member_invitations i WHERE i.member_id=m.id
    ORDER BY i.created_at DESC,i.rowid DESC LIMIT 1) last_invitation_status
   FROM members m`;
@@ -65,7 +63,10 @@ export async function readAdminList(db: D1Database, params: URLSearchParams) {
   if(list==='recipients'){
     const email = params.get('email');
     if(email!==null)return {member:await first<Member>(db,'SELECT '+memberFields+' FROM members m WHERE m.email=?',emailInput.parse(email.trim().toLowerCase()))};
-    return {recipients:await rows<WorkoutRecipient>(db,"SELECT id,name,email,status FROM members WHERE status='active' ORDER BY name COLLATE NOCASE,id")};
+    // Versions already installed use the original response shape while they update.
+    if(!params.has('paged')){
+      return {recipients:await rows<WorkoutRecipient>(db,"SELECT id,name,email,status FROM members WHERE status='active' ORDER BY name COLLATE NOCASE,id")};
+    }
   }
   const {query,archived,after}=z.object({
     query:z.string().trim().max(300).default(''),
@@ -79,6 +80,16 @@ export async function readAdminList(db: D1Database, params: URLSearchParams) {
   });
   const needle=query.toLowerCase();
   const limit=pageSize+1;
+  if(list==='recipients'){
+    const search=query ? ` AND (instr(${searchField('m.name')},?)>0 OR instr(${searchField('m.email')},?)>0)` : '';
+    const cursor=after ? ' AND (m.name COLLATE NOCASE,m.id)>(?,?)' : '';
+    const recipients=await rows<WorkoutRecipient>(
+      db, "SELECT m.id,m.name,m.email,m.status FROM members m WHERE m.status='active'"
+        +search+cursor+' ORDER BY m.name COLLATE NOCASE,m.id LIMIT ?',
+      ...(query?[needle,needle]:[]),...(after?[after.time,after.id]:[]),limit,
+    );
+    return listPage(recipients,undefined,row=>row.name);
+  }
   if(list==='members'){
     const scope = query ? ` WHERE (${matchingMember})` : ' WHERE 1=1';
     const args = query ? [needle,needle,needle] : [];

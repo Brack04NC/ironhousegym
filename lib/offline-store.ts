@@ -1,6 +1,6 @@
 import { z } from 'zod';
 import type { GymData } from './gym-types';
-import {workoutLapEntryId, type WorkoutSession} from './workout-session';
+import {workoutLapEntryId, workoutSeriesEntryId, workoutSeriesMutation, type WorkoutSession} from './workout-session';
 import { acknowledge, deviceState, itemIds, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
 import type { Account, ConflictChoice, Operation, OfflineState } from './offline-model';
 export type { OfflineState } from './offline-model';
@@ -151,17 +151,26 @@ async function quarantine(store: IDBObjectStore, owner: string) {
   const sessionKeys = await request(store.getAllKeys(workoutSessionRange(owner)));
   for (const key of sessionKeys) {
     const session = await request<SavedSession | undefined>(store.get(key));
-    const lap = session?.pending;
-    if (!lap || queue.some(op => op.operationId === lap.id) ||
-        saved?.snapshot?.entries.some(entry => entry.id === workoutLapEntryId(owner, lap.id))) continue;
     const workout = String(key).slice(workoutSessionPrefix(owner).length);
-    const alias = saved?.itemAliases?.[lap.itemId];
-    const body = mutationSchema.safeParse({
+    const resolveItem = (itemId: string) => {
+      const alias = saved?.itemAliases?.[itemId];
+      return alias?.workoutId === workout ? alias.itemId : itemId;
+    };
+    const recover = (operationId: string, confirmedId: string, input: unknown) => {
+      if (queue.some(op => op.operationId === operationId) ||
+          saved?.snapshot?.entries.some(entry => entry.id === confirmedId)) return;
+      const body = mutationSchema.safeParse(input);
+      if (body.success) queue.push({operationId, body: body.data, createdAt: new Date().toISOString()});
+    };
+    const lap = session?.pending;
+    if (lap) recover(lap.id, workoutLapEntryId(owner, lap.id), {
       action: 'entry', kind: 'timed_set', workoutId: workout, exerciseId: lap.exerciseId,
-      itemId: alias?.workoutId === workout ? alias.itemId : lap.itemId, seriesNumber: lap.series,
+      itemId: resolveItem(lap.itemId), seriesNumber: lap.series,
       duration: lap.seconds, weight: 0, reps: 1, sets: 1, note: '', date: lap.date,
     });
-    if (body.success) queue.push({operationId: lap.id, body: body.data, createdAt: new Date().toISOString()});
+    const series = session?.pendingSeries;
+    if (series) recover(series.id, workoutSeriesEntryId(owner, series.id),
+      workoutSeriesMutation(series, workout, resolveItem(series.itemId)));
   }
   if (queue.length) store.put({ownerId: owner, queue, itemAliases: saved?.itemAliases} satisfies StoredAccount, accountKey(owner));
   else store.delete(accountKey(owner));
@@ -204,11 +213,16 @@ async function update<T>(owner: string, change: (account: Account) => T, verifie
   });
 }
 
-export async function readOffline(expectedOwner?: string): Promise<OfflineState | null> {
+export async function readOffline(expectedOwner?: string, {verifiedSession = false} = {}): Promise<OfflineState | null> {
   await migrateDeviceChoices();
   return transaction('readwrite', async store => {
     const account = await current(store);
-    if (expectedOwner && account?.ownerId !== expectedOwner) return null;
+    if (expectedOwner && account?.ownerId !== expectedOwner) {
+      // A fresh server identity may close the previous athlete's local access.
+      // An old tab recovering from a network error cannot invalidate another tab.
+      if (verifiedSession && account) await quarantine(store, account.ownerId);
+      return null;
+    }
     if (!account?.snapshot) return null;
     const {snapshot, ownerId} = account;
     if (!await copyEnabled(store, ownerId) || !account.savedAt || !(Date.now() - Date.parse(account.savedAt) < copyMaxAge)) {
@@ -231,6 +245,7 @@ export async function setOfflineCopyEnabled(owner: string, enabled: boolean, dis
     if (account?.queue.length && !discard) throw new Error('Sincronizza o risolvi le modifiche in attesa prima di rimuovere la copia.');
     const sessions = await request<SavedSession[]>(store.getAll(workoutSessionRange(owner)));
     if (!discard && sessions.some(session => !!session.pending)) throw new Error('Hai un parziale in attesa. Riprova dalla scheda o termina la sessione prima di rimuovere la copia.');
+    if (!discard && sessions.some(session => session.pendingSeries)) throw new Error('Hai una serie in attesa. Riprova dalla scheda o termina la sessione prima di rimuovere la copia.');
     await lockOwners(store, owner);
     await clearWorkoutSessions(store, owner);
     store.delete(accountKey(owner));
@@ -289,6 +304,9 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
   const op: Operation = {
     operationId: operationId ?? crypto.randomUUID(), createdAt: new Date().toISOString(), body: parsed.data,
   };
+  const series = parsed.data.action === 'entry' && parsed.data.kind === 'weight' && parsed.data.seriesNumber !== undefined
+    ? parsed.data : undefined;
+  const seriesId = series && workoutSeriesEntryId(owner, op.operationId);
   return update(owner, account => {
     if (operationId && op.body.action === 'entry' && op.body.kind === 'timed_set') {
       const confirmedId = workoutLapEntryId(owner, operationId);
@@ -302,12 +320,27 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
         return {id: confirmedId, state: deviceState(account)};
       }
     }
+    if (series && seriesId) {
+      const entry = account.snapshot.entries.find(entry => entry.id === seriesId);
+      if (entry) {
+        if (entry.kind !== 'weight' || entry.workout_id !== series.workoutId || entry.workout_item_id !== series.itemId ||
+            entry.exercise_id !== series.exerciseId || entry.series_number !== series.seriesNumber ||
+            entry.weight !== series.weight || entry.reps !== series.reps || entry.performed_at !== series.date) {
+          throw new Error('Questo identificativo è già associato a un’altra registrazione.');
+        }
+        return {id: seriesId, state: deviceState(account)};
+      }
+    }
     const queued = account.queue.find(candidate => candidate.operationId === op.operationId);
     if (queued) {
       if (queued.body.action === 'rename-time' && op.body.action === 'rename-time' &&
           queued.body.lapId === op.body.lapId && queued.body.name === op.body.name) {
         if (queued.error) throw new Error(queued.error.message);
         return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
+      }
+      if (seriesId && JSON.stringify(queued.body) === JSON.stringify(series)) {
+        if (queued.error) throw new Error(queued.error.message);
+        return {id: seriesId, state: deviceState(account)};
       }
       if (queued.body.action !== 'entry' || queued.body.kind !== 'timed_set' || op.body.action !== 'entry' || op.body.kind !== 'timed_set' ||
           queued.body.workoutId !== op.body.workoutId || queued.body.itemId !== op.body.itemId ||
@@ -321,7 +354,7 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     validateOwnership(deviceState(account).data, op.body);
     account.queue.push(op);
     if (op.body.action === 'rename-time') return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
-    return { id: op.body.action === 'workout' ? workoutId(op)! : op.operationId, state: deviceState(account) };
+    return { id: op.body.action === 'workout' ? workoutId(op)! : seriesId ?? op.operationId, state: deviceState(account) };
   }, undefined, true);
 }
 

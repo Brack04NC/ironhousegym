@@ -45,6 +45,10 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
   const retryRef = useRef(() => {});
 
   useEffect(() => {
+    const location = new URL(window.location.href);
+    if (location.pathname === '/' && /^\?riprendi=[a-f0-9-]{36}$/.test(location.search)) {
+      window.history.replaceState(window.history.state, '', '/' + location.hash);
+    }
     const standalone = window.matchMedia('(display-mode: standalone)');
     const updateDisplay = () => setInstalled(standalone.matches ||
       (navigator as Navigator & {standalone?: boolean}).standalone === true);

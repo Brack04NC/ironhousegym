@@ -27,7 +27,9 @@ Accedi con Google e configura l’accesso con password nell’area personale. Il
 
 Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva. In **Impostazioni → Copia locale** conferma **Questo è il mio dispositivo personale**, attiva la copia e aspetta **App pronta offline**. Se la preparazione si interrompe, usa **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.
 
-La copia comprende le schede personali, le schede ufficiali attive assegnate, i settaggi dei macchinari e fino a 100 registrazioni confermate. Puoi registrare allenamenti su entrambe le tipologie di scheda. Puoi modificare offline le schede personali. Se l’API è temporaneamente indisponibile dopo un accesso valido, **Apri le schede salvate** recupera la copia del tuo account. Quando torna la rete, usa **Sincronizza** se ci sono operazioni in attesa. Se la sessione è scaduta, accedi di nuovo con lo stesso account.
+La copia comprende le schede personali, le schede ufficiali attive assegnate, i settaggi dei macchinari e fino a 100 registrazioni confermate. Puoi registrare allenamenti su entrambe le tipologie di scheda. Nel cronometro, **Registra questa serie** aggiunge peso e ripetizioni allo storico, anche offline con la copia attiva. **Tempo** registra il parziale. Puoi modificare offline le schede personali. I campi degli appunti e del peso di riferimento della singola riga si salvano automaticamente quando l’app è connessa. Se l’API è temporaneamente indisponibile dopo un accesso valido, **Apri le schede salvate** recupera la copia del tuo account. Quando torna la rete, usa **Sincronizza** se ci sono operazioni in attesa. Se la sessione è scaduta, accedi di nuovo con lo stesso account.
+
+Se l’apertura della home supera tre secondi e il browser ha già preparato l’app per l’uso offline, compare **Apri la copia personale**. La home prosegue il caricamento. Se scegli la copia, il server verifica l’account e il browser apre soltanto i dati salvati per quell’atleta.
 
 La copia si apre offline fino a sette giorni dall’ultima verifica online. Su un dispositivo condiviso, lascia disattivata la copia. Le modifiche in attesa sono legate al browser e all’indirizzo del sito. Se provengono da una copia precedente all’introduzione della scelta del dispositivo, accedi con lo stesso account e apri **Impostazioni → Copia locale** per sincronizzarle, scaricarle in JSON o scartarle. Quando è disponibile una nuova versione, salva il lavoro e chiudi tutte le finestre prima di riaprire l’app.
 
@@ -40,7 +42,7 @@ pnpm test
 pnpm run build
 ```
 
-`pnpm test` esegue le suite JavaScript con SQLite in memoria, utenti sintetici e servizi Google/email simulati. La prova browser usa il Worker compilato, un D1 locale temporaneo, Playwright Python e Chromium. Una volta disponibili Playwright e il relativo browser, si esegue con `python tests/offline-browser.py`. Il workflow GitHub Actions `Verifiche` include questi controlli, le migrazioni locali e una prova HTTP del Worker. I permessi di quel workflow sono di lettura del repository.
+`pnpm test` esegue le suite JavaScript con SQLite in memoria, utenti sintetici e servizi Google/email simulati. La prova browser usa il Worker compilato, un D1 locale temporaneo, Playwright Python e Chromium. Una volta disponibili Playwright e i browser, esegui `python tests/offline-browser.py` per la suite completa e `PWA_SMOKE_ENGINES=firefox,webkit python tests/offline-browser.py` per il percorso breve di apertura offline e sincronizzazione. Il workflow GitHub Actions `Verifiche` include questi controlli, le migrazioni locali e una prova HTTP del Worker. I permessi di quel workflow sono di lettura del repository.
 
 Per aggiornare lo schema, modifica `db/schema.ts` e genera una migrazione successiva con `pnpm run db:generate`. Conserva i file SQL e i metadati Drizzle delle migrazioni precedenti.
 
@@ -98,9 +100,13 @@ Nel dashboard **Workers & Pages → Deployments** la versione caricata riporta i
 
 Su un **D1 nuovo e migrato** puoi applicare al solo ambiente scelto il seed già descritto, sostituendo nel comando di esecuzione `--local --persist-to .wrangler/state` con `--remote --env staging`. Un D1 esistente conserva il suo amministratore. Verifica l’accesso con un amministratore e un atleta sintetici, la persistenza di una scheda, l’attivazione di un invito e il rifiuto di una richiesta anonima a `/api/gym`. Su staging verifica anche l’accesso interattivo Google per l’origine scelta. `/api/health` risponde 200 con `schema: ready` quando D1 riconosce tutte le tabelle e le colonne del modello. L’indicazione `authentication: ready` rileva la presenza del Client ID. La prova nel browser verifica l’identità end-to-end.
 
+Per registrare l’esito di Google e CSP annota lo SHA, il browser e l’orario della prova. Da una sessione nuova avvia il login Google su staging con un account di test, completa la scelta dell’account e verifica che la home mostri il profilo atteso anche dopo un ricaricamento. Ripeti dopo il passaggio a `enforce`. Nella risposta HTML della home verifica che l’header `Content-Security-Policy` contenga `script-src`, poi controlla gli eventi `CSP` per l’intervallo della prova in Workers Observability. Nel registro basta l’esito per direttiva e categoria di risorsa.
+
 Prima della produzione, individua quale database contiene gli iscritti, le schede e lo storico da conservare. Per un D1 Worker già in uso esporta il database e applica solo le migrazioni pendenti. Se i dati sono ancora in ChatGPT Sites, prova l’importazione su un D1 separato e confronta conteggi e collegamenti fra iscritti, schede e allenamenti. Se entrambe le origini contengono dati da conservare, concorda come risolvere i record sovrapposti prima di importarli.
 
-Per il passaggio in produzione prepara il backup, ricontrolla i valori di **env.production** e usa gli stessi tre comandi con `--target production`. Confronta URL e database con quelli verificati nel dashboard. Mantieni i dati di prova sul D1 di staging. Verifica la PWA su iPhone e Android e controlla che tutte le modifiche pendenti siano sincronizzate prima di invitare gli atleti a cambiare indirizzo.
+Per il passaggio in produzione prepara il backup, ricontrolla i valori di **env.production** e usa gli stessi tre comandi con `--target production`. Prima di migrare o distribuire, individua il commit che ha superato la CI e il collaudo su staging. Confronta lo SHA con quello registrato per la versione provata. Da Git usa un checkout pulito di quel commit. Le impostazioni del target in `wrangler.json` possono essere adattate localmente. Dallo ZIP della CI verifica il checksum prima dell’estrazione e passa `--source-commit <SHA completo dello ZIP>` sia a `db:remote` sia a `deploy`. Il comando registra lo SHA dichiarato e il controllo del checksum resta a carico di chi esegue il rilascio. Una copia Git modificata o sorgenti senza un riferimento impediscono la migrazione e il deploy di produzione.
+
+Confronta URL e database con quelli verificati nel dashboard. Mantieni i dati di prova sul D1 di staging. Verifica la PWA su iPhone e Android e controlla che tutte le modifiche pendenti siano sincronizzate prima di invitare gli atleti a cambiare indirizzo.
 
 ### Collegamento facoltativo a GitHub
 
@@ -125,23 +131,19 @@ pnpm exec wrangler d1 export DB --remote --env production --config wrangler.json
 (cd "$backup_dir" && sha256sum schema.sql dati.sql > backup.sha256)
 ```
 
-Esegui entrambi gli export nella stessa finestra senza scritture, compresi i cron. Crea un D1 locale vuoto sul volume privato e importa prima lo schema, poi i dati. Un dump unico può inserire una registrazione prima che esista la tabella D1 a cui è collegata. Verifica checksum, conteggi e vincoli relazionali. Conserva nel registro l’esito e il tempo di ripristino. Gestisci la copia di prova con gli stessi controlli di accesso e conservazione dell’export.
+Esegui entrambi gli export nella stessa finestra senza scritture, compresi i cron. Per provare l’archivio su un D1 locale vuoto usa il comando seguente dalla radice del progetto. Richiede le dipendenze del repository, Bash, jq e sha256sum.
 
 ```bash
-(cd "$backup_dir" && sha256sum --check backup.sha256)
-restore_dir="$(mktemp -d "$backup_dir/prova-XXXXXXXX")"
-pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json \
-  --file "$backup_dir/schema.sql" > "$backup_dir/importazione.log" 2>&1
-pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json \
-  --file "$backup_dir/dati.sql" >> "$backup_dir/importazione.log" 2>&1
-pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json --json --command "$totali" |
-  jq -e '.[0] | select(.success) | .results[0]' > "$backup_dir/conteggi-ripristinati.json"
-diff "$backup_dir/conteggi.json" "$backup_dir/conteggi-ripristinati.json"
-pnpm exec wrangler d1 execute DB --local --persist-to "$restore_dir" --config wrangler.json --json --command 'PRAGMA foreign_key_check;' |
-  jq -e '.[0].success and (.[0].results == [])'
+bash scripts/verify-d1-backup.sh "$backup_dir"
 ```
 
+Il comando verifica gli hash, importa prima lo schema e poi le righe in una nuova directory privata sullo stesso volume e confronta i conteggi. Controlla anche le chiavi esterne e l’integrità SQLite. Un errore interrompe il comando. Un esito positivo produce `verifica.json` con conteggi e durata. Conserva il riferimento alla prova, la data dell’archivio e la versione del Worker nel registro del rilascio. Applica la stessa politica di conservazione dell’export alla copia di prova e al log privato.
+
+Per verificare la copertura operativa controlla la data dell’ultimo archivio riuscito nella destinazione di backup e confrontala con la frequenza e il tempo massimo di recupero concordati. Per una prova periodica scegli un archivio già presente in quella destinazione e registra la durata anche del recupero del file. Il bookmark restituito da Time Travel identifica un punto recuperabile del servizio D1. Gli archivi esportati e la loro pianificazione si verificano nella destinazione di backup.
+
 Se fallisce il rilascio, controlla lo stato del D1 e i log del Worker. Una versione precedente del Worker può essere riattivata da **Deployments** quando resta compatibile con lo schema corrente. Per un problema ai dati valuta riparazione mirata, export o Time Travel e identifica le scritture successive al punto di recupero.
+
+La migrazione 0020 revoca i vecchi link di recupero e quelli di prima attivazione ancora aperti per account già attivati. Per il rollback scegli una versione che mantenga il recupero sul recapito verificato. Il vecchio Worker consentirebbe allo staff di emettere nuovamente un link manuale per un account attivo. Se ripristini un backup che precede la migrazione, applica 0020 sulla copia recuperata prima di riaprire l’accesso. Se manca una versione di ripiego che conservi queste protezioni, prepara e collauda una correzione sulla versione corrente.
 
 [D1 Time Travel](https://developers.cloudflare.com/d1/reference/time-travel/) · [Esportazione e importazione D1](https://developers.cloudflare.com/d1/best-practices/import-export-data/) · [Rollback Worker](https://developers.cloudflare.com/workers/configuration/versions-and-deployments/rollbacks/)
 
@@ -151,6 +153,8 @@ Se fallisce il rilascio, controlla lo stato del D1 e i log del Worker. Una versi
 - Nei log del Worker cerca `iron.sync.request_failed` per errori lato server nelle scritture sincronizzate e `iron.cron.failed` per guasti dei job. Imposta un avviso per questi eventi tramite il destinatario operativo configurato nell’account. Una coda bloccata o in conflitto su un singolo dispositivo resta visibile all’atleta in Copia locale.
 - Per `iron.reminders.dispatch` controlla `retry` e `backlog`. L’ultimo turno ha `lastTick: true`. Se il backlog è ancora positivo, restano promemoria da consegnare a fine finestra. Si possono tentare fino a 30 invii ogni cinque minuti e fino a 360 tentativi nella finestra. Le ripetizioni riducono la capacità disponibile.
 - Attiva un controllo sull’assenza del riepilogo nell’ora locale prevista dopo aver configurato VAPID. Verifica gli avvisi di esito, di errore e di mancata esecuzione su staging con il canale del responsabile. I riepiloghi contengono numeri aggregati e orari, senza i dati degli iscritti o riferimenti alle sottoscrizioni.
+
+Per collaudare il canale crea nel sistema di monitoraggio una copia temporanea del controllo di staging con lo stesso destinatario e la stessa soglia. Rendi volutamente impossibile la condizione sul JSON della copia per due rilevazioni. Controlla che il responsabile riceva l’apertura dell’incidente, ripristina la condizione corretta e verifica il messaggio di recupero. Poi rimuovi il controllo di prova. Registra destinazione, orari e identificativo dell’incidente. Per i log e i job usa l’evento di test del sistema di monitoraggio applicando la regola del canale operativo. Conserva separatamente l’evidenza di un vero riepilogo programmato di staging.
 
 Le guide `ACCESSO_PASSWORD.md` e `AUDIT_SITO_2026-10-22.md` descrivono anche verifiche effettuate durante la consegna originale. La convalida di un nuovo ambiente si basa sul suo database, sul suo indirizzo pubblico e sui risultati della sua esecuzione.
 

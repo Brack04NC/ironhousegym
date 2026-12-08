@@ -177,10 +177,13 @@ try {
   await sign(await start(), { sub: 'external', email: 'athlete@example.test' }, native('different-native', 'athlete@example.test'), 403);
   const external = await sign(await start(), { sub: 'external', email: 'athlete@example.test' }, native('native-external', 'athlete@example.test'));
   equal((await gymGet({ Cookie: external.session })).member.email, 'athlete@example.test', 'third party email linked with native session');
+  equal(db.prepare("SELECT recovery_email FROM members WHERE email='athlete@example.test'").get().recovery_email,null,'a third-party address still requires mailbox verification');
   const workspace = await sign(await start(), { sub: 'workspace', email: 'runner@team.test', hd: 'team.test' });
   equal((await gymGet({ Cookie: workspace.session })).member.role, 'user', 'verified Workspace login');
+  equal(db.prepare("SELECT recovery_email FROM members WHERE email='runner@team.test'").get().recovery_email,'runner@team.test','matching Workspace address is verified via Google');
   equal((await gymGet(native('native-workspace', 'runner@team.test'))).member.id, (await gymGet({ Cookie: workspace.session })).member.id, 'Google-first member can still use native sign-in');
   const valid = await start(), signed = await sign(valid);
+  equal(db.prepare("SELECT recovery_email FROM members WHERE email='alice@gmail.com'").get().recovery_email,'alice@gmail.com','matching Gmail address is verified via Google');
   truth(signed.session, 'session issued');
   for (const attribute of ['Secure', 'HttpOnly', 'SameSite=Lax', 'Path=/', 'Max-Age=604800']) truth(signed.response.headers.getSetCookie().some(x => x.startsWith(auth.GOOGLE_SESSION_COOKIE + '=') && x.includes(attribute)), 'session cookie ' + attribute);
   truth(signed.response.headers.getSetCookie().some(x => x.startsWith(auth.GOOGLE_STATE_COOKIE + '=') && x.includes('Max-Age=0')), 'nonce cookie cleared');

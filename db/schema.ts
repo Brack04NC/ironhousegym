@@ -3,7 +3,7 @@ import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey 
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
 export const gym = sqliteTable('gym', { id:text('id').primaryKey(), ownerAuthId:text('owner_auth_id').notNull(), machineCatalogVersion:integer('machine_catalog_version').notNull().default(0), createdAt:text('created_at').notNull() });
 export const members = sqliteTable('members', {
- id:text('id').primaryKey(), authId:text('auth_id'), googleSubject:text('google_subject'), name:text('name').notNull(), email:text('email').notNull(), role:text('role').notNull().default('user'), status:text('status').notNull().default('active'), subscriptionType:text('subscription_type'), createdAt:text('created_at').notNull(),
+ id:text('id').primaryKey(), authId:text('auth_id'), googleSubject:text('google_subject'), name:text('name').notNull(), email:text('email').notNull(), recoveryEmail:text('recovery_email'), role:text('role').notNull().default('user'), status:text('status').notNull().default('active'), subscriptionType:text('subscription_type'), createdAt:text('created_at').notNull(),
 },t=>[uniqueIndex('idx_members_auth').on(t.authId),uniqueIndex('idx_members_google').on(t.googleSubject),uniqueIndex('idx_members_email').on(t.email),index('idx_members_listing').on(t.createdAt,t.id)]);
 export const memberAccessAudit = sqliteTable('member_access_audit', {
  id:text('id').primaryKey().notNull(),actorMemberId:text('actor_member_id').notNull(),subjectMemberId:text('subject_member_id').notNull(),
@@ -31,7 +31,7 @@ export const memberCredentials=sqliteTable('member_credentials',{
  memberId:text('member_id').primaryKey().notNull().references(()=>members.id,{onDelete:'cascade'}),username:text('username'),passwordHash:text('password_hash').notNull(),updatedAt:text('updated_at').notNull(),
 },t=>[uniqueIndex('idx_credentials_username').on(t.username)]);
 export const passwordSetupTokens=sqliteTable('password_setup_tokens',{
- tokenHash:text('token_hash').primaryKey().notNull(),memberId:text('member_id').notNull().references(()=>members.id,{onDelete:'cascade'}),expiresAt:integer('expires_at').notNull(),createdAt:text('created_at').notNull(),
+ tokenHash:text('token_hash').primaryKey().notNull(),memberId:text('member_id').notNull().references(()=>members.id,{onDelete:'cascade'}),expiresAt:integer('expires_at').notNull(),createdAt:text('created_at').notNull(),purpose:text('purpose').notNull().default('invite'),
 },t=>[index('idx_password_setup_member').on(t.memberId),index('idx_password_setup_expiry').on(t.expiresAt)]);
 export const authRateLimits=sqliteTable('auth_rate_limits',{
  bucket:text('bucket').primaryKey().notNull(),attempts:integer('attempts').notNull(),expiresAt:integer('expires_at').notNull(),

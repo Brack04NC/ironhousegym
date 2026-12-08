@@ -1,13 +1,15 @@
 import {z} from 'zod';
 import {readLimitedJson} from '@/lib/auth-request';
 import {AuthError,authReply,requireSameOrigin,sessionCookies} from '@/lib/gym-auth';
-import {credentialStatus,passwordSignIn,saveCredentials,createPasswordLink,activatePassword,newPassword,usernameInput} from '@/lib/password-access';
+import {credentialStatus,passwordSignIn,saveCredentials,createPasswordLink,activatePassword,newPassword,usernameInput,requestRecoveryEmailVerification,verifyRecoveryEmail} from '@/lib/password-access';
 export const dynamic='force-dynamic';
 const schema=z.discriminatedUnion('action',[
  z.object({action:z.literal('login'),identifier:z.string().trim().min(1).max(254),password:z.string().min(1).max(128)}),
  z.object({action:z.literal('save'),username:usernameInput,password:newPassword,currentPassword:z.string().max(128).default('')}),
  z.object({action:z.literal('invite'),memberId:z.string().min(1).max(100),currentPassword:z.string().max(128).default('')}),
  z.object({action:z.literal('activate'),token:z.string().max(100),username:usernameInput,password:newPassword}),
+ z.object({action:z.literal('request-recovery-email'),currentPassword:z.string().max(128).default('')}),
+ z.object({action:z.literal('verify-recovery-email'),code:z.string().regex(/^\d{8}$/,'Inserisci il codice di 8 cifre.')}),
 ]);
 function failure(error:unknown){
  if(error instanceof AuthError){const r=authReply({error:error.message},error.status);if(error.status===429)r.headers.set('Retry-After','600');return r;}
@@ -29,6 +31,8 @@ export async function POST(req:Request){try{
  if(!req.headers.get('content-type')?.toLowerCase().startsWith('application/json'))throw new AuthError(415,'Formato della richiesta non valido.');
  const body=schema.parse(await readLimitedJson(req));
  if(body.action==='invite')return authReply(await createPasswordLink(req,body.memberId,body.currentPassword));
+ if(body.action==='request-recovery-email')return authReply(await requestRecoveryEmailVerification(req,body.currentPassword));
+ if(body.action==='verify-recovery-email')return authReply(await verifyRecoveryEmail(req,body.code));
  const token=body.action==='login'?await passwordSignIn(req,body.identifier,body.password):body.action==='save'?await saveCredentials(req,body.username,body.password,body.currentPassword):await activatePassword(req,body.token,body.username,body.password);
  const response=authReply({ok:true});sessionCookies(response,token);return response;
 }catch(error){return failure(error);}}

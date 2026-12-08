@@ -1,7 +1,7 @@
 'use client';
 
 import {useCallback,useEffect,useRef,useState} from 'react';
-import type {AdminList,AdminListCursor,GymData,WorkoutRecipient} from '@/lib/gym-types';
+import type {AdminList,AdminListCursor} from '@/lib/gym-types';
 
 export async function fetchAdminList<T>(params: URLSearchParams, signal: AbortSignal) {
   const response=await fetch('/api/gym?'+params,{cache:'no-store',signal});
@@ -12,12 +12,14 @@ export async function fetchAdminList<T>(params: URLSearchParams, signal: AbortSi
 type Request = {account:string;scope:string;after?:AdminListCursor};
 type CachedLists<T> = {account:string;pages:Map<string,AdminList<T>>};
 
-export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:number, list: 'members'|'official', query: string, archived=false) {
+export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:number, list: 'members'|'official'|'recipients', query: string, archived=false) {
   const [cache,setCache]=useState<CachedLists<T>>();
   const [append,setAppend]=useState<Request>();
   const [failure,setFailure]=useState<Request>();
   const pending=useRef<AbortController>(undefined);
-  const scope=new URLSearchParams({adminList:list,query,archived:archived?'1':'0'}).toString();
+  const scope=new URLSearchParams({
+    adminList:list,query,...(list==='recipients'?{paged:'1'}:{archived:archived?'1':'0'}),
+  }).toString();
   const account=ownerId?ownerId+':'+revision:'';
   const page=account&&cache?.account===account?cache.pages.get(scope):undefined;
   const hasPage=!!page;
@@ -73,28 +75,5 @@ export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:
     pending:!failed&&(!page||append?.scope===scope&&append.account===account),
     loadMore:()=>{if(page?.next)readFromList(page.next);},
     retry:()=>{if(failed)readFromList(failure?.after);},
-  };
-}
-
-export function useWorkoutRecipients(snapshot:GymData|null) {
-  const [result,setResult]=useState<{snapshot:GymData;recipients:WorkoutRecipient[]}|{snapshot:GymData;failed:true}>();
-  const [revision,setRevision]=useState(0);
-  useEffect(()=>{
-    if(!snapshot)return;
-    const controller=new AbortController();
-    const params=new URLSearchParams({adminList:'recipients'});
-    void fetchAdminList<{recipients:WorkoutRecipient[]}>(params,controller.signal).then(({recipients})=>{
-      if(!controller.signal.aborted)setResult({snapshot,recipients});
-    }).catch(()=>{
-      if(!controller.signal.aborted)setResult({snapshot,failed:true});
-    });
-    return ()=>controller.abort();
-  },[snapshot,revision]);
-  const current=result?.snapshot===snapshot?result:undefined;
-  return {
-    recipients:current&&'recipients' in current?current.recipients:[],
-    failed:!!current&&'failed' in current,
-    loading:!!snapshot&&!current,
-    retry:()=>{setResult(undefined);setRevision(value=>value+1);},
   };
 }

@@ -1,5 +1,5 @@
 import { z } from 'zod';
-import {workoutLapEntryId, workoutTimeNameLimit} from './workout-session';
+import {workoutLapEntryId, workoutSeriesEntryId, workoutTimeNameLimit} from './workout-session';
 import {compareEntriesNewest} from './gym-progress';
 import type { Entry, GymData, Workout, WorkoutItem } from './gym-types';
 
@@ -95,20 +95,22 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
     return;
   }
   if (body.action === 'entry') {
-    const id = receipt?.id ?? (body.kind === 'timed_set' ? workoutLapEntryId(data.member!.id, op.operationId) : op.operationId);
+    const owner = data.member!.id;
+    const id = receipt?.id ?? (body.kind === 'timed_set' ? workoutLapEntryId(owner, op.operationId)
+      : body.seriesNumber !== undefined ? workoutSeriesEntryId(owner, op.operationId) : op.operationId);
     data.entries = [{
       id, member_id: data.member!.id, exercise_id: body.exerciseId, workout_id: body.workoutId,
       weight: body.weight, reps: body.reps, sets: body.sets, note: body.note, performed_at: body.date,
       created_at: op.createdAt, kind: body.kind, duration: body.duration, distance: body.distance, speed: body.speed,
       ...((body.kind === 'weight' || body.kind === 'timed_set') && body.itemId ? {workout_item_id: body.itemId} : {}),
-      ...(body.kind === 'timed_set' ? {series_number: body.seriesNumber} : {}),
+      ...(body.seriesNumber !== undefined ? {series_number: body.seriesNumber} : {}),
     }, ...data.entries.filter(e => e.id !== id)];
     // A replayed receipt can refer to an entry outside the cached history.
     // Keep an authoritative annotation saved after this local operation.
     const savedAnnotation = data.annotations.find(a => a.item_id === body.itemId);
     const annotationRevision = savedAnnotation?.revision ?? savedAnnotation?.updated_at ?? null;
     const canApplyAnnotation = (body.annotationRevision ?? null) === annotationRevision;
-    if (body.kind === 'weight' && body.itemId && canApplyAnnotation && data.items.some(i =>
+    if (body.kind === 'weight' && body.seriesNumber === undefined && body.itemId && canApplyAnnotation && data.items.some(i =>
       i.id === body.itemId && i.workout_id === body.workoutId && i.exercise_id === body.exerciseId)) {
       data.annotations = [
         { member_id: data.member!.id, item_id: body.itemId, weight: body.weight, note: body.note, updated_at: op.createdAt,
@@ -208,6 +210,10 @@ export function validateOwnership(data: GymData, body: Mutation) {
     body.weight !== 0 || body.sets !== 1 || body.reps !== 1 || body.speed != null || body.distance != null ||
     !data.items.some(i => i.id === body.itemId && i.workout_id === id && i.exercise_id === body.exerciseId && i.sets >= body.seriesNumber!))) {
     throw new Error('La serie non è disponibile in questa scheda.');
+  } else if (body.kind !== 'timed_set' && body.seriesNumber !== undefined &&
+    (body.kind !== 'weight' || !id || !body.itemId || body.sets !== 1 || !data.items.some(i =>
+      i.id === body.itemId && i.workout_id === id && i.exercise_id === body.exerciseId && i.sets >= body.seriesNumber!))) {
+    throw new Error('La serie non è disponibile in questa scheda.');
   } else if (!data.exercises.some(e => e.id === body.exerciseId)
     || ((id || body.itemId) && !data.items.some(i =>
       i.workout_id === id && i.exercise_id === body.exerciseId && (!body.itemId || i.id === body.itemId)))) {
@@ -248,8 +254,8 @@ function reconcileLater(account: Account, index: number, id: string) {
     const candidates = items.filter(i => i.exercise_id === log.exerciseId);
     if (!current || candidates.length === 0) {
       later.error = { status: 409, message: 'La registrazione è sul dispositivo. L’esercizio non è più disponibile in questa scheda.' };
-    } else if (log.kind === 'timed_set' && !candidates.some(i => i.id === log.itemId && i.sets >= log.seriesNumber!)) {
-      later.error = { status: 409, message: 'La serie non è più disponibile nella scheda. Il tempo è salvato sul dispositivo.' };
+    } else if (log.seriesNumber !== undefined && !candidates.some(i => i.id === log.itemId && i.sets >= log.seriesNumber!)) {
+      later.error = { status: 409, message: 'La serie non è più disponibile nella scheda. La registrazione è sul dispositivo.' };
     } else if (log.itemId && !candidates.some(i => i.id === log.itemId)) {
       // The log itself keeps its notes and weights. Attach annotations to an
       // item only when the surviving exercise is unambiguous.
@@ -276,6 +282,7 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
     op.operationId = crypto.randomUUID();
     op.body.workoutId = null;
     op.body.itemId = undefined;
+    op.body.seriesNumber = undefined;
     op.error = undefined;
     return deviceState(account);
   }
@@ -314,6 +321,10 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
   }
   if (op.body.action === 'rename-time' && result.id !== workoutLapEntryId(account.ownerId, op.body.lapId)) {
     throw new Error('La conferma non corrisponde al tempo. Il nome resta in attesa.');
+  }
+  if (op.body.action === 'entry' && op.body.kind === 'weight' && op.body.seriesNumber !== undefined &&
+      result.id !== workoutSeriesEntryId(account.ownerId, op.operationId)) {
+    throw new Error('La conferma non corrisponde alla serie. La registrazione resta in attesa.');
   }
   account.queue = account.queue.filter(o => o.operationId !== op.operationId);
   if (op.body.action === 'workout') {

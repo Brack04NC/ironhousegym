@@ -13,13 +13,15 @@ import shutil
 import signal
 import socket
 import subprocess
+import ssl
 import tempfile
 import time
 from urllib.error import URLError
-from urllib.request import ProxyHandler, build_opener
+from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 from playwright.sync_api import expect, sync_playwright
 
+from pwa_smoke import check_pwa_smoke
 from ui_navigation import check_admin_mobile, check_navigation_and_notes
 from ui_accessibility import check_ui_accessibility
 from workout_audit_browser import check_workout_audit
@@ -32,6 +34,7 @@ FINAL_TITLE = "Allenamento locale aggiornato"
 PENDING_TITLE = "Scheda in attesa di nuovo accesso"
 ATHLETE_NAME = "Atleta prova locale"
 ENTRY_NOTE = "Registrazione offline verificata"
+LONG_EXERCISE_NAME = "Distensioni su panca inclinata con manubri a presa neutra alternate e fermo in basso per ogni serie"
 WRANGLER = ["node", "--import", "./scripts/sites-env.mjs", "./node_modules/wrangler/bin/wrangler.js"]
 
 
@@ -61,8 +64,10 @@ def seed_local_db(directory, env):
                "('fixture-archived','athlete-2','archived-press',50,8,2,'2026-01-03',CURRENT_TIMESTAMP,'weight',NULL);")
     sql.append("INSERT INTO workouts(id,member_id,creator_id,title,created_at,updated_at) VALUES "
                "('fixture-timer','athlete-3','athlete-3','Cronometro di prova',CURRENT_TIMESTAMP,CURRENT_TIMESTAMP);")
+    sql.append("INSERT INTO exercises(id,name,muscle,owner_id) VALUES "
+               f"('fixture-timer-exercise','{LONG_EXERCISE_NAME}','Petto','athlete-3');")
     sql.append("INSERT INTO workout_items(id,workout_id,exercise_id,position,sets,reps,target_weight) VALUES "
-               "('fixture-timer-first','fixture-timer','bench',0,3,'8–12',40),"
+               "('fixture-timer-first','fixture-timer','fixture-timer-exercise',0,3,'8–12',40),"
                "('fixture-timer-second','fixture-timer','bike',1,2,'15',NULL);")
     sql.append("UPDATE member_credentials SET username='atleta.timer' WHERE member_id='athlete-3';")
     sql.append("UPDATE workout_items SET notes='Nota riservata del programma' WHERE id='fixture-timer-first';")
@@ -284,12 +289,12 @@ def check_sidebar_after_login(playwright, origin, passwords):
         expect(desktop.get_by_role("heading", name="Le mie schede")).to_be_visible()
 
 
-def check_pwa_recovery(playwright, origin, password):
+def check_pwa_recovery(playwright, origin, passwords):
     executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
     with playwright.chromium.launch(executable_path=executable) as browser:
         page = browser.new_page(viewport={"width": 390, "height": 844})
         page.goto(origin)
-        login(page, 0, password)
+        login(page, 0, passwords[0])
         enable_personal_copy(page)
         expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible(timeout=20000)
 
@@ -329,6 +334,71 @@ def check_pwa_recovery(playwright, origin, password):
         page.once("dialog", lambda prompt: prompt.accept())
         page.keyboard.press("Escape")
         expect(dialog).not_to_be_visible()
+
+        # Keep the real document request pending. The waiting screen must never
+        # display a cached athlete while an authorization decision is outstanding.
+        held = []
+
+        def hold_home(route):
+            if route.request.service_worker:
+                held.append(route)
+            else:
+                route.continue_()
+
+        page.context.route(origin + "/", hold_home)
+        for status in (401, 403, 503, 200):
+            start = time.monotonic()
+            page.goto(origin, wait_until="commit")
+            expect(page.get_by_role("heading", name="La connessione è lenta")).to_be_visible(timeout=7000)
+            assert time.monotonic() - start < 7
+            expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_have_count(0)
+            assert len(held) == 1
+            if status == 200:
+                held.pop().continue_()
+            else:
+                held.pop().fulfill(status=status, content_type="text/html", body=f"Stato di prova {status}")
+            if status in (401, 403):
+                expect(page.get_by_text(f"Stato di prova {status}")).to_be_visible()
+            else:
+                expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
+                expect(page.get_by_role("button", name="Torna all’app online")).to_have_count(int(status == 503))
+
+        page.goto(origin, wait_until="commit")
+        shortcut = page.get_by_role("link", name="Apri la copia personale")
+        expect(shortcut).to_be_visible()
+        assert len(held) == 1
+        shortcut.click()
+        expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Torna all’app online")).to_be_visible()
+        held.pop().fulfill(status=503, content_type="text/plain", body="Fixture")
+        page.context.unroute(origin + "/", hold_home)
+
+        # Change only the authenticated session, leaving the first athlete's
+        # IndexedDB copy on the very same device.
+        page.goto(origin + "/privacy")
+        def switch_account(index):
+            return page.evaluate("""async input => {
+              const res = await fetch('/api/auth/password', {method:'POST',
+                headers:{'Content-Type':'application/json'}, body:JSON.stringify(input)});
+              return res.status;
+            }""", {"action":"login","identifier":f"user{index}@example.test","password":passwords[index]})
+        assert switch_account(1) == 200
+        page.goto(origin + "/offline/personale")
+        expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
+        expect(page.get_by_text(ATHLETE_NAME, exact=True)).to_have_count(0)
+        page.context.set_offline(True)
+        page.goto(origin + "/offline")
+        expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
+        page.context.set_offline(False)
+        assert switch_account(0) == 200
+        page.goto(origin)
+        expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
+        expect(page.get_by_label("Disponibilità offline").get_by_text("App pronta offline", exact=True)).to_be_visible()
+
+        with page.context.browser.new_context() as guest:
+            guest_page = guest.new_page()
+            guest_page.goto(origin + "/offline/personale")
+            expect(guest_page.get_by_label("Nome utente o email")).to_be_visible()
 
         def document_outage(route):
             if route.request.service_worker:
@@ -802,6 +872,32 @@ def check_workout_timer(playwright, origin, password):
         expect(page.get_by_text("Copia offline disattivata", exact=False)).to_have_count(0)
         expect(page.get_by_role("button", name="Mostra nel pannello notifiche")).to_have_count(0)
         page.get_by_role("button", name="Inizia", exact=True).click()
+        quick_log = page.get_by_role("button", name="Registra questa serie", exact=True)
+        quick_log.click(timeout=10000)
+        quick_dialog = page.get_by_role("dialog", name="Registra questa serie")
+
+        def drop_series_response(route):
+            payload = route.request.post_data_json if route.request.method == "POST" else {}
+            if payload.get("seriesNumber") and payload.get("kind") == "weight":
+                assert route.fetch().status == 201
+                route.abort()
+            else:
+                route.continue_()
+
+        page.route("**/api/gym", drop_series_response)
+        quick_dialog.get_by_label("Peso (kg)").fill("42.5")
+        quick_dialog.get_by_role("button", name="Salva serie").click()
+        expect(quick_dialog.get_by_role("alert")).to_have_text("Serie non salvata. Riprova.")
+        page.unroute("**/api/gym", drop_series_response)
+        quick_dialog.get_by_role("button", name="Riprova", exact=True).click()
+        expect(quick_dialog).to_be_hidden()
+        expect(page.get_by_role("button", name="Serie registrata", exact=True)).to_be_disabled()
+        shared_logs = [row for row in server_data(context, origin)["entries"]
+                       if row.get("kind") == "weight" and row.get("workout_id") == workout_id]
+        assert [(row["series_number"], row["weight"]) for row in shared_logs] == [(1, 42.5)]
+        assert shared_logs[0]["id"].startswith("serie:athlete-3:")
+        assert context.request.post(origin + "/api/gym", headers=api_headers(context, origin),
+                                    data={"action": "delete-entry", "id": shared_logs[0]["id"]}).ok
         shared_time = page.get_by_role("button", name="Tempo", exact=True)
         expect(shared_time).to_be_enabled(timeout=10000)
         with page.expect_response(lambda response: response.url == origin + "/api/gym" and response.request.method == "POST") as saved_time:
@@ -829,7 +925,8 @@ def check_workout_timer(playwright, origin, password):
             "down": page.get_by_role("button", name="Serie successiva", exact=True),
             "right": page.get_by_role("button", name="Esercizio successivo", exact=True),
         }
-        for width, height in ((390, 700), (568, 320)):
+        expect(page.get_by_role("heading", name=LONG_EXERCISE_NAME, exact=True)).to_be_visible()
+        for width, height in ((320, 568), (390, 700), (568, 320)):
             page.set_viewport_size({"width": width, "height": height})
             for edge, button in edge_buttons.items():
                 box = button.bounding_box()
@@ -842,14 +939,55 @@ def check_workout_timer(playwright, origin, password):
                     assert abs(box["y"] if edge == "up" else height - box["y"] - box["height"]) <= 1, (edge, box)
             controls = {}
             for control in ("Stop", "Pausa", "Reset", "Tempo"):
-                box = page.get_by_role("button", name=control, exact=True).bounding_box()
-                assert box and box["y"] + box["height"] <= height and box["height"] >= 44, (control, box)
+                button = page.get_by_role("button", name=control, exact=True)
+                box = button.bounding_box()
+                assert box and box["y"] >= 0 and box["y"] + box["height"] <= height and box["height"] >= 44, (control, box)
+                assert button.evaluate("""button => {
+                    const box = button.getBoundingClientRect();
+                    const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
+                    return button.contains(hit);
+                }"""), (control, box)
+                assert button.evaluate("""button => {
+                    const text = [...button.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
+                    const range = document.createRange();
+                    range.selectNodeContents(text);
+                    const boxes = [...range.getClientRects()].filter(box => box.width > 0);
+                    return boxes.length === 1 && boxes[0].width < button.clientWidth;
+                }"""), (control, box)
                 controls[control] = box
             primary = controls["Pausa"]
             for control in ("Stop", "Reset", "Tempo"):
                 assert controls[control]["y"] >= primary["y"] + primary["height"]
                 assert primary["width"] > controls[control]["width"]
         page.set_viewport_size({"width": 390, "height": 700})
+        context.set_offline(True)
+        for series, weight in enumerate((40, 45, 50), start=1):
+            quick_log.click()
+            expect(quick_dialog).to_contain_text(f"Serie {series}")
+            quick_dialog.get_by_label("Peso (kg)").fill(str(weight))
+            quick_dialog.get_by_label("Ripetizioni").fill("8")
+            quick_dialog.get_by_role("button", name="Salva serie").click()
+            expect(quick_dialog).to_be_hidden()
+            expect(page.get_by_role("button", name="Serie registrata", exact=True)).to_be_disabled()
+            if series < 3:
+                edge_buttons["down"].click()
+        edge_buttons["up"].click()
+        edge_buttons["up"].click()
+        context.set_offline(False)
+        deadline = time.monotonic() + 15
+        while True:
+            data = server_data(context, origin)
+            series_logs = [row for row in data["entries"]
+                           if row.get("kind") == "weight" and row.get("workout_id") == workout_id]
+            if len(series_logs) >= 3 or time.monotonic() >= deadline:
+                break
+            page.wait_for_timeout(250)
+        assert sorted((row["series_number"], row["weight"], row["sets"], row["reps"]) for row in series_logs) == [
+            (1, 40, 1, 8), (2, 45, 1, 8), (3, 50, 1, 8),
+        ]
+        summary = context.request.get(origin + "/api/gym?compact=1", headers=api_headers(context, origin)).json()["historySummary"]
+        assert next(row for row in summary["exercises"] if row["id"] == "fixture-timer-exercise")["record"] == 50
+        assert not any(row["item_id"] == "fixture-timer-first" for row in data["annotations"])
         touch = context.new_cdp_session(page)
 
         def swipe(dx, dy):
@@ -983,6 +1121,14 @@ def check_workout_timer(playwright, origin, password):
         expect(kept_row).to_contain_text("Spinning di prova")
         delete = selected_row.get_by_role("button", name=re.compile(r"^Elimina tempo\b"))
         deletion_dialog = page.get_by_role("alertdialog", name="Eliminare questo tempo?")
+        context.set_offline(True)
+        expect(history.get_by_role("status")).to_have_text("Torna online per eliminare un tempo.")
+        expect(delete).to_be_disabled()
+        expect(deletion_dialog).to_have_count(0)
+        expect(selected_row).to_be_visible()
+        context.set_offline(False)
+        expect(delete).to_be_enabled()
+        expect(history.get_by_role("status")).to_have_count(0)
         delete.click()
         deletion_dialog.get_by_role("button", name="Annulla", exact=True).click()
         expect(deletion_dialog).to_be_hidden()
@@ -1188,6 +1334,7 @@ def check_workout_sharing(playwright, origin, passwords):
 def main():
     if not (ROOT / "dist/server/wrangler.json").exists():
         raise SystemExit("Esegui prima la build di produzione.")
+    smoke_engines = os.environ.get("PWA_SMOKE_ENGINES", "")
     with tempfile.TemporaryDirectory(prefix="iron-pwa-e2e-") as tmp:
         directory = Path(tmp)
         previous_config = None
@@ -1208,9 +1355,13 @@ def main():
         with socket.socket() as sock:
             sock.bind(("127.0.0.1", 0))
             port = sock.getsockname()[1]
-        origin = f"http://127.0.0.1:{port}"
+        protocol = "https" if smoke_engines else "http"
+        origin = f"{protocol}://127.0.0.1:{port}"
+        # Wrangler creates a self-signed certificate for this isolated server.
+        opener = build_opener(ProxyHandler({}), HTTPSHandler(context=ssl._create_unverified_context()))
         args = ["--local", "--persist-to",
                 str(directory / "state"), "--ip", "127.0.0.1", "--port", str(port), "--inspector-port", "0",
+                "--local-protocol", protocol,
                 "--var", f"CSP_MODE:{os.environ.get('PWA_CSP_MODE', 'report')}"]
         with (directory / "wrangler.log").open("w+") as log:
             server = None
@@ -1227,7 +1378,7 @@ def main():
                 deadline = time.monotonic() + 45
                 while time.monotonic() < deadline and server.poll() is None:
                     try:
-                        with build_opener(ProxyHandler({})).open(origin + "/api/health", timeout=1) as response:
+                        with opener.open(origin + "/api/health", timeout=1) as response:
                             if response.status == 200:
                                 return
                     except (URLError, OSError):
@@ -1238,10 +1389,14 @@ def main():
             try:
                 start_server()
                 with sync_playwright() as playwright:
+                    if smoke_engines:
+                        check_pwa_smoke(playwright, smoke_engines.split(","), origin, directory, passwords[3],
+                                        start_server, stop_server, login, enable_personal_copy, server_data)
+                        return
                     check_activation_username(playwright, origin)
                     check_sidebar_after_login(playwright, origin, passwords)
                     browser_scenario(playwright, origin, directory, passwords, start_server, stop_server)
-                    check_pwa_recovery(playwright, origin, passwords[0])
+                    check_pwa_recovery(playwright, origin, passwords)
                     check_device_choice(playwright, origin, passwords)
                     check_official_offline(playwright, origin, passwords)
                     if previous_config:

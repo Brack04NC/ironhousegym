@@ -1,4 +1,4 @@
-"""Exercise the normal workout workflows covered by audit findings F01–F04."""
+"""Exercise appunti, variant loads, online retry and complete history in the workout UI."""
 
 import os
 import shutil
@@ -28,6 +28,90 @@ def confirm_log(dialog):
     expect(dialog).to_be_hidden()
 
 
+def check_retry_after_lost_reply(page, origin):
+    writes = {}
+
+    def intercept(route):
+        request = route.request
+        if request.method != "POST" or request.post_data_json["action"] not in ("entry", "workout"):
+            route.continue_()
+            return
+        body = request.post_data_json
+        attempts = writes.setdefault(body["action"], [])
+        attempts.append(body)
+        if body["action"] == "entry" and len(attempts) == 2:
+            route.fulfill(status=429, json={"error": "Connessione temporaneamente limitata."})
+            return
+        if len(attempts) != 1:
+            route.continue_()
+            return
+        response = route.fetch()
+        assert response.status == 201
+        route.abort("failed")
+
+    page.route("**/api/gym", intercept)
+    try:
+        page.get_by_role("button", name="Esercizi e record", exact=True).click()
+        page.locator(".exercise-card").filter(has_text="Panca di prova").click()
+        dialog = page.get_by_role("dialog", name="Registra progressione", exact=True)
+        note = "Tentativo dopo una risposta persa"
+
+        def fill_log():
+            page.get_by_role("button", name="Registra progressione", exact=True).click()
+            dialog.get_by_label("Carico (kg)", exact=True).fill("37.25")
+            dialog.get_by_label("Ripetizioni", exact=True).fill("8")
+            dialog.get_by_label("Note dell’allenamento").fill(note)
+
+        def matching_entries():
+            return [entry for entry in _gym(page, origin)["entries"] if entry["note"] == note]
+
+        fill_log()
+        submit = dialog.get_by_role("button", name="Registra prestazione", exact=True)
+        submit.click()
+        expect(page.get_by_text("Salvataggio da confermare. Riprova con gli stessi dati.")).to_be_visible()
+        assert len(matching_entries()) == 1
+
+        dialog.get_by_label("Carico (kg)", exact=True).fill("38.25")
+        submit.click()
+        expect(page.get_by_text("Il salvataggio precedente è ancora da confermare.", exact=False)).to_be_visible()
+        assert len(writes["entry"]) == 1
+
+        dialog.get_by_label("Carico (kg)", exact=True).fill("37.25")
+        submit.click()
+        expect(page.get_by_text("Connessione temporaneamente limitata.")).to_be_visible()
+        assert len(matching_entries()) == 1
+
+        confirm_log(dialog)
+        assert len(matching_entries()) == 1
+        first, limited, replay = writes["entry"]
+        assert first == limited == replay and first["operationId"] and first["expectedMemberId"] == "athlete-3"
+
+        fill_log()
+        confirm_log(dialog)
+        assert len(matching_entries()) == 2
+        deliberate = writes["entry"][3]
+        assert deliberate.pop("operationId") != first["operationId"]
+        assert deliberate == {key: value for key, value in first.items() if key != "operationId"}
+
+        page.get_by_role("button", name="Le mie schede", exact=True).click()
+        page.get_by_role("button", name="Nuova scheda", exact=True).click()
+        editor = page.get_by_role("dialog", name="Nuova scheda personale", exact=True)
+        title = "Scheda salvata con risposta interrotta"
+        editor.get_by_label("Nome della scheda").fill(title)
+        editor.get_by_role("button", name="Aggiungi esercizio").click()
+        save = editor.get_by_role("button", name="Salva scheda", exact=True)
+        save.click()
+        expect(page.get_by_text("Salvataggio da confermare. Riprova con gli stessi dati.").last).to_be_visible()
+        save.click()
+        expect(editor).to_be_hidden()
+        expect(page.get_by_role("heading", name=title, exact=True)).to_be_visible()
+        assert [row["title"] for row in _gym(page, origin)["workouts"]].count(title) == 1
+        first, replay = writes["workout"]
+        assert first == replay and first["operationId"] and first["expectedMemberId"] == "athlete-3"
+    finally:
+        page.unroute("**/api/gym", intercept)
+
+
 def check_draft_and_decimal(page, origin):
     title = "Scheda per appunti e carichi decimali"
     _gym(page, origin, expected=201, data={
@@ -52,7 +136,7 @@ def check_draft_and_decimal(page, origin):
     expect(dialog).to_be_hidden()
     expect(card.get_by_label("Le tue note")).to_have_value(note)
 
-    card.get_by_label("Il tuo peso allenante (kg)").fill("12.35")
+    card.get_by_label("Peso di riferimento (kg)").fill("12.35")
     dialog = start_log(page, card)
     expect(dialog.get_by_label("Carico (kg)", exact=True)).to_have_value("12.35")
     dialog.get_by_label("Carico (kg)", exact=True).fill("12.3")
@@ -65,7 +149,7 @@ def check_draft_and_decimal(page, origin):
     dialog.get_by_label("Note dell’allenamento").fill(note)
     confirm_log(dialog)
     expect(card.get_by_label("Le tue note")).to_have_value(note)
-    expect(card.get_by_label("Il tuo peso allenante (kg)")).to_have_value("12.3")
+    expect(card.get_by_label("Peso di riferimento (kg)")).to_have_value("12.3")
     expect(card.get_by_role("button", name="Salva appunti")).to_be_disabled()
     page.reload()
     expect(card.get_by_label("Le tue note")).to_have_value(note)
@@ -125,12 +209,15 @@ def check_latest_variant_load(page, admin, origin):
     expect_variant_weights("57")
     card.get_by_label("Le tue note").fill("Appunto senza modificare il carico")
     card.get_by_role("button", name="Salva appunti", exact=True).click()
-    expect(card.get_by_role("button", name="Salva appunti", exact=True)).to_be_disabled()
+    expect(card.get_by_role("status")).to_have_text("Appunti sincronizzati.")
     expect_variant_weights("57")
 
-    card.get_by_label("Il tuo peso allenante (kg)").fill("62")
+    expect(card.get_by_text("Registra allenamento per aggiornare storico e record.", exact=True)).to_be_visible()
+    before_saving_reference = {row["id"] for row in _gym(page, origin)["entries"]}
+    card.get_by_label("Peso di riferimento (kg)").fill("62")
     card.get_by_role("button", name="Salva appunti", exact=True).click()
-    expect(card.get_by_role("button", name="Salva appunti", exact=True)).to_be_disabled()
+    expect(card.get_by_role("status")).to_have_text("Appunti sincronizzati.")
+    assert {row["id"] for row in _gym(page, origin)["entries"]} == before_saving_reference
     expect_variant_weights("62")
 
 
@@ -142,6 +229,21 @@ def check_pagination_and_archived_history(page, origin):
         "weight": 35, "sets": 2, "reps": 8, "note": "Allenamento di storico", "date": "2025-01-01",
     })
     _gym(page, origin, data={"action": "delete-exercise", "id": exercise})
+
+    older_types = [
+        ("Record di carico in categoria cardio", "Cardio", "weight", 17.5, None),
+        ("Progressione cardio in categoria forza", "Petto", "cardio", 0, 600),
+    ]
+    older_ids = []
+    for exercise_name, muscle, kind, weight, duration in older_types:
+        older_exercise = _gym(page, origin, expected=201, data={
+            "action": "exercise", "name": exercise_name, "muscle": muscle,
+        })["id"]
+        older_ids.append(older_exercise)
+        _gym(page, origin, expected=201, data={
+            "action": "entry", "workoutId": None, "exerciseId": older_exercise, "kind": kind,
+            "weight": weight, "sets": 1, "reps": 1, "duration": duration, "date": "2025-01-03",
+        })
 
     paged_name = "Esercizio per lo storico paginato"
     paged_exercise = _gym(page, origin, expected=201, data={
@@ -173,6 +275,18 @@ def check_pagination_and_archived_history(page, origin):
     }""")
     assert len(bootstrap_entries) == 100
     assert all(row["exercise_id"] != exercise and row["note"] != "Registrazione paginata 001" for row in bootstrap_entries)
+
+    assert all(row["exercise_id"] not in older_ids for row in bootstrap_entries)
+    old_weight_name, old_cardio_name = (row[0] for row in older_types)
+    page.locator(".exercise-card").filter(has_text=old_weight_name).click()
+    expect(page.locator(".pr-value")).to_contain_text("17,5")
+    expect(page.get_by_role("heading", name="Progressione del carico", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Esercizi e record", exact=True).click()
+    page.locator(".exercise-card").filter(has_text=old_cardio_name).click()
+    expect(page.get_by_role("heading", name="Progressione cardio", exact=True)).to_be_visible()
+    expect(page.locator(".cardio-chart")).to_have_attribute("aria-label", "Progressione cardio: durata in min, 1 registrazioni")
+    page.get_by_role("button", name="Panoramica", exact=True).click()
+    page.get_by_role("button", name="RECORD DI CARICO", exact=False).click()
 
     paged_card = page.locator(".exercise-card").filter(has_text=paged_name)
     expect(paged_card).to_contain_text("93,75")
@@ -248,6 +362,7 @@ def check_workout_audit(playwright, origin, passwords):
     with playwright.chromium.launch(executable_path=executable) as browser:
         admin = _login(browser, origin, 2, passwords[2])
         athlete = _login(browser, origin, 3, passwords[3])
+        check_retry_after_lost_reply(athlete, origin)
         check_draft_and_decimal(athlete, origin)
         check_latest_variant_load(athlete, admin, origin)
         check_pagination_and_archived_history(athlete, origin)

@@ -1,4 +1,6 @@
-"""Browser regression for gym navigation and unsaved exercise notes."""
+"""Browser regression for gym navigation and personal notes."""
+from urllib.parse import urlsplit
+
 from playwright.sync_api import expect
 
 
@@ -11,7 +13,44 @@ def check_navigation_and_notes(page, title):
     workout.click()
     expect(notes).to_be_visible()
 
-    original_note = notes.input_value()
+    parsed = urlsplit(page.url)
+    origin = f"{parsed.scheme}://{parsed.netloc}"
+    headers = {
+        "Origin": origin,
+        "Cookie": "; ".join(f"{cookie['name']}={cookie['value']}" for cookie in page.context.cookies()),
+    }
+
+    def snapshot():
+        response = page.context.request.get(origin + "/api/gym", headers=headers)
+        assert response.ok
+        return response.json()
+
+    before = snapshot()
+    notes.fill("Appunto sincronizzato automaticamente")
+    expect(page.get_by_text("Appunti sincronizzati.", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Salva appunti", exact=True).first).to_be_disabled()
+    notes.fill("Appunto conservato prima di cambiare scheda")
+    page.get_by_label("Peso di riferimento (kg)").first.fill("47.5")
+    page.get_by_role("button", name="Tutte le schede").click()
+    expect(page.get_by_role("heading", name="Le mie schede", exact=True)).to_be_visible()
+    workout.click()
+    expect(notes).to_have_value("Appunto conservato prima di cambiare scheda")
+    expect(page.get_by_label("Peso di riferimento (kg)").first).to_have_value("47.5")
+    saved = snapshot()
+    assert {row["id"] for row in saved["entries"]} == {row["id"] for row in before["entries"]}
+    sheet = next(row for row in saved["workouts"] if row["title"] == title)
+    item = next(row for row in saved["items"] if row["workout_id"] == sheet["id"])
+    annotation = next(row for row in saved["annotations"] if row["item_id"] == item["id"])
+    assert annotation["weight"] == 47.5
+
+    # A second device saves a newer annotation while this card is open.
+    original_note = "Nota più recente"
+    remote = page.context.request.post(origin + "/api/gym", headers=headers, data={
+        "action": "annotation", "expectedMemberId": saved["member"]["id"], "itemId": item["id"],
+        "workoutId": sheet["id"], "exerciseId": item["exercise_id"], "annotationRevision": annotation["revision"],
+        "weight": annotation["weight"], "note": original_note,
+    })
+    assert remote.ok
     notes.fill("Bozza da conservare")
     dialogs = []
 
@@ -20,9 +59,11 @@ def check_navigation_and_notes(page, title):
         dialog.dismiss()
 
     page.once("dialog", keep_draft)
-    page.get_by_role("button", name="Tutte le schede").click()
+    with page.expect_event("dialog"):
+        page.get_by_role("button", name="Tutte le schede").click()
     expect(notes).to_have_value("Bozza da conservare")
     assert len(dialogs) == 1 and "appunti" in dialogs[0]
+    expect(page.get_by_text("La scheda o gli appunti sono cambiati. Ricarica prima di riprovare.", exact=True)).to_be_visible()
 
     position = page.evaluate("history.state.gymVisit.position")
     page.once("dialog", keep_draft)

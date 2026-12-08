@@ -3,12 +3,14 @@
 import {useEffect, useId, useRef, useState} from 'react';
 import {Download, FileUp} from 'lucide-react';
 import {ExercisePicker} from '@/components/exercise-picker';
+import {WorkoutRecipientPicker} from '@/components/workout-recipient-picker';
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog';
 import type {Exercise, GymData, Machine, Member, WorkoutRecipient} from '@/lib/gym-types';
 import {parseWorkoutCsv, workoutCsvCatalog, workoutCsvFileLimit, workoutCsvMatches, workoutCsvTemplate, type WorkoutCsv} from '@/lib/workout-csv';
 
 export type ImportedWorkoutDraft = {
   memberId: string;
+  recipient?: WorkoutRecipient;
   official: boolean;
   title: string;
   description: string;
@@ -26,10 +28,7 @@ export type ImportedWorkoutDraft = {
 
 type Props = {
   member: Member;
-  members: WorkoutRecipient[];
-  recipientsLoading?: boolean;
-  recipientsFailed?: boolean;
-  onRetryRecipients?: () => void;
+  recipientRevision: number;
   exercises: Exercise[];
   machines: Machine[];
   offline: boolean;
@@ -41,15 +40,14 @@ type RemoteCatalog = {id: string; data: Catalog} | {id: string; error: string};
 const template = 'data:text/csv;charset=utf-8,' + encodeURIComponent(workoutCsvTemplate);
 const weightFormat = new Intl.NumberFormat('it-IT', {maximumFractionDigits: 8});
 
-export function WorkoutCsvImport({member, members, exercises, machines, offline, onDraft,
-  recipientsLoading, recipientsFailed, onRetryRecipients}: Props) {
+export function WorkoutCsvImport({member, recipientRevision, exercises, machines, offline, onDraft}: Props) {
   const id = useId();
   const readRevision = useRef(0);
   const handingOff = useRef(false);
   const trigger = useRef<HTMLButtonElement>(null);
   const [open, setOpen] = useState(false);
   const [official, setOfficial] = useState(false);
-  const [recipient, setRecipient] = useState('');
+  const [recipient, setRecipient] = useState<WorkoutRecipient>();
   const [csv, setCsv] = useState<WorkoutCsv>();
   const [fileName, setFileName] = useState('');
   const [reading, setReading] = useState(false);
@@ -58,8 +56,7 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
   const [requestNumber, setRequestNumber] = useState(0);
   const [choices, setChoices] = useState<Record<number, string>>({});
 
-  const activeMembers = members.filter(account => account.status === 'active');
-  const targetId = official ? activeMembers.find(account => account.id === recipient)?.id : member.id;
+  const targetId = official ? recipient?.id : member.id;
 
   useEffect(() => {
     if (!open || offline || !targetId || targetId === member.id) return;
@@ -90,12 +87,12 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
     setReading(false);
     setFileErrors([]);
     setOfficial(false);
-    setRecipient('');
+    setRecipient(undefined);
     setRemoteCatalog(undefined);
     setChoices({});
   }
 
-  function changeRecipient(next: string) {
+  function changeRecipient(next?: WorkoutRecipient) {
     setRecipient(next);
     setRemoteCatalog(undefined);
     setChoices({});
@@ -165,7 +162,7 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
     }
     handingOff.current = true;
     setOpen(false);
-    onDraft({...sheet, items: items.map(item => ({
+    onDraft({...sheet, recipient: official ? recipient : undefined, items: items.map(item => ({
       ...item,
       type: item.machineId ? 'machine' : 'free',
       machineId: item.machineId ?? '',
@@ -200,18 +197,13 @@ export function WorkoutCsvImport({member, members, exercises, machines, offline,
           {member.role === 'admin' && <div className="form-grid">
             <label className="field"><span>Tipo di scheda</span><select value={official ? 'official' : 'personal'} onChange={event => {
               setOfficial(event.target.value === 'official');
-              changeRecipient('');
+              changeRecipient();
             }}>
               <option value="personal">Personale</option>
               <option value="official">Ufficiale</option>
             </select></label>
-            {official && <label className="field"><span>Assegna a</span><select value={recipient} onChange={event => changeRecipient(event.target.value)}>
-              <option value="">Scegli un iscritto</option>
-              {activeMembers.map(account => <option key={account.id} value={account.id}>{account.name} ({account.email})</option>)}
-            </select>
-              {recipientsLoading && <small role="status">Caricamento iscritti…</small>}
-              {recipientsFailed && <button type="button" className="text-button" onClick={onRetryRecipients}>Riprova a caricare gli iscritti</button>}
-            </label>}
+            {open && official && <WorkoutRecipientPicker ownerId={member.id} revision={recipientRevision}
+              selected={recipient} memberId={recipient?.id ?? ''} disabled={offline} onChange={changeRecipient}/>}
           </div>}
           <div className="csv-file">
             <input id={id+'-file'} className="peer sr-only" aria-label="File CSV" aria-describedby={fileName ? id+'-file-name' : undefined}

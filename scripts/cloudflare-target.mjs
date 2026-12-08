@@ -1,3 +1,9 @@
+import { execFile } from 'node:child_process';
+import { existsSync, realpathSync } from 'node:fs';
+import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execute = promisify(execFile);
 const workerNames = { staging: 'iron-house-gym-staging', production: 'iron-house-gym' };
 
 export function releaseTarget(config, name) {
@@ -35,4 +41,33 @@ export function checkReleaseOrigin(target, other) {
   if (!/^[A-Za-z0-9_-]+\.apps\.googleusercontent\.com$/.test(target.vars.GOOGLE_CLIENT_ID ?? '')) {
     throw new Error('Configura un Client ID OAuth web Google nel target selezionato.');
   }
+}
+
+export async function releaseSourceAnnotations(root, target, declared) {
+  if (declared !== undefined && !/^[0-9a-f]{40}$/i.test(declared)) {
+    throw new Error('Per --source-commit usa lo SHA Git completo presente nel nome dello ZIP verificato.');
+  }
+  const git = (...args) => execute('git', args, { cwd: root }).then(result => result.stdout.trim()).catch(() => undefined);
+  const [gitRoot, revision] = (await git('rev-parse', '--show-toplevel', 'HEAD'))?.split('\n') ?? [];
+  if (gitRoot === realpathSync(root) && /^[0-9a-f]{40}$/.test(revision)) {
+    if (declared && declared.toLowerCase() !== revision) throw new Error('Lo SHA indicato è diverso dal commit del checkout.');
+    // The target bindings are validated separately against the generated config.
+    const clean = await git('status', '--porcelain', '--untracked-files=normal', '--', '.', ':(exclude)wrangler.json') === '';
+    if (!clean && target === 'production') {
+      throw new Error('Per la produzione usa un checkout pulito del commit collaudato. Verifica git status prima di riprovare.');
+    }
+    return ['--tag', `${clean ? 'git' : 'base'}-${revision.slice(0, 12)}`, '--message',
+      `${target} · ${clean ? 'Sorgenti Git' : 'Copia di lavoro non verificata, base Git'} ${revision}`];
+  }
+  if (target === 'production' && existsSync(join(root, '.git'))) {
+    throw new Error('Impossibile verificare il commit del checkout Git. Ripristina l’accesso al repository prima di riprovare.');
+  }
+  if (declared) {
+    const sourceCommit = declared.toLowerCase();
+    return ['--tag', 'zip-' + sourceCommit.slice(0, 12), '--message', `${target} · Commit dichiarato dello ZIP ${sourceCommit}`];
+  }
+  if (target === 'production') {
+    throw new Error('Per la produzione usa un checkout Git pulito o indica con --source-commit lo SHA dello ZIP della CI verificato.');
+  }
+  return ['--message', `${target} · Sorgenti senza riferimento Git`];
 }
