@@ -21,6 +21,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 from playwright.sync_api import expect, sync_playwright
 
+from membership_offline_browser import check_bulk_expiry_block, check_membership_offline
 from pwa_smoke import check_pwa_smoke
 from ui_navigation import check_admin_mobile, check_navigation_and_notes
 from ui_accessibility import check_ui_accessibility
@@ -1418,6 +1419,10 @@ def main():
                     print("OK: navigazione da tastiera, focus e interfaccia responsiva")
                     check_workout_audit(playwright, origin, passwords)
                     print("OK: appunti delle prestazioni, decimali, ultimo carico e storico archiviato")
+                    check_membership_offline(playwright, origin, passwords, login, api_headers, enable_personal_copy, server_data)
+                    print("OK: avviso abbonamento, blocco WebApp e recupero della coda offline")
+                    check_bulk_expiry_block(playwright, origin, passwords, login, api_headers)
+                    print("OK: pressione prolungata, annullamento e blocco delle sole scadenze passate")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

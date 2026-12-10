@@ -103,7 +103,7 @@ export async function notifyAdminInviteRequests(env: Cloudflare.Env) {
   const {results} = await db.prepare(`
     SELECT p.endpoint,p.member_id,p.session_hash,p.auth,p.p256dh,p.morning,p.evening
     FROM push_subscriptions p JOIN members m ON m.id=p.member_id
-    WHERE m.status='active' AND m.role='admin' AND p.invite_requests=1 AND ${pushSessionIsActive}
+    WHERE m.status='active' AND m.app_access_blocked=0 AND m.role='admin' AND p.invite_requests=1 AND ${pushSessionIsActive}
   `).all<ReminderDevice>();
   const expired: D1PreparedStatement[] = [];
   for (let index = 0; index < results.length; index += 5) {
@@ -130,7 +130,7 @@ export async function dispatchReminders(env: Cloudflare.Env, time: number) {
     UPDATE push_subscriptions SET last_attempt=?
     WHERE endpoint IN (
       SELECT p.endpoint FROM push_subscriptions p JOIN members m ON m.id=p.member_id
-      WHERE m.status='active' AND p.${kind}=1 AND ${pushSessionIsActive}
+      WHERE m.status='active' AND m.app_access_blocked=0 AND p.${kind}=1 AND ${pushSessionIsActive}
         AND coalesce(p.${delivered},'')<? AND p.last_attempt<?
       ORDER BY p.last_attempt,p.endpoint LIMIT 30
     ) RETURNING endpoint,member_id,session_hash,auth,p256dh,morning,evening
@@ -152,7 +152,7 @@ export async function dispatchReminders(env: Cloudflare.Env, time: number) {
   if (writes.length) await db.batch(writes);
   const remaining = await db.prepare(`
     SELECT COUNT(*) AS count FROM push_subscriptions p JOIN members m ON m.id=p.member_id
-    WHERE m.status='active' AND p.${kind}=1 AND ${pushSessionIsActive}
+    WHERE m.status='active' AND m.app_access_blocked=0 AND p.${kind}=1 AND ${pushSessionIsActive}
       AND coalesce(p.${delivered},'')<?
   `).bind(date).first<{count:number}>();
   const backlog = remaining?.count ?? 0;

@@ -1,0 +1,77 @@
+.filters {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 12rem), 1fr));
+  gap: 12px 16px;
+  align-items: end;
+  margin-bottom: 20px;
+}
+
+.filters select {
+  min-width: 0;
+  min-height: 44px;
+}
+
+.reset { justify-self: start; }
+
+.fields {
+  min-width: 0;
+  display: grid;
+  gap: 12px;
+  border: 1px solid #3a3f4d;
+  border-radius: 8px;
+  padding: 12px;
+  margin: 14px 0;
+}
+
+.fields legend {
+  padding: 0 6px;
+  font-weight: 650;
+  color: #e4e6ed;
+}
+
+.fieldGrid {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(min(100%, 11rem), 1fr));
+  gap: 12px;
+}
+
+.fieldGrid input { min-width: 0; }
+.fields input[type=date] { color-scheme: dark; }
+
+.detail {
+  display: flex;
+  flex-direction: column;
+  align-items: flex-start;
+  gap: 5px;
+  font-size: .82rem;
+  min-width: 0;
+}
+
+.status {
+  display: inline-block;
+  padding: 3px 8px;
+  max-width: 100%;
+  border: 1px solid transparent;
+  border-radius: 5px;
+  font-size: .76rem;
+  font-weight: 650;
+  line-height: 1.4;
+  overflow-wrap: anywhere;
+}
+
+.status[data-tone='missing'] { color: #d3dae7; background: #282d38; border-color: #495162; }
+.status[data-tone='expired'] { color: #ffb6b1; background: #442728; border-color: #794248; }
+.status[data-tone='soon'] { color: #ffd594; background: #423325; border-color: #796042; }
+.status[data-tone='valid'] { color: #b6eed0; background: #1c362e; border-color: #3f695a; }
+
+@container members (min-width: 68rem) {
+  .fullRoster table :is(th, td) { padding-inline: 12px; }
+  .fullRoster table th:first-child { width: 20%; }
+  .fullRoster table th:last-child { width: 17%; }
+  .fullRoster table td:first-child button { min-width: 0; }
+  .fullRoster table :global(.table-actions) button {
+    max-width: 100%;
+    text-align: left;
+    white-space: normal;
+  }
+}

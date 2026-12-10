@@ -12,13 +12,25 @@ export async function fetchAdminList<T>(params: URLSearchParams, signal: AbortSi
 type Request = {account:string;scope:string;after?:AdminListCursor};
 type CachedLists<T> = {account:string;pages:Map<string,AdminList<T>>};
 
-export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:number, list: 'members'|'official'|'recipients', query: string, archived=false) {
+type ExpiryFilter = 'all' | 'expired' | 'soon' | 'valid' | 'missing';
+export type MemberRosterFilters = {
+  subscriptionExpiry: ExpiryFilter;
+  medicalExpiry: ExpiryFilter;
+  badge: 'all' | 'active' | 'inactive' | 'missing';
+  appAccess: 'all' | 'allowed' | 'blocked';
+  role: 'all' | 'user' | 'admin';
+};
+type ListOptions = {archived?:boolean; filters?:MemberRosterFilters};
+
+export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:number, list: 'members'|'official'|'recipients', query: string,
+  {archived=false, filters}: ListOptions = {}) {
   const [cache,setCache]=useState<CachedLists<T>>();
   const [append,setAppend]=useState<Request>();
   const [failure,setFailure]=useState<Request>();
   const pending=useRef<AbortController>(undefined);
   const scope=new URLSearchParams({
     adminList:list,query,...(list==='recipients'?{paged:'1'}:{archived:archived?'1':'0'}),
+    ...(list==='members'?filters:undefined),
   }).toString();
   const account=ownerId?ownerId+':'+revision:'';
   const page=account&&cache?.account===account?cache.pages.get(scope):undefined;

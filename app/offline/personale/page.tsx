@@ -6,7 +6,7 @@ import {gymIdentity} from '@/lib/gym-auth';
 export const dynamic = 'force-dynamic';
 
 export default async function PersonalOfflinePage() {
-  const identity = await gymIdentity(await headers());
+  const identity = await gymIdentity(await headers(), {includeBlocked: true});
   if (!identity?.memberId) redirect('/?online=1');
-  return <GymApp signedIn signedInMemberId={identity.memberId} chatgptEnabled={false} offlineShell />;
+  return <GymApp signedIn signedInMemberId={identity.memberId} appAccessBlocked={identity.appAccessBlocked} chatgptEnabled={false} offlineShell />;
 }

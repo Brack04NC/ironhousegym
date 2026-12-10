@@ -9,15 +9,23 @@ const storeName = 'athlete';
 const activeKey = 'active';
 const recoveryOwnerKey = 'offline-recovery-owner';
 const accountKey = (owner: string) => 'member:' + owner;
+const blockedKey = (owner: string) => 'app-access-blocked:' + owner;
 const disabledKey = (owner: string) => 'offline-disabled:' + owner;
 const preferenceKey = (owner: string) => 'offline-device:' + owner;
 const migrationKey = 'offline-device-choice-v1';
 const copyMaxAge = 7 * 24 * 60 * 60 * 1000;
+const responseFailure = z.object({code: z.string().optional(), error: z.string().optional(), memberId: z.string().optional()});
 let connection: Promise<IDBDatabase> | undefined;
 let migration: Promise<void> | undefined;
 
 type StoredAccount = Omit<Account, 'snapshot'> & {snapshot?: GymData};
-export type OfflineCopy = {copyEnabled: boolean; state: OfflineState | null; pendingRecovery: number};
+export type OfflineCopy = {copyEnabled: boolean; state: OfflineState | null; pendingRecovery: number; accessBlocked?: boolean};
+
+export class OfflineAccessBlocked extends Error {
+  constructor(readonly ownerId?: string, readonly detectedAt = Date.now()) {
+    super('L’accesso alla WebApp è bloccato. Contatta la segreteria.');
+  }
+}
 
 function openStore(): Promise<IDBDatabase> {
   if (!connection) {
@@ -118,7 +126,8 @@ async function clearWorkoutSessions(store: IDBObjectStore, owner: string) {
 }
 
 async function copyEnabled(store: IDBObjectStore, owner: string) {
-  return await request(store.get(preferenceKey(owner))) === 'personal' && !await request(store.get(disabledKey(owner)));
+  return await request(store.get(preferenceKey(owner))) === 'personal' &&
+    !await request(store.get(disabledKey(owner))) && await request(store.get(blockedKey(owner))) === undefined;
 }
 
 function recordsIn(prefix: string) {
@@ -176,6 +185,27 @@ async function quarantine(store: IDBObjectStore, owner: string) {
   else store.delete(accountKey(owner));
   if (sessionKeys.length) await clearWorkoutSessions(store, owner);
   await lockOwners(store, owner);
+}
+
+export async function quarantineBlockedAccess(owner: string, detectedAt = Date.now(), previousOwner?: string): Promise<void> {
+  await migrateDeviceChoices();
+  return transaction('readwrite', async store => {
+    if (previousOwner && previousOwner !== owner) await lockOwners(store, previousOwner);
+    const previous = await request<number | undefined>(store.get(blockedKey(owner)));
+    if (previous !== undefined && previous >= detectedAt) return;
+    await quarantine(store, owner);
+    store.put(detectedAt, blockedKey(owner));
+  });
+}
+
+async function rejectBlockedAccess(owner: string, blockedOwner = owner): Promise<never> {
+  const reason = new OfflineAccessBlocked(blockedOwner);
+  await quarantineBlockedAccess(blockedOwner, reason.detectedAt, owner).catch(() => {});
+  throw reason;
+}
+
+export function readBlockedOfflineAccess(owner: string): Promise<number | undefined> {
+  return transaction('readonly', store => request(store.get(blockedKey(owner))));
 }
 
 export function removeWorkoutSessions(owner: string): Promise<void> {
@@ -236,6 +266,7 @@ export async function readOffline(expectedOwner?: string, {verifiedSession = fal
 export async function setOfflineCopyEnabled(owner: string, enabled: boolean, discard = false): Promise<void> {
   await migrateDeviceChoices();
   return withSyncLock(owner, () => transaction('readwrite', async store => {
+    if (await request(store.get(blockedKey(owner))) !== undefined) throw new OfflineAccessBlocked();
     if (enabled) {
       store.put('personal', preferenceKey(owner));
       store.delete(disabledKey(owner));
@@ -260,18 +291,30 @@ export async function lockOffline(expectedOwner?: string): Promise<void> {
 export function forgetOffline(owner: string): Promise<void> {
   return transaction('readwrite', async store => {
     await lockOwners(store, owner);
-    store.delete(accountKey(owner));
+    if (await request(store.get(blockedKey(owner))) === undefined) store.delete(accountKey(owner));
   });
 }
 
 // Only call with a just-authenticated GET /api/gym response. An admin or a
 // signed-out response locks device access without exposing a dormant queue.
-export async function saveOfflineSnapshot(data: GymData): Promise<OfflineCopy> {
+export async function saveOfflineSnapshot(data: GymData, verifiedAt?: number): Promise<OfflineCopy> {
   await migrateDeviceChoices();
+  if (data.member?.app_access_blocked) {
+    await quarantineBlockedAccess(data.member.id);
+    return {copyEnabled: false, state: null, pendingRecovery: 0, accessBlocked: true};
+  }
   const snapshot = personalSnapshot(data);
   if (!snapshot) { await lockOffline(); return {copyEnabled: false, state: null, pendingRecovery: 0}; }
   const owner = snapshot.member!.id;
   return transaction('readwrite', async store => {
+    const blockedAt = await request<number | undefined>(store.get(blockedKey(owner)));
+    if (blockedAt !== undefined) {
+      // Only a new authenticated server read can reopen a quarantined copy.
+      if (verifiedAt === undefined || verifiedAt <= blockedAt) {
+        return {copyEnabled: false, state: null, pendingRecovery: 0, accessBlocked: true};
+      }
+      store.delete(blockedKey(owner));
+    }
     const enabled = await copyEnabled(store, owner);
     if (!enabled) {
       await quarantine(store, owner);
@@ -361,6 +404,12 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
 async function serverSnapshot(owner: string) {
   const response = await fetch('/api/gym?compact=1&snapshot=1', { credentials: 'same-origin', cache: 'no-store' });
   if (response.status === 401 || response.status === 403) {
+    if (response.status === 403) {
+      const failure = responseFailure.safeParse(await response.json().catch(() => undefined));
+      if (failure.data?.code === 'app_access_blocked') {
+        return rejectBlockedAccess(owner, failure.data.memberId);
+      }
+    }
     await lockOffline(owner);
     throw new ChangedAccount();
   }
@@ -409,7 +458,10 @@ async function drain(owner: string): Promise<OfflineState | null> {
       body: JSON.stringify({ ...op.body, operationId: op.operationId, expectedMemberId: owner }),
     });
     const raw = await response.json();
-    const failure = z.object({code: z.string().optional(), error: z.string().optional()}).safeParse(raw);
+    const failure = responseFailure.safeParse(raw);
+    if (response.status === 403 && failure.data?.code === 'app_access_blocked') {
+      return rejectBlockedAccess(owner, failure.data.memberId);
+    }
     if (response.status === 401 || failure.data?.code === 'account_changed') {
       await lockOffline(owner);
       throw new ChangedAccount();

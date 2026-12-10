@@ -41,6 +41,14 @@ assert.deepEqual(snapshot.machineSettings,[settings]);
 assert.deepEqual(snapshot.machines[0].settings,[seat]);
 assert.deepEqual(snapshot.members,[]);
 assert.equal(personalSnapshot({...snapshot,member:{...athlete,role:'admin'}}),null);
+const memberWithDeadlines = {...athlete, badge_code:'PROVA-1', badge_active:1, subscription_expires_on:'2026-03-01',
+  medical_certificate_expires_on:'2026-03-02', app_access_blocked:0};
+const offlineMember = personalSnapshot({...snapshot, member:memberWithDeadlines}).member;
+assert.equal(offlineMember.subscription_expires_on, '2026-03-01');
+for (const field of ['badge_code','badge_active','medical_certificate_expires_on','app_access_blocked']) {
+  assert.equal(Object.hasOwn(offlineMember,field), false);
+}
+assert.equal(personalSnapshot({...snapshot,member:{...memberWithDeadlines,app_access_blocked:1}}),null);
 
 const draft = (id, title, version) => ({
   operationId:id,createdAt:'2026-01-01',body:{action:'workout',id:'w',memberId:owner,official:false,title,description:'',items:[{...item}],version},

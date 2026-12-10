@@ -4,12 +4,31 @@ import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
 export const gym = sqliteTable('gym', { id:text('id').primaryKey(), ownerAuthId:text('owner_auth_id').notNull(), machineCatalogVersion:integer('machine_catalog_version').notNull().default(0), createdAt:text('created_at').notNull() });
 export const members = sqliteTable('members', {
  id:text('id').primaryKey(), authId:text('auth_id'), googleSubject:text('google_subject'), name:text('name').notNull(), email:text('email').notNull(), recoveryEmail:text('recovery_email'), role:text('role').notNull().default('user'), status:text('status').notNull().default('active'), subscriptionType:text('subscription_type'), createdAt:text('created_at').notNull(),
-},t=>[uniqueIndex('idx_members_auth').on(t.authId),uniqueIndex('idx_members_google').on(t.googleSubject),uniqueIndex('idx_members_email').on(t.email),index('idx_members_listing').on(t.createdAt,t.id)]);
+ badgeCode:text('badge_code'),
+ badgeActive:integer('badge_active').notNull().default(1),
+ subscriptionExpiresOn:text('subscription_expires_on'),
+ medicalCertificateExpiresOn:text('medical_certificate_expires_on'),
+ appAccessBlocked:integer('app_access_blocked').notNull().default(0),
+},t=>[
+ uniqueIndex('idx_members_auth').on(t.authId),uniqueIndex('idx_members_google').on(t.googleSubject),
+ uniqueIndex('idx_members_email').on(t.email),index('idx_members_listing').on(t.createdAt,t.id),
+ uniqueIndex('idx_members_badge_code').on(sql`${t.badgeCode} COLLATE NOCASE`),
+ index('idx_members_subscription_expiry').on(t.subscriptionExpiresOn),
+ index('idx_members_certificate_expiry').on(t.medicalCertificateExpiresOn),
+]);
 export const memberAccessAudit = sqliteTable('member_access_audit', {
  id:text('id').primaryKey().notNull(),actorMemberId:text('actor_member_id').notNull(),subjectMemberId:text('subject_member_id').notNull(),
  previousRole:text('previous_role'),newRole:text('new_role').notNull(),previousStatus:text('previous_status'),newStatus:text('new_status').notNull(),
+ previousAppAccessBlocked:integer('previous_app_access_blocked'),newAppAccessBlocked:integer('new_app_access_blocked').notNull().default(0),
  createdAt:text('created_at').notNull(),
 },t=>[index('idx_member_access_audit_subject').on(t.subjectMemberId,t.createdAt)]);
+export const membershipExpiryEmailAttempts = sqliteTable('membership_expiry_email_attempts', {
+ memberId:text('member_id').notNull().references(()=>members.id,{onDelete:'cascade'}),
+ expiresOn:text('expires_on').notNull(),
+ reminderDays:integer('reminder_days').notNull(),
+ attemptedAt:integer('attempted_at').notNull(),
+ outcome:text('outcome').notNull().default('claimed'),
+},t=>[primaryKey({columns:[t.memberId,t.expiresOn,t.reminderDays]})]);
 export const memberProfilePhotos = sqliteTable('member_profile_photos', {
  memberId:text('member_id').primaryKey().notNull().references(()=>members.id,{onDelete:'cascade'}),
  jpeg:blob('jpeg',{mode:'buffer'}).notNull(),

@@ -50,8 +50,11 @@ function recentEntries(entries: Entry[]) {
 
 export function personalSnapshot(data: GymData): GymData | null {
   const member = data.member;
-  if (!member || member.role !== 'user' || member.status !== 'active' || data.selectedMember?.id !== member.id) return null;
-  const self = { id: member.id, name: member.name, email: '', role: member.role, status: member.status, created_at: '' };
+  if (!member || member.role !== 'user' || member.status !== 'active' || member.app_access_blocked || data.selectedMember?.id !== member.id) return null;
+  const self = {
+    id: member.id, name: member.name, email: '', role: member.role, status: member.status, created_at: '',
+    subscription_expires_on: member.subscription_expires_on,
+  };
   const workouts = data.workouts.filter(w => w.member_id === self.id && (!w.official || !w.archived)).map(
     ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
       variant_of_workout_id, variant_number }) =>

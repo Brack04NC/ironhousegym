@@ -96,8 +96,15 @@ globalThis.fetch = async (target, options) => {
 try {
   assert.equal((await request({action:'test',endpoint})).status,200);
   assert.equal((await request({action:'test',endpoint})).status,429);
+  db.prepare("UPDATE members SET app_access_blocked=1 WHERE id='one'").run();
   db.prepare("UPDATE members SET status='suspended' WHERE id='two'").run();
   const morning = Date.parse('2026-12-01T07:00:00Z');
+  const blocked=await request({action:'status',endpoint});
+  assert.equal(blocked.status,403);
+  assert.equal((await blocked.json()).code,'app_access_blocked');
+  await dispatchReminders(env,morning);
+  assert.deepEqual(deliveries.filter(item => item.topic === 'iron-morning'),[]);
+  db.prepare("UPDATE members SET app_access_blocked=0 WHERE id='one'").run();
   await Promise.all([dispatchReminders(env,morning),dispatchReminders(env,morning)]);
   assert.equal(deliveries.filter(item => item.topic === 'iron-morning').length,1);
   await dispatchReminders(env,morning + 300_000);

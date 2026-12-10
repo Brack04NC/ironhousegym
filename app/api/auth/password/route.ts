@@ -12,7 +12,7 @@ const schema=z.discriminatedUnion('action',[
  z.object({action:z.literal('verify-recovery-email'),code:z.string().regex(/^\d{8}$/,'Inserisci il codice di 8 cifre.')}),
 ]);
 function failure(error:unknown){
- if(error instanceof AuthError){const r=authReply({error:error.message},error.status);if(error.status===429)r.headers.set('Retry-After','600');return r;}
+ if(error instanceof AuthError){const r=authReply({error:error.message,code:error.code},error.status);if(error.status===429)r.headers.set('Retry-After','600');return r;}
  if(error instanceof z.ZodError){
   const issue=error.issues[0], message=issue?.message||'Controlla i dati inseriti.';
   return authReply({error:message,...(issue?.path[0]==='username'?{field:'username'}:{})},400);

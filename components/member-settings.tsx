@@ -8,6 +8,7 @@ import {GoogleLogin} from '@/components/google-login';
 import {ReminderSettings} from '@/components/reminder-settings';
 import {ProfilePhotoSettings} from '@/components/profile-photo-settings';
 import {FeedbackSettings} from '@/components/feedback-settings';
+import {formatMemberExpiryDate, isMemberExpiryDate} from '@/lib/member-expiry';
 
 const doubleNEmail = 'info@doublen.it';
 
@@ -40,8 +41,13 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
     </section> : <ProfilePhotoSettings key={member.id} name={member.name} onPhotoChange={onPhotoChange}/>}
     <section className="panel settings-card" aria-labelledby="membership-settings">
       <h2 id="membership-settings"><BadgeCheck size={19} aria-hidden="true"/>Abbonamento</h2>
-      {offline ? <p>Connettiti per visualizzare l’abbonamento.</p>
-        : <dl><dt>Tipo di abbonamento</dt><dd>{member.subscription_type || 'Non indicato'}</dd></dl>}
+      <dl className="grid gap-3">
+        {!offline && <div><dt>Tipo di abbonamento</dt><dd>{member.subscription_type || 'Non indicato'}</dd></div>}
+        <div><dt>Scadenza abbonamento</dt><dd>
+          {offline&&!member.subscription_expires_on?'Disponibile online':<ExpiryDate value={member.subscription_expires_on}/>}
+        </dd></div>
+        {!offline && <div><dt>Scadenza certificato medico</dt><dd><ExpiryDate value={member.medical_certificate_expires_on}/></dd></div>}
+      </dl>
     </section>
     <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
     {workoutImport}
@@ -49,6 +55,10 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
     <FeedbackSettings email="supporto@doublen.it"/>
     <AboutSettings/>
   </div>;
+}
+
+function ExpiryDate({value}: {value?: string | null}) {
+  return value && isMemberExpiryDate(value) ? <time dateTime={value}>{formatMemberExpiryDate(value)}</time> : 'Non indicata';
 }
 
 function AboutSettings() {

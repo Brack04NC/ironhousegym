@@ -23,6 +23,16 @@ pnpm exec wrangler d1 execute DB --local --persist-to .wrangler/state --config w
 
 Accedi con Google e configura l’accesso con password nell’area personale. Il file `.bootstrap-admin.sql` contiene dati identificativi. Il test di rilascio verifica che tale file sia assente prima di crearne uno temporaneo. Il database locale e i file di configurazione personali sono esclusi dal repository.
 
+## Badge, abbonamenti e certificati
+
+In **Admin → Iscritti → Modifica** puoi assegnare un codice badge, attivarlo o disattivarlo e registrare le scadenze dell’abbonamento e del certificato medico. Per riassegnare un badge, rimuovi il codice dall’anagrafica precedente. Nell’elenco puoi filtrare le due scadenze, lo stato del badge e il blocco WebApp. Il rosso segnala una scadenza passata, l’ambra una scadenza oggi o entro 30 giorni, il verde una data successiva e il grigio una data mancante. Il giorno di scadenza è incluso, secondo il calendario italiano.
+
+Il flag **Blocca accesso alla WebApp** è disattivato per impostazione iniziale. La segreteria decide quando applicarlo o rimuoverlo. Le date e lo stato del badge sono indipendenti dal flag. Una copia offline recepisce il blocco al successivo contatto con il server. Le modifiche in attesa restano associate all’account e tornano sincronizzabili dopo lo sblocco.
+
+In fondo all’elenco **Iscritti**, il comando **Blocco per scadenze passate** può applicare il flag in gruppo agli atleti con almeno una delle due date già passate. Vale per tutto l’elenco, anche con filtri attivi. Tieni premuto il tasto per 3 secondi, rilascialo, leggi il numero degli atleti e conferma con le tue credenziali. Se il conteggio cambia, la conferma va ripetuta sul totale aggiornato. Puoi riattivare l’accesso dall’anagrafica individuale.
+
+All’apertura dell’area atleta un avviso mostra abbonamento e certificato medico se scaduti o in scadenza entro 30 giorni. L’avviso invita a rivolgersi al desk e si può chiudere per continuare. Nella copia offline è disponibile la scadenza dell’abbonamento. Gli avvisi email dell’abbonamento usano l’indirizzo verificato e si attivano per ambiente dopo aver configurato il mittente. [Configurazione dei promemoria email](GUIDA_ADMIN_INVITI.md#avvisi-email-per-la-scadenza-dellabbonamento)
+
 ## Usare le schede senza connessione
 
 Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva. In **Impostazioni → Copia locale** conferma **Questo è il mio dispositivo personale**, attiva la copia e aspetta **App pronta offline**. Se la preparazione si interrompe, usa **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.

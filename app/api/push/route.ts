@@ -26,7 +26,7 @@ export async function GET(req: Request) {
 }
 
 function failure(error: unknown) {
-  if (error instanceof AuthError) return authReply({error: error.message}, error.status);
+  if (error instanceof AuthError) return authReply({error: error.message, code: error.code}, error.status);
   if (error instanceof z.ZodError || error instanceof SyntaxError) {
     return authReply({error: 'Sottoscrizione alle notifiche non valida o servizio push non supportato.'}, 400);
   }
@@ -50,7 +50,7 @@ export async function POST(req: Request) {
     if (body.action === 'status') {
       const row = await db.prepare(`SELECT m.role,p.morning,p.evening,p.invite_requests FROM members m
         LEFT JOIN push_subscriptions p ON p.member_id=m.id AND p.endpoint=? AND p.session_hash=?
-        WHERE m.id=? AND m.status='active'`)
+        WHERE m.id=? AND m.status='active' AND m.app_access_blocked=0`)
         .bind(body.endpoint, sessionHash, member).first<{role: string; morning: number; evening: number; invite_requests: number}>();
       return authReply({morning: !!row?.morning, evening: !!row?.evening,
         ...(row?.role === 'admin' ? {inviteRequests: !!row.invite_requests} : {})});
@@ -59,7 +59,7 @@ export async function POST(req: Request) {
     if (!vapid) throw new AuthError(503, 'Le notifiche programmate devono ancora essere configurate dalla palestra.');
     if (body.action === 'enable') {
       if (!body.morning && !body.evening && !body.inviteRequests) throw new AuthError(400, 'Scegli almeno una notifica.');
-      if (body.inviteRequests && !await db.prepare("SELECT 1 FROM members WHERE id=? AND role='admin' AND status='active'").bind(member).first()) {
+      if (body.inviteRequests && !await db.prepare("SELECT 1 FROM members WHERE id=? AND role='admin' AND status='active' AND app_access_blocked=0").bind(member).first()) {
         throw new AuthError(403, 'Solo un amministratore attivo può ricevere avvisi sulle richieste di invito.');
       }
       const [, result] = await db.batch([
@@ -68,7 +68,7 @@ export async function POST(req: Request) {
         INSERT INTO push_subscriptions (endpoint,member_id,session_hash,auth,p256dh,morning,evening,invite_requests)
         SELECT ?,?,?,?,?,?,?,? WHERE
           EXISTS (SELECT 1 FROM google_sessions s JOIN members m ON m.id=s.member_id
-            WHERE s.token_hash=? AND s.member_id=? AND s.expires_at>unixepoch() AND m.status='active' AND (?=0 OR m.role='admin'))
+            WHERE s.token_hash=? AND s.member_id=? AND s.expires_at>unixepoch() AND m.status='active' AND m.app_access_blocked=0 AND (?=0 OR m.role='admin'))
           AND (EXISTS (SELECT 1 FROM push_subscriptions WHERE endpoint=? AND member_id=?)
            OR (SELECT COUNT(*) FROM push_subscriptions p WHERE p.member_id=? AND ${pushSessionIsActive})<8)
         ON CONFLICT(endpoint) DO UPDATE SET
@@ -88,6 +88,7 @@ export async function POST(req: Request) {
     const device = await db.prepare(`
       UPDATE push_subscriptions AS p SET last_test=unixepoch()
       WHERE endpoint=? AND member_id=? AND session_hash=? AND last_test <= unixepoch()-60 AND ${pushSessionIsActive}
+        AND EXISTS (SELECT 1 FROM members m WHERE m.id=p.member_id AND m.status='active' AND m.app_access_blocked=0)
       RETURNING endpoint,member_id,session_hash,auth,p256dh,morning,evening
     `).bind(body.endpoint, member, sessionHash).first<ReminderDevice>();
     if (!device) throw new AuthError(429, 'Attiva un promemoria o attendi un minuto prima di inviare un’altra prova.');

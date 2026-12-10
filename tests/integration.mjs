@@ -612,9 +612,129 @@ try{
  const correctedCardio=(await readHistory('cardio-treadmill')).cardioEntries.find(e=>e.id===cardioEditId);
  assert.deepEqual(correctedCardio,{...cardioBefore,...cardioEdit.changes,note:'Velocità ricalcolata'});
  const adminStepUp=await recentGoogleSession(a.member.id);
+ const dateOffset=days=>new Date(Date.parse(date+'T00:00:00Z')+days*86400000).toISOString().slice(0,10);
+ const roster=async (query='',headers=adminStepUp,expected=200)=>{
+  const response=await api.GET(new Request('https://gym.test/api/gym?adminList=members&'+query,{headers}));
+  assert.equal(response.status,expected);
+  return response.json();
+ };
+ const access=async (headers,status=200)=>{
+  const response=await api.GET(new Request('https://gym.test/api/gym?access=1',{headers}));
+  assert.equal(response.status,status);
+  return response.json();
+ };
+ const aliceAuth=await recentGoogleSession(al.member.id);
+ const lifecycle={...memberEdit,subscription_expires_on:dateOffset(-1),medical_certificate_expires_on:dateOffset(30),
+  badge_code:'  T-001  ',badge_active:false};
+ await request(null,{...lifecycle,subscription_expires_on:'2026-02-29'},400,'',adminStepUp);
+ await request(null,lifecycle,200,'',adminStepUp);
+ const ownMembership=(await request(null,null,200,'',aliceAuth)).member;
+ assert.equal(ownMembership.subscription_expires_on,lifecycle.subscription_expires_on);
+ assert.equal(ownMembership.medical_certificate_expires_on,lifecycle.medical_certificate_expires_on);
+ assert.equal(ownMembership.app_access_blocked,0,'expiry alone allows access');
+ assert.equal(ownMembership.badge_code,undefined,'badge code is restricted to staff');
+ assert.deepEqual(await access(aliceAuth),{memberId:al.member.id,subscriptionExpiresOn:lifecycle.subscription_expires_on});
+ const staffPage=await roster('subscriptionExpiry=expired&medicalExpiry=soon&badge=inactive&role=user&query=t-001');
+ assert.equal(staffPage.total,1);
+ assert.equal(staffPage.items[0].badge_code,'T-001');
+ assert.equal(staffPage.items[0].badge_active,0);
+ assert.equal((await roster('medicalExpiry=valid')).items.some(member=>member.id===al.member.id),false);
+ await roster('',aliceAuth,403);
+ const bobEdit={action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'active'};
+ await request(null,{...bobEdit,badge_code:'t-001'},409,'',adminStepUp);
+ await request(null,{...bobEdit,subscription_expires_on:date,medical_certificate_expires_on:dateOffset(31)},200,'',adminStepUp);
+ assert.deepEqual((await roster('subscriptionExpiry=soon&medicalExpiry=valid&badge=missing')).items.map(member=>member.id),[bo.member.id]);
+ binding.batch=async statements=>{
+  if(statements.some(statement=>statement.sql.includes('UPDATE members SET name='))){
+   db.prepare('UPDATE members SET subscription_expires_on=? WHERE id=?').run(dateOffset(45),al.member.id);
+  }
+  return originalBatch(statements);
+ };
+ try{
+  await request(null,{...memberEdit,subscription_expires_on:dateOffset(7)},409,'',adminStepUp);
+  assert.equal((await access(aliceAuth)).subscriptionExpiresOn,dateOffset(45));
+ }finally{binding.batch=originalBatch;}
+ await request(null,{...memberEdit,app_access_blocked:true},200,'',adminStepUp);
+ assert.equal((await access(aliceAuth,403)).code,'app_access_blocked');
+ assert.equal((await request(alice,null,403)).code,'app_access_blocked');
+ assert.equal((await request(null,{action:'delete-entry',id:editableWeight.id},403,'',aliceAuth)).code,'app_access_blocked');
+ const blockedPage=await roster('appAccess=blocked');
+ assert.deepEqual(blockedPage.items.map(member=>[member.id,member.status]),[[al.member.id,'active']]);
+ assert.deepEqual({...db.prepare('SELECT previous_app_access_blocked,new_app_access_blocked FROM member_access_audit WHERE subject_member_id=?').get(al.member.id)},
+  {previous_app_access_blocked:0,new_app_access_blocked:1});
+ await request(null,memberEdit,200,'',adminStepUp);
+ assert.equal((await access(aliceAuth,403)).code,'app_access_blocked','legacy edit preserves the manual flag');
+ await request(null,{...memberEdit,badge_code:null,app_access_blocked:false},200,'',adminStepUp);
+ assert.equal((await access(aliceAuth)).memberId,al.member.id);
+ await request(null,{...bobEdit,badge_code:'t-001'},200,'',adminStepUp);
  await request(null,{action:'member',id:bo.member.id,name:'Atleta Bob',email:bob.email,role:'user',status:'suspended'},200,'',adminStepUp);await request(bob,null,403);await request(bob,{action:'exercise',name:'Tentativo',muscle:'Core'},403);
  const secondAdmin=await request(null,{action:'member',name:'Secondo amministratore',email:'secondadmin@example.test',role:'admin',status:'active'},200,'',adminStepUp);
  const secondStepUp=await recentGoogleSession(secondAdmin.id);
+ const secondProfile={action:'member',id:secondAdmin.id,name:'Secondo amministratore',email:'secondadmin@example.test',role:'admin',status:'active'};
+ await request(null,{...secondProfile,app_access_blocked:true},400,'',secondStepUp);
+ await request(null,{...secondProfile,app_access_blocked:true},200,'',adminStepUp);
+ assert.equal((await access(secondStepUp,403)).code,'app_access_blocked');
+ await request(null,{...secondProfile,app_access_blocked:false},200,'',adminStepUp);
+ const bulkRows=[
+  {id:'expiry-subscription',subscription:dateOffset(-1),medical:null},
+  {id:'expiry-certificate',subscription:null,medical:dateOffset(-1)},
+  {id:'expiry-both',subscription:dateOffset(-1),medical:dateOffset(-1),status:'suspended'},
+  {id:'expiry-today',subscription:date,medical:date},
+  {id:'expiry-future',subscription:dateOffset(1),medical:dateOffset(7)},
+  {id:'expiry-missing',subscription:null,medical:null},
+  {id:'expiry-invalid',subscription:'0000-01-01',medical:'2026-02-31'},
+  {id:'expiry-admin',subscription:dateOffset(-1),medical:dateOffset(-1),role:'admin'},
+  {id:'expiry-already-blocked',subscription:dateOffset(-1),medical:null,blocked:1},
+ ];
+ const insertBulkFixture=db.prepare(`INSERT INTO members
+  (id,name,email,role,status,created_at,subscription_expires_on,medical_certificate_expires_on,app_access_blocked)
+  VALUES (?,?,?,?,?,?,?,?,?)`);
+ for(const row of bulkRows){
+  insertBulkFixture.run(row.id,row.id,row.id+'@example.test',row.role??'user',row.status??'active',
+   date,row.subscription,row.medical,row.blocked??0);
+ }
+ const expiryPreview=async(headers,status=200)=>{
+  const response=await api.GET(new Request('https://gym.test/api/gym?expiredBlock=1&query=missing',{headers}));
+  assert.equal(response.status,status);
+  return response.json();
+ };
+ assert.deepEqual(await expiryPreview(adminStepUp),{count:3},'preview ignores roster filters');
+ await expiryPreview(aliceAuth,403);
+ const bulkBlock={action:'block-expired-members',expectedCount:3};
+ await request(null,bulkBlock,403,'',aliceAuth);
+ await request(admin,bulkBlock,403);
+ await request(null,{...bulkBlock,expectedCount:0},400,'',adminStepUp);
+ await request(null,{...bulkBlock,expectedCount:2},409,'',adminStepUp);
+ assert.deepEqual(await expiryPreview(adminStepUp),{count:3},'stale count leaves every flag untouched');
+ const performBulkBlock=()=>api.POST(new Request('https://gym.test/api/gym',{method:'POST',
+  headers:{...adminStepUp,'Content-Type':'application/json'},body:JSON.stringify(bulkBlock)}));
+ binding.batch=async statements=>{
+  if(statements.some(statement=>statement.sql.includes('UPDATE members SET app_access_blocked=1 WHERE'))){
+   db.prepare("UPDATE members SET app_access_blocked=1 WHERE id=?").run(a.member.id);
+  }
+  return originalBatch(statements);
+ };
+ try{
+  assert.equal((await performBulkBlock()).status,409,'permission loss at batch time cancels the action');
+ }finally{
+  binding.batch=originalBatch;
+  db.prepare('UPDATE members SET app_access_blocked=0 WHERE id=?').run(a.member.id);
+ }
+ assert.deepEqual(await expiryPreview(adminStepUp),{count:3});
+ const bulkResults=await Promise.all([performBulkBlock(),performBulkBlock()]);
+ assert.deepEqual(bulkResults.map(result=>result.status).sort(),[200,409]);
+ assert.deepEqual(await bulkResults.find(result=>result.ok).json(),{ok:true,count:3});
+ const bulkAudit=db.prepare(`SELECT subject_member_id,actor_member_id,previous_app_access_blocked,new_app_access_blocked
+  FROM member_access_audit WHERE subject_member_id LIKE 'expiry-%' ORDER BY subject_member_id`).all();
+ assert.deepEqual(bulkAudit.map(row=>({...row})),['expiry-both','expiry-certificate','expiry-subscription'].map(id=>({
+  subject_member_id:id,actor_member_id:a.member.id,previous_app_access_blocked:0,new_app_access_blocked:1,
+ })));
+ const bulkFlags=db.prepare("SELECT id,app_access_blocked FROM members WHERE id LIKE 'expiry-%'").all();
+ for(const {id,app_access_blocked} of bulkFlags){
+  assert.equal(app_access_blocked,Number(['expiry-subscription','expiry-certificate','expiry-both','expiry-already-blocked'].includes(id)),id);
+ }
+ assert.deepEqual(await expiryPreview(adminStepUp),{count:0});
+ db.prepare("DELETE FROM members WHERE id LIKE 'expiry-%'").run();
  const demote=(headers,id,name,email)=>api.POST(new Request('https://gym.test/api/gym',{method:'POST',
   headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({action:'member',id,name,email,role:'user',status:'active'})}));
  let commits=0,release;
@@ -640,5 +760,5 @@ try{
   {previous_role:'admin',new_role:'user'});
  await request(admin,{action:'member',id:a.member.id,name:'Admin',email:admin.email,role:'user',status:'active'},400);
  await request(admin,{action:'exercise',name:'Origine esterna',muscle:'Core'},403,'',{Origin:'https://attacker.test'});
- console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi di abbonamento','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti e correggibili','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));
+ console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi e scadenze di abbonamento','scadenze certificati','filtri iscritti','badge univoci','blocco manuale WebApp','blocco cumulativo per scadenze','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti e correggibili','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));
 }finally{db.close();await rm(compiled,{force:true});}

@@ -3,12 +3,15 @@ import { createRemoteJWKSet, jwtVerify } from 'jose';
 import { database, first } from './gym-db';
 
 export class AuthError extends Error {
-  constructor(public status: number, message: string) { super(message); }
+  constructor(public status: number, message: string, public code?: string, public memberId?: string) { super(message); }
+}
+export function appAccessBlockedError(memberId?: string) {
+  return new AuthError(403, 'L’accesso alla WebApp è bloccato. Contatta la palestra.', 'app_access_blocked', memberId);
 }
 export type GymIdentity = {
-  provider: 'chatgpt' | 'google' | 'password'; authId: string; email: string; name: string; memberId?: string; authenticatedAt?: string;
+  provider: 'chatgpt' | 'google' | 'password'; authId: string; email: string; name: string; memberId?: string; authenticatedAt?: string; appAccessBlocked?: true;
 };
-type AuthMember = { id: string; auth_id: string | null; google_subject: string | null; email: string; name: string; status: string };
+type AuthMember = { id: string; auth_id: string | null; google_subject: string | null; email: string; name: string; status: string; app_access_blocked: number };
 export const GOOGLE_SESSION_COOKIE = '__Host-iron-google';
 export const GOOGLE_STATE_COOKIE = '__Host-iron-google-state';
 export const SESSION_SECONDS = 7 * 24 * 60 * 60;
@@ -55,23 +58,36 @@ export function requireSameOrigin(req: Request): void {
     throw new AuthError(403, 'Origine della richiesta non consentita.');
   }
 }
-export async function gymIdentity(headers: Headers): Promise<GymIdentity | null> {
+export async function gymIdentity(headers: Headers, { includeBlocked = false } = {}): Promise<GymIdentity | null> {
   const token = cookieValue(headers, GOOGLE_SESSION_COOKIE);
   // A Google session takes precedence. Never silently change to a different ChatGPT account.
   if (token !== undefined) {
     if (!validSecret(token)) return null;
-    const member = await first<AuthMember & {provider:string;created_at:string}>(database(), `SELECT m.id,m.email,m.name,m.google_subject,m.status,s.provider,s.created_at FROM google_sessions s
+    const member = await first<AuthMember & {provider:string;created_at:string}>(database(), `SELECT m.id,m.email,m.name,m.google_subject,m.status,m.app_access_blocked,s.provider,s.created_at FROM google_sessions s
       JOIN members m ON m.id=s.member_id WHERE s.token_hash=? AND s.expires_at>?`, await hash(token), seconds());
     if (!member || member.status !== 'active') return null;
-    if(member.provider==='password')return {provider:'password',authId:member.id,memberId:member.id,email:member.email,name:member.name,authenticatedAt:member.created_at};
-    if(member.provider!=='google'||!member.google_subject||!googleClientId())return null;
-    return { provider: 'google', authId: member.google_subject, memberId: member.id, email: member.email, name: member.name,authenticatedAt:member.created_at };
+    const authId = member.provider === 'password' ? member.id :
+      member.provider === 'google' && googleClientId() ? member.google_subject : null;
+    if (!authId || (member.app_access_blocked && !includeBlocked)) return null;
+    return {
+      provider: member.provider === 'password' ? 'password' : 'google', authId, memberId: member.id,
+      email: member.email, name: member.name, authenticatedAt: member.created_at,
+      ...(member.app_access_blocked ? { appAccessBlocked: true } : {}),
+    };
   }
-  return nativeIdentity(headers);
+  const native = nativeIdentity(headers);
+  if (!native) return null;
+  const db = database();
+  const columns = 'SELECT id,app_access_blocked FROM members';
+  const membership = await first<AuthMember>(db, columns + ' WHERE auth_id=?', native.authId)
+    ?? await first<AuthMember>(db, columns + ' WHERE email=? AND auth_id IS NULL', native.email);
+  if (!membership?.app_access_blocked) return native;
+  return includeBlocked ? { ...native, memberId: membership.id, appAccessBlocked: true } : null;
 }
 export async function requireGymIdentity(headers: Headers): Promise<GymIdentity> {
-  const user = await gymIdentity(headers);
+  const user = await gymIdentity(headers, { includeBlocked: true });
   if (!user) throw new AuthError(401, 'Accedi per continuare. Se la sessione è scaduta, effettua di nuovo il login.');
+  if (user.appAccessBlocked) throw appAccessBlockedError(user.memberId);
   return user;
 }
 export async function googleChallenge(headers: Headers): Promise<{ clientId: string; nonce: string }> {
@@ -123,6 +139,7 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
     member = await first<AuthMember>(db, 'SELECT * FROM members WHERE email=?', email);
     if (!member) throw new AuthError(403, 'La tua email non è ancora abilitata. Chiedi alla palestra di aggiungerti agli iscritti.');
     if (member.status !== 'active') throw new AuthError(403, 'Il tuo accesso è sospeso. Contatta la palestra.');
+    if (member.app_access_blocked) throw appAccessBlockedError();
     if (member.google_subject) throw new AuthError(409, 'Un altro account Google è già collegato a questo iscritto.');
     const native = nativeIdentity(headers);
     const passwordUser = await gymIdentity(headers);
@@ -132,16 +149,17 @@ export async function googleSignIn(headers: Headers, credential: string, nonce: 
     if (!googleControlsEmail && !sameNativeAccount) {
       throw new AuthError(403, 'Per collegare questa email, accedi prima con la tua password o con ChatGPT usando la stessa email, poi scegli Collega Google.');
     }
-    const linked = await db.prepare('UPDATE members SET google_subject=? WHERE id=? AND email=? AND google_subject IS NULL AND status=?').bind(payload.sub, member.id, email, 'active').run();
+    const linked = await db.prepare("UPDATE members SET google_subject=? WHERE id=? AND email=? AND google_subject IS NULL AND status='active' AND app_access_blocked=0").bind(payload.sub, member.id, email).run();
     if (!linked.meta.changes) throw new AuthError(409, 'L’account è stato aggiornato. Riprova ad accedere.');
   }
   if (member.status !== 'active') throw new AuthError(403, 'Il tuo accesso è sospeso. Contatta la palestra.');
+  if (member.app_access_blocked) throw appAccessBlockedError();
   const token = secret(), tokenHash = await hash(token);
   const previous = cookieValue(headers, GOOGLE_SESSION_COOKIE);
   const statements = [
     db.prepare('DELETE FROM google_sessions WHERE expires_at<=?').bind(seconds()),
     db.prepare(`INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at)
-      SELECT ?,id,?,? FROM members WHERE id=? AND google_subject=? AND status='active'`)
+      SELECT ?,id,?,? FROM members WHERE id=? AND google_subject=? AND status='active' AND app_access_blocked=0`)
       .bind(tokenHash, seconds() + SESSION_SECONDS, new Date().toISOString(), member.id, payload.sub),
   ];
   if (googleControlsEmail) {

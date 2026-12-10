@@ -5,7 +5,7 @@ import {CARDIO_EXERCISES} from '@/lib/gym-types';
 import type { Annotation,Member,Exercise,Machine,MachineField,MachineSettings } from '@/lib/gym-types';
 import {ensureMachineCatalog,machineFromRow,type MachineRow} from '@/lib/gym-machine-catalog';
 import {defaultMachineFields,machineTemplateKey,mergeMachineSettings,personalMachineFieldLimit,validFieldValue} from '@/lib/machine-settings';
-import {AuthError,requireGymIdentity,requireSameOrigin,type GymIdentity} from '@/lib/gym-auth';
+import {appAccessBlockedError,AuthError,requireGymIdentity,requireSameOrigin,type GymIdentity} from '@/lib/gym-auth';
 import {readLimitedJson} from '@/lib/auth-request';
 import {saveGymOperation} from '@/lib/gym-operation';
 import {workoutLapEntryId,workoutSeriesEntryId,workoutTimeNameLimit} from '@/lib/workout-session';
@@ -13,10 +13,19 @@ import {workoutVariantSourceTitle} from '@/lib/workout-variant-title';
 import {bestExerciseEntry,entriesForMember,exerciseChartSeries,legacyAnnotationMatchesEntry,newestEntryOrder,parseHistoryFilter,readHistoryPage,recentHistorySize,summarizeHistory,variantLoadHistory} from '@/lib/gym-history';
 import {confirmMemberAccessChange} from '@/lib/password-access';
 import {readAdminDashboard,readAdminList,readLegacyAdminLists} from '@/lib/gym-admin-lists';
+import {isMemberExpiryDate,romeDate} from '@/lib/member-expiry';
 export const dynamic='force-dynamic';
 class Problem extends Error{constructor(public status:number,message:string){super(message);}}
 const now=()=>new Date().toISOString(),id=()=>crypto.randomUUID();
 const clean=z.string().trim(),text=clean.max(3000),weight=z.number().finite().min(0).max(2000);
+const memberExpiry=clean.refine(isMemberExpiryDate,'Indica una data valida.').nullable().optional();
+const activeAdmin=`EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active' AND a.app_access_blocked=0)`;
+const memberAccessAuditFields='(id,actor_member_id,subject_member_id,previous_role,new_role,previous_status,new_status,previous_app_access_blocked,new_app_access_blocked,created_at)';
+const expiredMemberScope=`role='user' AND app_access_blocked=0 AND (
+ (subscription_expires_on<? AND subscription_expires_on>='0001-01-01' AND date(subscription_expires_on,'+0 days')=subscription_expires_on) OR
+ (medical_certificate_expires_on<? AND medical_certificate_expires_on>='0001-01-01' AND date(medical_certificate_expires_on,'+0 days')=medical_certificate_expires_on)
+)`;
+const expiredMemberCount=`SELECT COUNT(*) FROM members WHERE ${expiredMemberScope}`;
 const entryWeight=z.object({weight,reps:z.number().int().min(1).max(1000),sets:z.number().int().min(1).max(100),note:text});
 const entryCardio=z.object({
  duration:z.number().positive().max(86400),
@@ -34,7 +43,7 @@ const entryEdit=z.discriminatedUnion('kind',[
 const annotationRevision=clean.min(1).max(100).nullable().optional();
 const annotationMatches=`(SELECT COALESCE(a.revision,a.updated_at) FROM annotations a
  WHERE a.member_id=m.id AND a.item_id=i.id) IS ?`;
-const publicMemberFields='id,name,email,role,status,created_at,subscription_type';
+const publicMemberFields='id,name,email,role,status,created_at,subscription_type,subscription_expires_on,medical_certificate_expires_on,app_access_blocked';
 const currentMemberFields=publicMemberFields+', EXISTS(SELECT 1 FROM member_profile_photos WHERE member_id=members.id) AS has_profile_photo';
 const machineField=z.object({id:clean.min(1).max(100),label:clean.min(1).max(60),type:z.enum(['text','number','boolean']),value:clean.max(200).default('')});
 const machineState='id=? AND exercise_id IS ? AND name=? AND muscle=? AND description=? AND status=? AND settings_json=?';
@@ -47,7 +56,8 @@ function checkFields(fields:MachineField[]){
 }
 const reply=(data:unknown,status=200)=>Response.json(data,{status,headers:{'Cache-Control':'no-store','X-Content-Type-Options':'nosniff'}});
 function failure(e:unknown,syncing=false){
- if(e instanceof Problem||e instanceof AuthError)return reply({error:e.message},e.status);
+ if(e instanceof AuthError)return reply({error:e.message,code:e.code,memberId:e.memberId},e.status);
+ if(e instanceof Problem)return reply({error:e.message},e.status);
  if(e instanceof z.ZodError)return reply({error:'Controlla i campi: '+e.issues[0]?.message},400);
  if(e instanceof SyntaxError)return reply({error:'Richiesta non valida.'},400);
  console.error({event:syncing?'iron.sync.request_failed':'iron.gym.request_failed'});
@@ -56,9 +66,15 @@ function failure(e:unknown,syncing=false){
 async function current(db:D1Database,who:GymIdentity):Promise<Member>{
  let m=who.provider==='password'?await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE id=?',who.memberId!):who.provider==='google'?await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE id=? AND google_subject=?',who.memberId!,who.authId):await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE auth_id=?',who.authId);
  if(!m&&who.provider==='chatgpt'){const invited=await first<Member&{auth_id:string|null}>(db,'SELECT * FROM members WHERE email=?',who.email);
-  if(invited&&!invited.auth_id&&invited.status==='active'){await db.prepare('UPDATE members SET auth_id=? WHERE id=? AND auth_id IS NULL').bind(who.authId,invited.id).run();m=await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE auth_id=?',who.authId);}}
+  if(invited&&!invited.auth_id&&invited.status==='active'){
+   if(invited.app_access_blocked)throw appAccessBlockedError(invited.id);
+   await db.prepare("UPDATE members SET auth_id=? WHERE id=? AND auth_id IS NULL AND status='active' AND app_access_blocked=0").bind(who.authId,invited.id).run();
+   m=await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE auth_id=?',who.authId);
+  }}
  if(!m)throw new Problem(403,'La tua email non è ancora abilitata. Chiedi alla palestra di aggiungerti agli iscritti.');
- if(m.status!=='active')throw new Problem(403,'Il tuo accesso è sospeso. Contatta la palestra.');return m;
+ if(m.status!=='active')throw new Problem(403,'Il tuo accesso è sospeso. Contatta la palestra.');
+ if(m.app_access_blocked)throw appAccessBlockedError(m.id);
+ return m;
 }
 const admin=(m:Member)=>{if(m.role!=='admin')throw new Problem(403,'Questa operazione è riservata all’amministratore.');};
 async function permittedWorkout(db:D1Database,m:Member,wid:string,edit=false){
@@ -73,6 +89,13 @@ export async function GET(req:Request){try{
  const base={initialized,identity:{name:who.name,email:who.email},members:[],exercises:[],workouts:[],items:[],annotations:[],entries:[],adminWorkouts:[],machines:[],machineSettings:[]};
  if(!initialized)return reply(base);
  const m=await current(db,who),params=new URL(req.url).searchParams,selected=params.get('member')||m.id;
+ if(params.get('access')==='1')return reply({memberId:m.id,subscriptionExpiresOn:m.subscription_expires_on??null});
+ if(params.get('expiredBlock')==='1'){
+  admin(m);
+  const today=romeDate();
+  const eligible=await first<{count:number}>(db,`SELECT (${expiredMemberCount}) AS count`,today,today);
+  return reply({count:eligible?.count??0});
+ }
  if(params.has('adminList')){admin(m);return reply(await readAdminList(db,params));}
  const ownData=selected===m.id;
  if(!ownData)admin(m);
@@ -134,6 +157,32 @@ export async function POST(req:Request){
   await db.batch(statements);await ensureMachineCatalog(db);return reply({ok:true,id:mid},201);
  }
  const m=await current(db,who);
+ if(action==='block-expired-members'){
+  admin(m);
+  const {currentPassword,expectedCount}=z.object({
+   currentPassword:z.string().max(128).default(''),expectedCount:z.int().positive(),
+  }).parse(body);
+  await confirmMemberAccessChange(req,who,currentPassword);
+  const today=romeDate();
+  const scope=`${expiredMemberScope} AND ${activeAdmin} AND (${expiredMemberCount})=?`;
+  const conditions=[today,today,m.id,today,today,expectedCount];
+  // Both writes in the transaction check the reviewed count and the actor's current access.
+  const [authority,,updated]=await db.batch([
+   db.prepare(`SELECT ${activeAdmin} AS allowed,(${expiredMemberCount}) AS count`).bind(m.id,today,today),
+   db.prepare(`INSERT INTO member_access_audit ${memberAccessAuditFields}
+    SELECT ?||':'||id,?,id,role,role,status,status,app_access_blocked,1,?
+    FROM members WHERE ${scope}`).bind(id(),m.id,now(),...conditions),
+   db.prepare(`UPDATE members SET app_access_blocked=1 WHERE ${scope}`).bind(...conditions),
+  ]);
+  const gate=authority.results[0] as {allowed:number;count:number}|undefined;
+  if(!gate?.allowed){
+   throw new Problem(409,'I permessi dell’amministratore sono cambiati. Ricarica prima di riprovare.');
+  }
+  if(gate.count!==expectedCount){
+   throw new Problem(409,'Il numero degli atleti da bloccare è cambiato. Controlla il nuovo totale prima di riprovare.');
+  }
+  return reply({ok:true,count:updated.meta.changes});
+ }
  const offlineAction=action==='workout'||action==='entry'||action==='rename-time';
  syncing=offlineAction&&body.operationId!==undefined&&body.interactiveSave!==true;
  if(offlineAction&&body.operationId!==undefined&&body.expectedMemberId===undefined)throw new Problem(400,'Per sincronizzare occorre identificare l’iscritto attivo.');
@@ -145,28 +194,47 @@ export async function POST(req:Request){
    id:clean.optional(),name:clean.min(2).max(100),email:clean.email().max(200),
    role:z.enum(['admin','user']),status:z.enum(['active','suspended']),
    subscription_type:clean.max(80,'Il tipo di abbonamento può contenere al massimo 80 caratteri.').nullable().optional(),
+   subscription_expires_on:memberExpiry,medical_certificate_expires_on:memberExpiry,
+   badge_code:clean.max(64).refine(value=>!/\p{Cc}/u.test(value),'Il codice badge contiene caratteri non validi.').nullable().optional(),
+   badge_active:z.boolean().optional(),app_access_blocked:z.boolean().optional(),
    currentPassword:z.string().max(128).default(''),
   }).parse(body);
   const memberId=p.id||id();
-  const subscriptionType=p.subscription_type||null;
-  const activeAdmin=`EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active')`;
+  const profileFields={
+   subscription_type:p.subscription_type===''?null:p.subscription_type,
+   badge_code:p.badge_code===''?null:p.badge_code,
+   badge_active:p.badge_active===undefined?undefined:Number(p.badge_active),
+   subscription_expires_on:p.subscription_expires_on,
+   medical_certificate_expires_on:p.medical_certificate_expires_on,
+  };
+  const changedFields=Object.entries(profileFields).filter(([,value])=>value!==undefined);
+  const availableBadge=`NOT EXISTS (SELECT 1 FROM members b WHERE b.badge_code=? COLLATE NOCASE AND b.id<>?)`;
+  const badgeArgs=[profileFields.badge_code??null,memberId];
+  if(profileFields.badge_code&&await first(db,'SELECT id FROM members WHERE badge_code=? COLLATE NOCASE AND id<>?',...badgeArgs)){
+   throw new Problem(409,'Questo badge è già assegnato a un altro iscritto.');
+  }
+  const email=p.email.toLowerCase();
   const auditAt=now();
-  const auditFields='(id,actor_member_id,subject_member_id,previous_role,new_role,previous_status,new_status,created_at)';
   if(p.id){const t=await first<Member&{auth_id:string|null;google_subject:string|null}>(db,'SELECT * FROM members WHERE id=?',p.id);if(!t)throw new Problem(404,'Iscritto non trovato.');
-   if((t.auth_id||t.google_subject||await first(db,'SELECT member_id FROM member_credentials WHERE member_id=?',t.id))&&p.email.toLowerCase()!==t.email)throw new Problem(400,'L’email di un account già attivato non può essere cambiata.');
-   if(p.id===m.id&&(p.role!=='admin'||p.status!=='active'))throw new Problem(400,'Mantieni attivo il tuo account amministratore.');
-   if(await first(db,'SELECT id FROM members WHERE email=? AND id<>?',p.email.toLowerCase(),p.id))throw new Problem(409,'Questa email è già presente tra gli iscritti.');
-   const email=p.email.toLowerCase();
-   const accessChanged=p.role!==t.role||p.status!==t.status;
+   const previousBlock=t.app_access_blocked??0;
+   const blocked=p.app_access_blocked===undefined?previousBlock:Number(p.app_access_blocked);
+   if((t.auth_id||t.google_subject||await first(db,'SELECT member_id FROM member_credentials WHERE member_id=?',t.id))&&email!==t.email)throw new Problem(400,'L’email di un account già attivato non può essere cambiata.');
+   if(p.id===m.id&&(p.role!=='admin'||p.status!=='active'||blocked))throw new Problem(400,'Mantieni attivo il tuo account amministratore.');
+   if(await first(db,'SELECT id FROM members WHERE email=? AND id<>?',email,p.id))throw new Problem(409,'Questa email è già presente tra gli iscritti.');
+   const accessChanged=p.role!==t.role||p.status!==t.status||blocked!==previousBlock;
    if(accessChanged)await confirmMemberAccessChange(req,who,p.currentPassword);
-   const removesActiveAdmin=t.role==='admin'&&t.status==='active'&&(p.role!=='admin'||p.status!=='active');
+   const removesActiveAdmin=t.role==='admin'&&t.status==='active'&&!previousBlock&&(p.role!=='admin'||p.status!=='active'||blocked);
    // Every statement checks the same pre-update account state inside the D1 transaction.
-   const editable=`id=? AND email=? AND role=? AND status=?
+   const editable=`id=? AND email=? AND role=? AND status=? AND app_access_blocked=?
+    AND subscription_type IS ? AND badge_code IS ? AND badge_active=?
+    AND subscription_expires_on IS ? AND medical_certificate_expires_on IS ?
     AND (${activeAdmin})
-    AND (?=0 OR EXISTS (SELECT 1 FROM members other WHERE other.id<>members.id AND other.role='admin' AND other.status='active'))
+    AND (?=0 OR EXISTS (SELECT 1 FROM members other WHERE other.id<>members.id AND other.role='admin' AND other.status='active' AND other.app_access_blocked=0))
+    AND ${availableBadge}
     AND (email=? OR (auth_id IS NULL AND google_subject IS NULL
      AND NOT EXISTS (SELECT 1 FROM member_credentials WHERE member_id=members.id)))`;
-   const params=[p.id,t.email,t.role,t.status,m.id,Number(removesActiveAdmin),email];
+   const params=[p.id,t.email,t.role,t.status,previousBlock,t.subscription_type??null,t.badge_code??null,t.badge_active??1,
+    t.subscription_expires_on??null,t.medical_certificate_expires_on??null,m.id,Number(removesActiveAdmin),...badgeArgs,email];
    const eligibleMember=`SELECT id FROM members WHERE ${editable}`;
    const updates:D1PreparedStatement[]=[];
    if(email!==t.email||p.status==='suspended'){
@@ -174,24 +242,28 @@ export async function POST(req:Request){
     updates.push(db.prepare(`UPDATE member_invitations SET revoked_at=? WHERE member_id IN (${eligibleMember}) AND accepted_at IS NULL AND revoked_at IS NULL`).bind(now(),...params));
    }
    if(p.status==='suspended')updates.push(db.prepare(`DELETE FROM google_sessions WHERE member_id IN (${eligibleMember})`).bind(...params));
-   if(accessChanged)updates.push(db.prepare(`INSERT INTO member_access_audit ${auditFields}
-     SELECT ?,?,id,role,?,status,?,? FROM members WHERE ${editable}`)
-    .bind(id(),m.id,p.role,p.status,auditAt,...params));
-   updates.push(db.prepare(`UPDATE members SET name=?,email=?,role=?,status=?,
-     subscription_type=CASE WHEN ?=1 THEN ? ELSE subscription_type END WHERE ${editable}`)
-    .bind(p.name,email,p.role,p.status,p.subscription_type===undefined?0:1,subscriptionType,...params));
+   if(accessChanged)updates.push(db.prepare(`INSERT INTO member_access_audit ${memberAccessAuditFields}
+     SELECT ?,?,id,role,?,status,?,app_access_blocked,?,? FROM members WHERE ${editable}`)
+    .bind(id(),m.id,p.role,p.status,blocked,auditAt,...params));
+   const assignments=['name=?','email=?','role=?','status=?','app_access_blocked=?',
+    ...changedFields.map(([column])=>column+'=?')].join(',');
+   updates.push(db.prepare(`UPDATE members SET ${assignments} WHERE ${editable}`)
+    .bind(p.name,email,p.role,p.status,blocked,...changedFields.map(([,value])=>value),...params));
    const result=await db.batch(updates);
    if(!result[result.length-1].meta.changes)throw new Problem(409,'L’iscritto è stato aggiornato. Ricarica il profilo prima di riprovare.');
   }else{
-   const email=p.email.toLowerCase();
    if(await first(db,'SELECT id FROM members WHERE email=?',email))throw new Problem(409,'Questa email è già presente tra gli iscritti.');
-   const accessChanged=p.role!=='user'||p.status!=='active';
+   const blocked=Number(p.app_access_blocked??false);
+   const accessChanged=p.role!=='user'||p.status!=='active'||blocked===1;
    if(accessChanged)await confirmMemberAccessChange(req,who,p.currentPassword);
-   const updates=[db.prepare(`INSERT INTO members (id,name,email,role,status,created_at,subscription_type)
-     SELECT ?,?,?,?,?,?,? WHERE ${activeAdmin}`)
-    .bind(memberId,p.name,email,p.role,p.status,auditAt,subscriptionType,m.id)];
-   if(accessChanged)updates.push(db.prepare(`INSERT INTO member_access_audit ${auditFields}
-     SELECT ?,?,id,NULL,role,NULL,status,? FROM members WHERE id=?`).bind(id(),m.id,auditAt,memberId));
+   const updates=[db.prepare(`INSERT INTO members (id,name,email,role,status,created_at,subscription_type,
+     badge_code,badge_active,subscription_expires_on,medical_certificate_expires_on,app_access_blocked)
+     SELECT ?,?,?,?,?,?,?,?,?,?,?,? WHERE ${activeAdmin} AND ${availableBadge}`)
+    .bind(memberId,p.name,email,p.role,p.status,auditAt,profileFields.subscription_type??null,profileFields.badge_code??null,
+     profileFields.badge_active??1,profileFields.subscription_expires_on??null,profileFields.medical_certificate_expires_on??null,
+     blocked,m.id,...badgeArgs)];
+   if(accessChanged)updates.push(db.prepare(`INSERT INTO member_access_audit ${memberAccessAuditFields}
+     SELECT ?,?,id,NULL,role,NULL,status,NULL,app_access_blocked,? FROM members WHERE id=?`).bind(id(),m.id,auditAt,memberId));
    const [created]=await db.batch(updates);
    if(!created.meta.changes)throw new Problem(409,'I permessi dell’amministratore sono cambiati. Ricarica prima di riprovare.');
   }
@@ -347,7 +419,7 @@ export async function POST(req:Request){
       CASE WHEN ? THEN printf('Variante %d - %s',ordinal.number,?) ELSE ? END,
       ?,0,0,1,?,?,?,source.id,ordinal.number
     FROM workouts source
-    JOIN members athlete ON athlete.id=source.member_id AND athlete.status='active'
+    JOIN members athlete ON athlete.id=source.member_id AND athlete.status='active' AND athlete.app_access_blocked=0
     JOIN (SELECT COALESCE(MAX(variant_number),0)+1 AS number FROM workouts WHERE variant_of_workout_id=?) ordinal
     WHERE source.id=? AND source.member_id=? AND source.official=1 AND source.archived=0
     ON CONFLICT(id) DO NOTHING
@@ -384,7 +456,7 @@ export async function POST(req:Request){
    INSERT INTO annotations AS a (member_id,item_id,weight,note,updated_at,revision,source_entry_id,weight_updated_at)
    SELECT m.id,i.id,?,?,?,?,NULL,?
    FROM workout_items i JOIN workouts w ON w.id=i.workout_id JOIN members m ON m.id=w.member_id
-   WHERE m.id=? AND m.status='active' AND w.id=? AND w.version=? AND w.archived=0
+   WHERE m.id=? AND m.status='active' AND m.app_access_blocked=0 AND w.id=? AND w.version=? AND w.archived=0
     AND i.id=? AND i.exercise_id=? AND ${annotationMatches}
    ON CONFLICT(member_id,item_id) DO UPDATE SET weight=excluded.weight,note=excluded.note,
     updated_at=excluded.updated_at,revision=excluded.revision,
@@ -420,7 +492,7 @@ export async function POST(req:Request){
       SELECT ?,w.member_id,i.exercise_id,w.id,0,1,1,?,?,?,'timed_set',?,i.id,?
       FROM workout_items i JOIN workouts w ON w.id=i.workout_id
       JOIN members m ON m.id=w.member_id JOIN exercises e ON e.id=i.exercise_id
-      WHERE w.id=? AND w.member_id=? AND w.archived=0 AND m.status='active'
+      WHERE w.id=? AND w.member_id=? AND w.archived=0 AND m.status='active' AND m.app_access_blocked=0
         AND i.id=? AND i.exercise_id=? AND i.sets>=? AND (e.owner_id IS NULL OR e.owner_id=m.id)
     `).bind(entryId,p.note,p.date,now(),p.duration!,p.seriesNumber,p.workoutId,m.id,p.itemId,p.exerciseId,p.seriesNumber);
     return commit([insert],{ok:true,id:entryId},201,{entryId});
@@ -438,7 +510,7 @@ export async function POST(req:Request){
     INSERT INTO entries (id,member_id,exercise_id,workout_id,weight,reps,sets,note,performed_at,created_at,kind,duration,distance,speed,workout_item_id,series_number)
     SELECT ?,m.id,e.id,?,?,?,?,?,?,?,?,?,?,?,?,?
     FROM members m JOIN exercises e ON e.id=? AND (e.owner_id IS NULL OR e.owner_id=m.id)
-    WHERE m.id=? AND m.status='active' AND (? IS NULL OR EXISTS (
+    WHERE m.id=? AND m.status='active' AND m.app_access_blocked=0 AND (? IS NULL OR EXISTS (
      SELECT 1 FROM workouts w JOIN workout_items i ON i.workout_id=w.id
      WHERE w.id=? AND w.member_id=m.id AND w.archived=0 AND w.version=? AND i.exercise_id=e.id AND (? IS NULL OR i.id=?) AND i.sets>=?
     ))
@@ -473,7 +545,7 @@ export async function POST(req:Request){
  if(action==='edit-entry'){
   const p=entryEdit.parse(body);
   const editable=`e.id=? AND e.member_id=? AND e.kind=? AND EXISTS (
-    SELECT 1 FROM members m WHERE m.id=e.member_id AND m.status='active'
+    SELECT 1 FROM members m WHERE m.id=e.member_id AND m.status='active' AND m.app_access_blocked=0
   )`;
   const criteria=[p.id,m.id,p.kind];
   const isWeight=p.kind==='weight';

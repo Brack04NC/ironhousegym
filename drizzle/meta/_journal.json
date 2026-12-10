@@ -148,6 +148,13 @@
       "when": 1796467004466,
       "tag": "0020_verified_recovery_email",
       "breakpoints": true
+    },
+    {
+      "idx": 21,
+      "version": "6",
+      "when": 1796915430435,
+      "tag": "0021_member_lifecycle",
+      "breakpoints": true
     }
   ]
 }

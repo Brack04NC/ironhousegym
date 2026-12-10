@@ -1,6 +1,7 @@
 import handler from 'vinext/server/fetch-handler';
 import { googleClientId } from '../../lib/gym-auth';
 import { dispatchReminders, removeInactivePushSubscriptions } from '../../lib/push-reminders';
+import { dispatchMembershipExpiryEmails } from '../../lib/membership-expiry-email';
 import { pendingInviteRequestCutoff, removeExpiredInviteRequests } from '../../lib/workout-invite-requests';
 import { schemaProbe } from './schema-readiness';
 import {baselinePolicy, collectCspReports, cspReportPath, documentPolicy} from './content-security-policy';
@@ -20,8 +21,10 @@ const worker = {
       removeExpiredInviteRequests(env.DB, pendingInviteRequestCutoff(Date.now(), env.INVITE_REQUEST_RETENTION_DAYS ?? '')),
       removeInactivePushSubscriptions(env.DB),
     ]);
-    const results = await Promise.allSettled([maintenance, dispatchReminders(env, controller.scheduledTime)]);
-    const tasks = ['maintenance', 'reminders'];
+    const results = await Promise.allSettled([
+      maintenance, dispatchReminders(env, controller.scheduledTime), dispatchMembershipExpiryEmails(env, controller.scheduledTime),
+    ]);
+    const tasks = ['maintenance', 'reminders', 'membership-email'];
     results.forEach((result, index) => {
       if (result.status === 'rejected') console.error({event:'iron.cron.failed',task:tasks[index]});
     });

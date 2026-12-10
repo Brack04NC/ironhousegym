@@ -130,6 +130,16 @@ try{
  const change=db.prepare('SELECT actor_member_id,subject_member_id,previous_role,new_role,previous_status,new_status FROM member_access_audit').get();
  equal({...change},{actor_member_id:'owner',subject_member_id:'bob',previous_role:'user',new_role:'user',previous_status:'active',new_status:'suspended'},'audit records the committed transition');
  equal((await memberAccess({currentPassword:pw})).status,200,'reactivation also requires confirmation');
+ const aliceAccess={id:'alice',name:'alice',email:'alice@example.test'};
+ equal((await memberAccess({...aliceAccess,app_access_blocked:true})).status,403,'manual app block requires reauthentication');
+ equal((await memberAccess({...aliceAccess,app_access_blocked:true,currentPassword:pw})).status,200,'administrator blocks WebApp without suspending member');
+ equal((await login('alice.fit',pw,403)).data.code,'app_access_blocked','valid password cannot start a blocked session');
+ equal(await auth.gymIdentity(new Headers({Cookie:alice.session})),null,'blocked member is unavailable to other private services');
+ const blocked=await gym.GET(new Request(origin+'/api/gym?access=1',{headers:{Cookie:alice.session}}));
+ const blockedData=await blocked.json();
+ equal([blocked.status,blockedData.code,blockedData.memberId],[403,'app_access_blocked','alice'],'existing session identifies its blocked local account');
+ equal((await memberAccess({...aliceAccess,app_access_blocked:false,currentPassword:pw})).status,200,'administrator explicitly restores WebApp access');
+ equal((await auth.gymIdentity(new Headers({Cookie:alice.session}))).memberId,'alice','still-valid session can resume when unblocked');
  const csrf=await gym.POST(new Request(origin+'/api/gym',{method:'POST',headers:{'Content-Type':'application/json',Cookie:alice.session},body:JSON.stringify({action:'entry'})}));equal(csrf.status,403,'password gym actions require origin');
  resetLimits();await post({action:'save',username:'alice.new',password:pw2,currentPassword:'bad'},{Cookie:alice.session},401);
  const saved=await post({action:'save',username:'Alice.New',password:pw2,currentPassword:pw},{Cookie:alice.session});

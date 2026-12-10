@@ -222,6 +222,14 @@ try {
   await gymPost({ Cookie: linkedOwner.session }, { action: 'member', name: 'Google admin invite', email: 'invite@gmail.com', role: 'user', status: 'active' });
   await gymPost(ownerHeaders, { action: 'member', id: aliceId, name: 'Alice', email: 'changed@gmail.com', role: 'user', status: 'active' }, 400);
   const memberStatus = {action:'member',id:aliceId,name:'Alice',email:'alice@gmail.com',role:'user'};
+  await gymPost({Cookie:linkedOwner.session},{...memberStatus,status:'active',app_access_blocked:true});
+  const blockedLogin = await sign(await start(), {}, {}, 403);
+  equal(blockedLogin.session, undefined, 'Google sign-in never issues a blocked session');
+  equal(blockedLogin.result.code, 'app_access_blocked', 'Google reports WebApp restriction');
+  await gymGet(googleAliceHeaders, 403);
+  const blockedIdentity = await auth.gymIdentity(new Headers(googleAliceHeaders), {includeBlocked:true});
+  equal([blockedIdentity?.appAccessBlocked,blockedIdentity?.memberId],[true,aliceId],'SSR can identify blocked session safely');
+  await gymPost({Cookie:linkedOwner.session},{...memberStatus,status:'active',app_access_blocked:false});
   const aliceSignIn = await start();
   const batch = testEnv.DB.batch;
   testEnv.DB.batch = async statements => {

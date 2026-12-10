@@ -1,5 +1,7 @@
 """Browser regression for gym navigation and personal notes."""
+from datetime import datetime, timedelta
 from urllib.parse import urlsplit
+from zoneinfo import ZoneInfo
 
 from playwright.sync_api import expect
 
@@ -136,9 +138,52 @@ def check_admin_mobile(page):
     member.get_by_role("button", name="Modifica Secondo atleta").tap()
     editor = page.get_by_role("dialog", name="Modifica iscritto")
     editor.get_by_label("Tipo di abbonamento").fill("Mensile")
+    today = datetime.now(ZoneInfo("Europe/Rome")).date()
+    expired = (today - timedelta(days=1)).isoformat()
+    upcoming = (today + timedelta(days=7)).isoformat()
+    editor.get_by_label("Scadenza abbonamento", exact=True).fill(expired)
+    editor.get_by_label("Scadenza certificato medico", exact=True).fill(upcoming)
+    editor.get_by_label("Codice badge").fill("Badge-T00061")
+    expect(editor.get_by_role("checkbox", name="Badge attivo")).to_be_checked()
     editor.get_by_role("button", name="Salva iscritto").tap()
     expect(editor).not_to_be_visible()
     expect(member).to_contain_text("Mensile")
+    expect(member.locator('[data-tone="expired"]')).to_have_text("Scaduto")
+    expect(member.locator('[data-tone="soon"]')).to_have_text("In scadenza")
+    expect(member.locator(f'time[datetime="{expired}"]')).to_be_visible()
+    expect(member.locator(f'time[datetime="{upcoming}"]')).to_be_visible()
+    assert page.evaluate("document.documentElement.scrollWidth <= document.documentElement.clientWidth")
+
+    filters = page.get_by_role("region", name="Filtri iscritti")
+    filters.get_by_label("Scadenza abbonamento", exact=True).select_option("expired")
+    filters.get_by_label("Scadenza certificato medico", exact=True).select_option("soon")
+    filters.get_by_label("Stato badge", exact=True).select_option("active")
+    filters.get_by_label("Ruolo iscritto", exact=True).select_option("user")
+    expect(member).to_be_visible()
+    filters.get_by_label("Blocco WebApp", exact=True).select_option("blocked")
+    expect(page.get_by_text("Nessun iscritto trovato", exact=True)).to_be_visible()
+    filters.get_by_role("button", name="Azzera filtri", exact=True).click()
+    search = page.get_by_label("Cerca un iscritto", exact=True)
+    search.fill("badge-t00061")
+    expect(page.get_by_role("status").filter(has_text="1 iscritto")).to_be_visible()
+    expect(member).to_be_visible()
+    search.fill("")
+
+    member.get_by_role("button", name="Modifica Secondo atleta").tap()
+    expect(editor.get_by_label("Scadenza abbonamento", exact=True)).to_have_value(expired)
+    expect(editor.get_by_label("Scadenza certificato medico", exact=True)).to_have_value(upcoming)
+    expect(editor.get_by_label("Codice badge")).to_have_value("Badge-T00061")
+    block = editor.get_by_role("checkbox", name="Blocca accesso alla WebApp")
+    expect(block).not_to_be_checked()
+    block.check()
+    expect(editor.get_by_label("La tua password attuale", exact=True)).to_be_visible()
+    block.uncheck()
+    editor.get_by_label("Scadenza abbonamento", exact=True).fill("")
+    editor.get_by_label("Scadenza certificato medico", exact=True).fill("")
+    editor.get_by_label("Codice badge").fill("")
+    editor.get_by_role("button", name="Salva iscritto").tap()
+    expect(editor).not_to_be_visible()
+    expect(member).to_contain_text("Senza badge")
 
     member.get_by_role("button", name="Apri profilo").tap()
     page.get_by_role("button", name="Assegna scheda ufficiale").tap()

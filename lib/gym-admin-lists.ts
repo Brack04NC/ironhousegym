@@ -2,10 +2,12 @@ import {z} from 'zod';
 import {first, rows} from './gym-db';
 import type {AdminList, AdminSummary, Member, Workout, WorkoutRecipient} from './gym-types';
 import {memberInvitationStatus} from './member-invitation-sql';
+import {addCalendarDays,MEMBER_EXPIRY_SOON_DAYS,romeDate} from './member-expiry';
 
 const pageSize = 40;
 const memberFields = 'm.id,m.name,m.email,m.role,m.status,m.created_at,m.subscription_type';
-const memberRows = `SELECT ${memberFields},
+const memberLifecycleFields = 'm.badge_code,m.badge_active,m.app_access_blocked,m.subscription_expires_on,m.medical_certificate_expires_on';
+const memberRows = `SELECT ${memberFields},${memberLifecycleFields},
   (SELECT COUNT(*) FROM workouts w WHERE w.member_id=m.id AND w.official=1 AND w.archived=0) workout_count,
   (SELECT COUNT(*) FROM entries e WHERE e.member_id=m.id) entry_count,
   (SELECT MAX(performed_at) FROM entries e WHERE e.member_id=m.id) last_entry,
@@ -54,9 +56,20 @@ function searchField(field: string) {
   return Array.from('ÀÈÉÌÒÓÙÍÚ').reduce((sql, upper) =>
     `replace(${sql},'${upper}','${upper.toLowerCase()}')`, 'lower('+field+')');
 }
-const matchingMember = ['m.name','m.email',"coalesce(m.subscription_type,'')"]
+const matchingMember = ['m.name','m.email',"coalesce(m.subscription_type,'')","coalesce(m.badge_code,'')"]
   .map(field=>`instr(${searchField(field)},?)>0`).join(' OR ');
 const matchingOfficial = `instr(${searchField("w.title || ' ' || m.name")},?)>0`;
+const expiryFilter = z.enum(['all','expired','soon','valid','missing']).default('all');
+
+function expiryScope(column: string, filter: z.infer<typeof expiryFilter>, today: string, soonUntil: string) {
+  switch (filter) {
+    case 'expired': return { clause: `${column} < ?`, args: [today] };
+    case 'soon': return { clause: `${column} BETWEEN ? AND ?`, args: [today, soonUntil] };
+    case 'valid': return { clause: `${column} > ?`, args: [soonUntil] };
+    case 'missing': return { clause: `${column} IS NULL`, args: [] };
+    case 'all': return { clause: '', args: [] };
+  }
+}
 
 export async function readAdminList(db: D1Database, params: URLSearchParams) {
   const list = z.enum(['members','official','recipients']).parse(params.get('adminList'));
@@ -91,8 +104,26 @@ export async function readAdminList(db: D1Database, params: URLSearchParams) {
     return listPage(recipients,undefined,row=>row.name);
   }
   if(list==='members'){
-    const scope = query ? ` WHERE (${matchingMember})` : ' WHERE 1=1';
-    const args = query ? [needle,needle,needle] : [];
+    const filter = z.object({
+      subscriptionExpiry:expiryFilter,medicalExpiry:expiryFilter,
+      badge:z.enum(['all','active','inactive','missing']).default('all'),
+      appAccess:z.enum(['all','allowed','blocked']).default('all'),
+      role:z.enum(['all','user','admin']).default('all'),
+    }).parse({
+      subscriptionExpiry:params.get('subscriptionExpiry')??undefined,
+      medicalExpiry:params.get('medicalExpiry')??undefined,badge:params.get('badge')??undefined,
+      appAccess:params.get('appAccess')??undefined,role:params.get('role')??undefined,
+    });
+    const today=romeDate(),soonUntil=addCalendarDays(today,MEMBER_EXPIRY_SOON_DAYS);
+    const subscription=expiryScope('m.subscription_expires_on',filter.subscriptionExpiry,today,soonUntil);
+    const medical=expiryScope('m.medical_certificate_expires_on',filter.medicalExpiry,today,soonUntil);
+    const badgeClauses={all:'',active:'m.badge_code IS NOT NULL AND m.badge_active=1',
+      inactive:'m.badge_code IS NOT NULL AND m.badge_active=0',missing:'m.badge_code IS NULL'};
+    const clauses=[query?`(${matchingMember})`:'',subscription.clause,medical.clause,badgeClauses[filter.badge],
+      filter.appAccess==='all'?'':'m.app_access_blocked=?',filter.role==='all'?'':'m.role=?'].filter(Boolean);
+    const scope = ' WHERE '+(clauses.join(' AND ')||'1=1');
+    const args = [...(query?[needle,needle,needle,needle]:[]),...subscription.args,...medical.args,
+      ...(filter.appAccess==='all'?[]:[Number(filter.appAccess==='blocked')]),...(filter.role==='all'?[]:[filter.role])];
     const cursor = after ? ' AND (m.created_at,m.id)<(?,?)' : '';
     const [page,count] = await db.batch([
       db.prepare(memberRows+scope+cursor+memberOrder+' LIMIT ?').bind(...args,...(after?[after.time,after.id]:[]),limit),

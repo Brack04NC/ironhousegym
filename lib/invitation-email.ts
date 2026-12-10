@@ -1,10 +1,8 @@
 import {env} from 'cloudflare:workers';
+import {configuredGymEmail} from './gym-email';
 
 export function invitationEmailStatus(){
- const enabled=Reflect.get(env,'INVITE_EMAIL_ENABLED')==='true';
- const sender=Reflect.get(env,'INVITE_EMAIL_FROM');
- const binding=Reflect.get(env,'EMAIL') as SendEmail|undefined;
- const ready=enabled&&typeof sender==='string'&&/^[^@\s\r\n]+@[^@\s\r\n]+\.[^@\s\r\n]+$/.test(sender)&&typeof binding?.send==='function';
+ const ready=Reflect.get(env,'INVITE_EMAIL_ENABLED')==='true'&&!!configuredGymEmail(env);
  return {ready,description:ready?'Invio email automatico configurato. L’esito viene mostrato dopo la richiesta.':'Invio automatico non attivo. Per un primo invito puoi preparare l’email e inviarla dal tuo programma di posta.'};
 }
 const escapeHtml=(value:string)=>value.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
@@ -27,8 +25,8 @@ export async function deliverRecoveryEmailVerification(email:string,code:string)
  });
 }
 export async function deliverInvitationEmail(message:{to:string;subject:string;text:string;html?:string}):Promise<string>{
- if(!invitationEmailStatus().ready)throw new Error('Email service not configured');
- const sender=Reflect.get(env,'INVITE_EMAIL_FROM') as string,binding=Reflect.get(env,'EMAIL') as SendEmail;
- const result=await binding.send({from:{email:sender,name:'Iron House Gym Osimo'},to:message.to,subject:message.subject,text:message.text,html:message.html});
+ const email=Reflect.get(env,'INVITE_EMAIL_ENABLED')==='true'?configuredGymEmail(env):null;
+ if(!email)throw new Error('Email service not configured');
+ const result=await email.send(message);
  return result.messageId;
 }

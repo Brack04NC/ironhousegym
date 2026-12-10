@@ -98,9 +98,19 @@ Questo passaggio richiede una configurazione aggiuntiva. Non è stato attivato u
 
    Lo script aggiunge il binding nativo `EMAIL`, limita il mittente all’indirizzo scelto e imposta `INVITE_EMAIL_FROM` e `INVITE_EMAIL_ENABLED`. Conserva le impostazioni Google e D1. Non abilita il dominio, non cambia il piano e non invia messaggi.
 7. Riapri **Invito e accesso**: comparirà **Invia email dal sito**. Controlla il destinatario, conferma la tua identità e premi quel pulsante per richiedere l’invio direttamente dall’app.
-8. Controlla l’esito e, per i problemi di consegna, il registro del servizio email. Per disabilitare l’invio automatico imposta `INVITE_EMAIL_ENABLED=false`, oppure esegui `node scripts/configure-invitation-email.mjs --target staging --disable` e pubblica di nuovo.
+8. Controlla l’esito e, per i problemi di consegna, il registro del servizio email. Per disabilitare l’invio automatico degli inviti e dei recuperi imposta `INVITE_EMAIL_ENABLED=false`. Per rimuovere anche il binding di invio esegui `node scripts/configure-invitation-email.mjs --target staging --disable` e pubblica di nuovo.
 
 Il binding nativo usa la configurazione Cloudflare. Applica le migrazioni prima del deploy seguendo il `README.md`. `0009_member_invitations.sql` gestisce lo storico. `0020_verified_recovery_email.sql` aggiunge il recapito verificato e annulla i vecchi link dei profili già attivati.
+
+## Avvisi email per la scadenza dell’abbonamento
+
+L’app mostra la scadenza registrata nell’anagrafica. Per attivare anche l’email, configura il mittente verificato e il binding `EMAIL` come sopra, applica la migrazione `0021_member_lifecycle.sql` e imposta `MEMBERSHIP_EMAIL_ENABLED=true` nelle variabili del solo ambiente interessato prima di pubblicare. Questa opzione ha un controllo separato da quello degli inviti.
+
+Il Worker controlla le scadenze nella finestra delle 8:00, ora italiana. Gli iscritti attivi con indirizzo verificato possono ricevere un avviso quando mancano fino a 30 giorni, fino a 7 giorni e il giorno prima o il giorno della scadenza, con un invio per periodo e per data di scadenza. Gli avvisi riguardano l’abbonamento. Una modifica alla data di scadenza viene presa in considerazione al controllo successivo.
+
+Chi accede con password può usare **Impostazioni → Gestisci accesso e password → Verifica email** quando il servizio di invito e verifica email è attivo. Gli account Google con recapito verificato usano l’indirizzo già confermato.
+
+Per verificare l’invio in staging usa un account sintetico con una casella di prova che controlli. Nei log cerca `iron.membership_email.dispatch`. Un invio `unconfirmed` richiede un controllo nel registro del servizio email. Il Worker conserva il tentativo e riprende la normale pianificazione al periodo successivo.
 
 ## Problemi comuni
 

@@ -1,14 +1,14 @@
 import {z} from 'zod';
 import {database,first} from './gym-db';
-import {AuthError,hash,secret,SESSION_SECONDS,requireGymIdentity,type GymIdentity} from './gym-auth';
+import {appAccessBlockedError,AuthError,hash,secret,SESSION_SECONDS,requireGymIdentity,type GymIdentity} from './gym-auth';
 import {passwordHash,passwordMatches} from './password-hash';
 import {deliverRecoveryEmailVerification,invitationEmailStatus} from './invitation-email';
 import {memberHasAccess} from './member-invitation-sql';
 import {env} from 'cloudflare:workers';
 
-type Account={id:string;email:string;recovery_email:string|null;name:string;role:string;status:string;username:string|null;password_hash:string|null};
+type Account={id:string;email:string;recovery_email:string|null;name:string;role:string;status:string;app_access_blocked:number;username:string|null;password_hash:string|null};
 const now=()=>Math.floor(Date.now()/1000);
-const accountSql=`SELECT m.id,m.email,m.recovery_email,m.name,m.role,m.status,c.username,c.password_hash
+const accountSql=`SELECT m.id,m.email,m.recovery_email,m.name,m.role,m.status,m.app_access_blocked,c.username,c.password_hash
  FROM members m LEFT JOIN member_credentials c ON c.member_id=m.id`;
 export const newPassword=z.string().min(15,'Usa almeno 15 caratteri.').max(128,'Usa al massimo 128 caratteri.');
 export const usernameInput=z.string().trim().toLowerCase().max(32).refine(v=>!v||/^[a-z0-9][a-z0-9._-]{2,31}$/.test(v),'Usa 3–32 caratteri: lettere, numeri, punto, trattino o underscore.');
@@ -27,6 +27,7 @@ async function throttle(req:Request,identifier:string,scope:string):Promise<void
 async function accountFor(who:GymIdentity):Promise<Account>{
  const account=who.provider==='chatgpt'?await first<Account>(database(),accountSql+' WHERE m.auth_id=?',who.authId):await first<Account>(database(),accountSql+' WHERE m.id=?',who.memberId!);
  if(!account||account.status!=='active')throw new AuthError(403,'Il tuo accesso non è attivo. Contatta la palestra.');
+ if(account.app_access_blocked)throw appAccessBlockedError();
  return account;
 }
 function recentGoogle(who:GymIdentity):boolean{
@@ -69,10 +70,11 @@ export async function passwordSignIn(req:Request,identifier:string,password:stri
  const account=await first<Account>(db,accountSql+(normalized.includes('@')?' WHERE m.email=?':' WHERE c.username=? COLLATE NOCASE'),normalized);
  const match=await passwordMatches(password,account?.password_hash);
  if(!account||!match||account.status!=='active')throw new AuthError(401,'Nome utente, email o password non corretti.');
+ if(account.app_access_blocked)throw appAccessBlockedError();
  const token=secret(),date=new Date().toISOString();
  const result=await db.prepare(`INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at,provider)
   SELECT ?,m.id,?,?,'password' FROM members m JOIN member_credentials c ON c.member_id=m.id
-  WHERE m.id=? AND m.status='active' AND c.password_hash=?`).bind(await hash(token),now()+SESSION_SECONDS,date,account.id,account.password_hash).run();
+  WHERE m.id=? AND m.status='active' AND m.app_access_blocked=0 AND c.password_hash=?`).bind(await hash(token),now()+SESSION_SECONDS,date,account.id,account.password_hash).run();
  if(!result.meta.changes)throw new AuthError(401,'Nome utente, email o password non corretti.');
  // Expired sessions are never accepted; remove them after a successful login.
  await db.prepare('DELETE FROM google_sessions WHERE expires_at<=?').bind(now()).run();
@@ -85,7 +87,7 @@ export async function saveCredentials(req:Request,username:string,password:strin
  const result=await db.batch([
   db.prepare(`INSERT INTO member_credentials (member_id,username,password_hash,updated_at)
    SELECT m.id,?,?,? FROM members m LEFT JOIN member_credentials c ON c.member_id=m.id
-   WHERE m.id=? AND m.status='active' AND c.password_hash IS ?
+   WHERE m.id=? AND m.status='active' AND m.app_access_blocked=0 AND c.password_hash IS ?
    ON CONFLICT(member_id) DO UPDATE SET username=excluded.username,password_hash=excluded.password_hash,updated_at=excluded.updated_at`).bind(username||null,encoded,date,account.id,account.password_hash),
   db.prepare('DELETE FROM google_sessions WHERE member_id=? AND EXISTS (SELECT 1 FROM member_credentials WHERE member_id=? AND password_hash=?)').bind(account.id,account.id,encoded),
   db.prepare(`INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at,provider)
@@ -97,8 +99,8 @@ export async function saveCredentials(req:Request,username:string,password:strin
  return token;
 }
 export async function invitationMember(db:D1Database,memberId:string){
- return first<{id:string;status:string;email:string;name:string;activated:number;recovery_email:string|null}>(db,
-  `SELECT m.id,m.status,m.email,m.name,${memberHasAccess} AS activated,m.recovery_email FROM members m WHERE m.id=?`,memberId);
+ return first<{id:string;status:string;email:string;name:string;activated:number;recovery_email:string|null;app_access_blocked:number}>(db,
+  `SELECT m.id,m.status,m.email,m.name,${memberHasAccess} AS activated,m.recovery_email,m.app_access_blocked FROM members m WHERE m.id=?`,memberId);
 }
 
 export async function requestRecoveryEmailVerification(req:Request,currentPassword:string){
@@ -115,7 +117,7 @@ export async function requestRecoveryEmailVerification(req:Request,currentPasswo
   db.prepare("DELETE FROM password_setup_tokens WHERE purpose='verify-email' AND (member_id=? OR expires_at<=?)").bind(account.id,now()),
   db.prepare(`INSERT INTO password_setup_tokens (token_hash,member_id,expires_at,created_at,purpose)
    SELECT ?,m.id,?,?,'verify-email' FROM members m LEFT JOIN member_credentials c ON c.member_id=m.id
-   WHERE m.id=? AND m.email=? AND m.status='active' AND c.password_hash IS ?`)
+   WHERE m.id=? AND m.email=? AND m.status='active' AND m.app_access_blocked=0 AND c.password_hash IS ?`)
    .bind(tokenHash,now()+900,new Date().toISOString(),account.id,account.email,account.password_hash),
  ]);
  if(!results[1].meta.changes)throw new AuthError(409,'L’account è stato aggiornato. Ricarica e riprova.');
@@ -132,7 +134,7 @@ export async function verifyRecoveryEmail(req:Request,code:string){
  await throttle(req,account.id,'recovery-email-confirm');
  const db=database(),tokenHash=await hash(`recovery-email:${account.id}:${account.email}:${code}`),time=now();
  const results=await db.batch([
-  db.prepare(`UPDATE members SET recovery_email=email WHERE id=? AND email=? AND status='active'
+  db.prepare(`UPDATE members SET recovery_email=email WHERE id=? AND email=? AND status='active' AND app_access_blocked=0
    AND EXISTS (SELECT 1 FROM password_setup_tokens WHERE token_hash=? AND member_id=members.id AND purpose='verify-email' AND expires_at>?)`)
    .bind(account.id,account.email,tokenHash,time),
   db.prepare("DELETE FROM password_setup_tokens WHERE token_hash=? AND member_id=? AND purpose='verify-email'").bind(tokenHash,account.id),
@@ -145,6 +147,7 @@ export async function createPasswordLink(req:Request,memberId:string,currentPass
  const admin=await confirmInvitationAdmin(req,currentPassword);
  const db=database(),member=await invitationMember(db,memberId);
  if(!member||member.status!=='active')throw new AuthError(400,'Scegli un iscritto attivo.');
+ if(member.app_access_blocked)throw new AuthError(409,'Riabilita l’accesso alla WebApp dell’iscritto prima di generare un link.');
  if(expectedEmail&&expectedEmail!==member.email)throw new AuthError(409,'L’email dell’iscritto è cambiata. Riapri la finestra prima di inviare.');
  const automatic=delivery==='unconfirmed';
  if(member.activated&&!automatic)throw new AuthError(409,'Questo profilo è già attivato. Per il recupero usa l’invio automatico all’email verificata.');
@@ -155,9 +158,9 @@ export async function createPasswordLink(req:Request,memberId:string,currentPass
  const purpose=member.activated?'reset':'invite';
  const tokenPurpose=member.activated?'email-reset':automatic?'email-invite':'invite';
  const token=secret(),tokenHash=await hash(token),expiry=now()+(member.activated?1800:86400),date=new Date().toISOString(),invitationId=crypto.randomUUID();
- const eligibleMember=`SELECT m.id FROM members m WHERE m.id=? AND m.email=? AND m.status='active'
+ const eligibleMember=`SELECT m.id FROM members m WHERE m.id=? AND m.email=? AND m.status='active' AND m.app_access_blocked=0
   AND ${memberHasAccess}=? AND (?=0 OR m.recovery_email=m.email)
-  AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active')`;
+  AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active' AND a.app_access_blocked=0)`;
  const eligibleParams=[memberId,member.email,member.activated,member.activated,admin.id];
  const results=await db.batch([
   db.prepare(`UPDATE member_invitations SET revoked_at=? WHERE member_id IN (${eligibleMember}) AND accepted_at IS NULL AND revoked_at IS NULL`).bind(date,...eligibleParams),
@@ -175,7 +178,7 @@ export async function activatePassword(req:Request,setupToken:string,username:st
  if(!validToken(setupToken))throw new AuthError(400,'Link non valido o scaduto. Chiedi un nuovo link alla palestra.');
  const db=database(),tokenHash=await hash(setupToken),time=now();
  const redeemable=`SELECT t.member_id FROM password_setup_tokens t JOIN members m ON m.id=t.member_id
-  WHERE t.token_hash=? AND t.expires_at>? AND m.status='active' AND (
+  WHERE t.token_hash=? AND t.expires_at>? AND m.status='active' AND m.app_access_blocked=0 AND (
    (t.purpose IN ('invite','email-invite') AND NOT ${memberHasAccess}) OR
    (t.purpose='email-reset' AND m.recovery_email=m.email AND ${memberHasAccess}))`;
  const invitation=await first<{member_id:string}>(db,redeemable,tokenHash,time);

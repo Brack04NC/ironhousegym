@@ -8,6 +8,7 @@
   "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
   "vars": {
     "AUTH_MODE": "standalone",
+    "MEMBERSHIP_EMAIL_ENABLED": "false",
     "GOOGLE_CLIENT_ID": "INSERISCI_IL_CLIENT_ID_GOOGLE"
   },
   "d1_databases": [
