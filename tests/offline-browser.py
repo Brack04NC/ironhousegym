@@ -938,28 +938,36 @@ def check_workout_timer(playwright, origin, password):
                 else:
                     assert abs(box["x"] + box["width"] / 2 - width / 2) <= 1, (edge, box)
                     assert abs(box["y"] if edge == "up" else height - box["y"] - box["height"]) <= 1, (edge, box)
-            controls = {}
-            for control in ("Stop", "Pausa", "Reset", "Tempo"):
-                button = page.get_by_role("button", name=control, exact=True)
-                box = button.bounding_box()
-                assert box and box["y"] >= 0 and box["y"] + box["height"] <= height and box["height"] >= 44, (control, box)
-                assert button.evaluate("""button => {
+            # Capture all relative positions together while the live timer is running.
+            controls = page.locator(".training-buttons").evaluate("""async (container, labels) => {
+                await document.fonts.ready;
+                await new Promise(resolve => requestAnimationFrame(resolve));
+                const controls = {};
+                for (const button of container.querySelectorAll('button')) {
+                    const label = button.textContent.trim();
+                    if (!labels.includes(label)) continue;
                     const box = button.getBoundingClientRect();
                     const hit = document.elementFromPoint(box.x + box.width / 2, box.y + box.height / 2);
-                    return button.contains(hit);
-                }"""), (control, box)
-                assert button.evaluate("""button => {
                     const text = [...button.childNodes].find(node => node.nodeType === Node.TEXT_NODE && node.textContent.trim());
                     const range = document.createRange();
                     range.selectNodeContents(text);
-                    const boxes = [...range.getClientRects()].filter(box => box.width > 0);
-                    return boxes.length === 1 && boxes[0].width < button.clientWidth;
-                }"""), (control, box)
-                controls[control] = box
+                    const lines = [...range.getClientRects()].filter(rect => rect.width > 0);
+                    controls[label] = {
+                        x: box.x, y: box.y, width: box.width, height: box.height,
+                        reachable: button.contains(hit),
+                        textFits: lines.length === 1 && lines[0].width < button.clientWidth,
+                    };
+                }
+                return controls;
+            }""", ["Stop", "Pausa", "Reset", "Tempo"])
+            assert set(controls) == {"Stop", "Pausa", "Reset", "Tempo"}, (width, height, controls)
+            for control, box in controls.items():
+                assert box["y"] >= 0 and box["y"] + box["height"] <= height and box["height"] >= 44, (control, box)
+                assert box["reachable"] and box["textFits"], (control, box)
             primary = controls["Pausa"]
             for control in ("Stop", "Reset", "Tempo"):
-                assert controls[control]["y"] >= primary["y"] + primary["height"]
-                assert primary["width"] > controls[control]["width"]
+                assert controls[control]["y"] >= primary["y"] + primary["height"], (width, height, control, controls)
+                assert primary["width"] > controls[control]["width"], (width, height, control, controls)
         page.set_viewport_size({"width": 390, "height": 700})
         context.set_offline(True)
         for series, weight in enumerate((40, 45, 50), start=1):
