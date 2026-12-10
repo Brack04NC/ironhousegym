@@ -1413,6 +1413,14 @@ def main():
                             playwright, origin, directory, passwords[1], start_server, stop_server, previous_config,
                         )
                         print("OK: aggiornamento fra due release e sincronizzazione senza duplicati")
+                    # The next scenarios start with a fresh login window.
+                    # All browser contexts share the local Worker's source IP.
+                    stop_server()
+                    subprocess.run(WRANGLER + ["d1", "execute", "DB", "--local", "--persist-to",
+                                               str(directory / "state"), "--config", "wrangler.json",
+                                               "--command", "DELETE FROM auth_rate_limits"],
+                                   cwd=ROOT, env=env, check=True, stdin=subprocess.DEVNULL)
+                    start_server()
                     check_workout_timer(playwright, origin, passwords[3])
                     print("OK: cronometro, comandi della notifica, ripresa e sincronizzazione dei parziali")
                     check_reminder_settings(playwright, origin, passwords[3])
