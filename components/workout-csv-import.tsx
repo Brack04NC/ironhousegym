@@ -6,6 +6,8 @@ import {ExercisePicker} from '@/components/exercise-picker';
 import {WorkoutRecipientPicker} from '@/components/workout-recipient-picker';
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle, DialogTrigger} from '@/components/ui/dialog';
 import type {Exercise, GymData, Machine, Member, WorkoutRecipient} from '@/lib/gym-types';
+import {WARMUP_EXERCISE_ID} from '@/lib/gym-types';
+import {warmupMinutes} from '@/lib/workout-duration';
 import {parseWorkoutCsv, workoutCsvCatalog, workoutCsvFileLimit, workoutCsvMatches, workoutCsvTemplate, type WorkoutCsv} from '@/lib/workout-csv';
 
 export type ImportedWorkoutDraft = {
@@ -134,22 +136,24 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
     const matches = workoutCsvMatches(item, catalog);
     const selected = choices[item.line] ? catalog[item.type].find(option => option.id === choices[item.line])
       : matches.length === 1 ? matches[0] : undefined;
-    return {item, matches, selected};
+    const warmup = selected?.exerciseId === WARMUP_EXERCISE_ID;
+    const invalidWarmup = warmup && (item.sets !== 1 || item.weight !== null || !warmupMinutes(item.reps));
+    return {item, matches, selected, warmup, invalidWarmup};
   }) : [];
 
   const pickerOptions = catalog && {
     free: catalog.free.map(option => ({id: option.id, name: option.name, muscle: option.detail, description: '', owner_id: null})),
     machine: catalog.machine.map(option => ({id: option.id, name: option.name, muscle: option.detail, description: '', owner_id: null})),
   };
-  const canOpen = !offline && !!targetId && !!rows.length && rows.every(row => !!row.selected);
+  const canOpen = !offline && !!targetId && !!rows.length && rows.every(row => !!row.selected && !row.invalidWarmup);
 
   function openEditor() {
     if (!canOpen || !csv || !sourceCatalog || !targetId) return;
-    const items = rows.flatMap(({item, selected}) => selected ? [{
+    const items = rows.flatMap(({item, selected, warmup}) => selected ? [{
       exerciseId: selected.exerciseId,
       machineId: item.type === 'machine' ? selected.id : null,
       sets: item.sets,
-      reps: item.reps,
+      reps: warmup ? warmupMinutes(item.reps) + ' min' : item.reps,
       weight: item.weight,
       notes: item.notes,
       description: item.description,
@@ -234,9 +238,12 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
               }}>Riprova catalogo</button>
             </div>}
             {pickerOptions && <ol className="grid gap-3" aria-label="Abbinamenti esercizi">
-              {rows.map(({item, matches, selected}) => <li key={item.line} className="editor-item !mb-0">
+              {rows.map(({item, matches, selected, warmup, invalidWarmup}) => <li key={item.line} className="editor-item !mb-0">
                 <p className="font-semibold break-words">Riga {item.line} · {item.name}</p>
-                <p className="muted">{item.sets} × {item.reps}{item.weight !== null && ` · ${weightFormat.format(item.weight)} kg`}</p>
+                {warmup ? (invalidWarmup
+                  ? <p className="settings-error" role="alert">Per il riscaldamento indica 1 nella colonna serie, una durata da 0,1 a 1440 minuti nella colonna ripetizioni e lascia vuoto il carico.</p>
+                  : <p className="muted">{warmupMinutes(item.reps).replace('.', ',')} min</p>)
+                  : <p className="muted">{item.sets} × {item.reps}{item.weight !== null && ` · ${weightFormat.format(item.weight)} kg`}</p>}
                 {matches.length === 1 ? <p className="settings-help !mb-0 break-words">Abbinato a {selected?.name} · {selected?.detail}</p> : <>
                   <p className="settings-help">{matches.length ? 'Più risultati nel catalogo. Scegli una corrispondenza.' : 'Nessuna corrispondenza esatta. Scegli dal catalogo.'}</p>
                   <ExercisePicker value={selected?.id ?? ''} label={`${item.type === 'machine' ? 'macchinario' : 'esercizio'} per la riga ${item.line}`}

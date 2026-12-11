@@ -25,6 +25,7 @@ from membership_offline_browser import check_bulk_expiry_block, check_membership
 from pwa_smoke import check_pwa_smoke
 from ui_navigation import check_admin_mobile, check_navigation_and_notes
 from ui_accessibility import check_ui_accessibility
+from warmup_browser import check_warmup
 from workout_audit_browser import check_workout_audit
 from workout_csv_browser import check_workout_csv_import
 from workout_variants_browser import check_workout_variants
@@ -869,13 +870,27 @@ def check_workout_timer(playwright, origin, password):
             page.get_by_role("button", name="Avvia scheda", exact=True).click()
             expect(page.get_by_role("heading", name="Avvia Cronometro di prova", exact=True)).to_be_visible()
 
+        def next_series_button(series):
+            return page.get_by_role("button", name=f"Vai alla serie {series} di 3", exact=True)
+
         open_timer()
         expect(page.get_by_text("Copia offline disattivata", exact=False)).to_have_count(0)
         expect(page.get_by_role("button", name="Mostra nel pannello notifiche")).to_have_count(0)
         page.get_by_role("button", name="Inizia", exact=True).click()
         quick_log = page.get_by_role("button", name="Registra questa serie", exact=True)
+        timer = page.get_by_role("timer", include_hidden=True)
+        expect(timer).to_be_visible(timeout=10000)
+        expect(timer).not_to_have_text("00:00")
         quick_log.click(timeout=10000)
         quick_dialog = page.get_by_role("dialog", name="Registra questa serie")
+        expect(quick_dialog).to_be_visible()
+        paused_time = timer.inner_text()
+        page.wait_for_timeout(1100)  # Long enough for a running timer to tick.
+        expect(timer).to_have_text(paused_time)
+        quick_dialog.get_by_role("button", name="Chiudi", exact=True).click()
+        expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
+        expect(timer).to_have_text(paused_time)
+        quick_log.click()
 
         def drop_series_response(route):
             payload = route.request.post_data_json if route.request.method == "POST" else {}
@@ -892,13 +907,13 @@ def check_workout_timer(playwright, origin, password):
         page.unroute("**/api/gym", drop_series_response)
         quick_dialog.get_by_role("button", name="Riprova", exact=True).click()
         expect(quick_dialog).to_be_hidden()
-        expect(page.get_by_role("button", name="Serie registrata", exact=True)).to_be_disabled()
+        expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
+        expect(timer).to_have_text(paused_time)
+        expect(next_series_button(2)).to_be_enabled()
         shared_logs = [row for row in server_data(context, origin)["entries"]
                        if row.get("kind") == "weight" and row.get("workout_id") == workout_id]
         assert [(row["series_number"], row["weight"]) for row in shared_logs] == [(1, 42.5)]
         assert shared_logs[0]["id"].startswith("serie:athlete-3:")
-        assert context.request.post(origin + "/api/gym", headers=api_headers(context, origin),
-                                    data={"action": "delete-entry", "id": shared_logs[0]["id"]}).ok
         shared_time = page.get_by_role("button", name="Tempo", exact=True)
         expect(shared_time).to_be_enabled(timeout=10000)
         with page.expect_response(lambda response: response.url == origin + "/api/gym" and response.request.method == "POST") as saved_time:
@@ -907,6 +922,22 @@ def check_workout_timer(playwright, origin, password):
         removed = context.request.post(origin + "/api/gym", headers=api_headers(context, origin),
                                        data={"action": "delete-entry", "id": saved_time.value.json()["id"]})
         assert removed.ok
+        for series, weight in ((2, 45), (3, 50)):
+            next_series_button(series).click()
+            expect(page.get_by_text(f"Serie {series}/3")).to_be_visible()
+            expect(timer).to_have_text(paused_time)
+            quick_log.click()
+            expect(quick_dialog).to_contain_text(f"Serie {series}")
+            quick_dialog.get_by_label("Peso (kg)").fill(str(weight))
+            quick_dialog.get_by_role("button", name="Salva serie").click()
+            expect(quick_dialog).to_be_hidden()
+        expect(page.get_by_role("button", name="Serie registrata", exact=True)).to_be_disabled()
+        shared_logs = [row for row in server_data(context, origin)["entries"]
+                       if row.get("kind") == "weight" and row.get("workout_id") == workout_id]
+        assert sorted((row["series_number"], row["weight"]) for row in shared_logs) == [(1, 42.5), (2, 45), (3, 50)]
+        for entry in shared_logs:
+            assert context.request.post(origin + "/api/gym", headers=api_headers(context, origin),
+                                        data={"action": "delete-entry", "id": entry["id"]}).ok
         page.goto(origin)
         open_timer()  # A shared browser does not restore the timer after reload.
         page.goto(origin)
@@ -927,7 +958,7 @@ def check_workout_timer(playwright, origin, password):
             "right": page.get_by_role("button", name="Esercizio successivo", exact=True),
         }
         expect(page.get_by_role("heading", name=LONG_EXERCISE_NAME, exact=True)).to_be_visible()
-        for width, height in ((320, 568), (390, 700), (568, 320)):
+        for width, height in ((320, 568), (390, 700), (390, 844), (568, 320)):
             page.set_viewport_size({"width": width, "height": height})
             for edge, button in edge_buttons.items():
                 box = button.bounding_box()
@@ -959,16 +990,19 @@ def check_workout_timer(playwright, origin, password):
                     };
                 }
                 return controls;
-            }""", ["Stop", "Pausa", "Reset", "Tempo"])
-            assert set(controls) == {"Stop", "Pausa", "Reset", "Tempo"}, (width, height, controls)
+            }""", ["Stop", "Pausa", "Reset", "Tempo", "Registra questa serie"])
+            assert set(controls) == {"Stop", "Pausa", "Reset", "Tempo", "Registra questa serie"}, (width, height, controls)
             for control, box in controls.items():
                 assert box["y"] >= 0 and box["y"] + box["height"] <= height and box["height"] >= 44, (control, box)
-                assert box["reachable"] and box["textFits"], (control, box)
+                assert box["reachable"], (control, box)
+                if control != "Registra questa serie":
+                    assert box["textFits"], (control, box)
             primary = controls["Pausa"]
             for control in ("Stop", "Reset", "Tempo"):
                 assert controls[control]["y"] >= primary["y"] + primary["height"], (width, height, control, controls)
                 assert primary["width"] > controls[control]["width"], (width, height, control, controls)
         page.set_viewport_size({"width": 390, "height": 700})
+        expect(timer).not_to_have_text("00:00")
         context.set_offline(True)
         for series, weight in enumerate((40, 45, 50), start=1):
             quick_log.click()
@@ -977,9 +1011,12 @@ def check_workout_timer(playwright, origin, password):
             quick_dialog.get_by_label("Ripetizioni").fill("8")
             quick_dialog.get_by_role("button", name="Salva serie").click()
             expect(quick_dialog).to_be_hidden()
-            expect(page.get_by_role("button", name="Serie registrata", exact=True)).to_be_disabled()
+            expect(page.get_by_role("button", name="Avvia", exact=True)).to_be_visible()
             if series < 3:
+                expect(next_series_button(series + 1)).to_be_enabled()
                 edge_buttons["down"].click()
+            else:
+                expect(page.get_by_role("button", name="Serie registrata", exact=True)).to_be_disabled()
         edge_buttons["up"].click()
         edge_buttons["up"].click()
         context.set_offline(False)
@@ -1033,16 +1070,27 @@ def check_workout_timer(playwright, origin, password):
         expect(page.get_by_text("Serie 2/2")).to_be_visible()
         # Release the touch emulation session before changing the network state.
         touch.detach()
-        page.wait_for_function("""async () => {
-          const reg = await navigator.serviceWorker.getRegistration();
-          return (await reg.getNotifications({tag: 'iron-house-training'})).length === 1;
-        }""")
-        expect(page.get_by_role("timer")).not_to_have_text("00:00")
+
+        def wait_for_timer_notification(status):
+            deadline = time.monotonic() + 10
+            while True:
+                body = page.evaluate("""async () => {
+                    const reg = await navigator.serviceWorker.getRegistration();
+                    const [notification] = await reg.getNotifications({tag: 'iron-house-training'});
+                    return notification?.body ?? '';
+                }""")
+                if body.startswith(f"{status} · "):
+                    return
+                assert time.monotonic() < deadline, body
+                page.wait_for_timeout(100)
+
+        wait_for_timer_notification("In pausa")
+        page.get_by_role("button", name="Avvia", exact=True).click()
+        wait_for_timer_notification("In corso")
         worker = context.service_workers[0]
         assert worker.evaluate("""async () => {
           const [notification] = await self.registration.getNotifications({tag: 'iron-house-training'});
-          if (!notification || notification.title !== 'Cronometro Iron House' ||
-              !notification.body.startsWith('In corso · ')) return false;
+          if (notification?.title !== 'Cronometro Iron House') return false;
           const client = (await self.clients.matchAll({type: 'window'}))[0];
           const obsolete = await sendWorkoutCommand(client, {
             ...notification.data, sessionId:crypto.randomUUID(), action:'pause', commandId:crypto.randomUUID(),
@@ -1439,6 +1487,8 @@ def main():
                     print("OK: avviso abbonamento, blocco WebApp e recupero della coda offline")
                     check_bulk_expiry_block(playwright, origin, passwords, login, api_headers)
                     print("OK: pressione prolungata, annullamento e blocco delle sole scadenze passate")
+                    check_warmup(playwright, origin, passwords[3], enable_personal_copy)
+                    print("OK: riscaldamento a durata singola da catalogo, scheda, cronometro e copia offline")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

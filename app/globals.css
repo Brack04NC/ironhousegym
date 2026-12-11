@@ -498,6 +498,7 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
 .training-buttons, .training-secondary-buttons { display: grid; gap: 8px; }
 .training-buttons { container-type: inline-size; }
 .training-secondary-buttons { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+.training-secondary-buttons[data-duration-only] { grid-template-columns: repeat(2, minmax(0, 1fr)); }
 .training-secondary-buttons svg { flex: none; }
 .training-buttons button {
   display: flex;
@@ -529,7 +530,7 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
 .training-error { color: #ffb0ac; }
 .training-message { color: #e5d7dc; }
 .training-confirm { z-index: 60; }
-@media (max-height: 580px) {
+@media (max-height: 580px), (max-width: 430px) and (max-height: 720px) {
   .training-stage { gap: 10px; }
   .training-clock { min-height: 92px; }
   .training-buttons button { min-height: 44px; }

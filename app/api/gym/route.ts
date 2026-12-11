@@ -1,7 +1,7 @@
 import { z } from 'zod';
 import { database, rows, first } from '@/lib/gym-db';
 import {exerciseIdentity} from '@/lib/gym-progress';
-import {CARDIO_EXERCISES} from '@/lib/gym-types';
+import {CARDIO_EXERCISES,isWarmupRegistration,isWorkoutSeriesRegistration,WARMUP_EXERCISE_ID} from '@/lib/gym-types';
 import type { Annotation,Member,Exercise,Machine,MachineField,MachineSettings } from '@/lib/gym-types';
 import {ensureMachineCatalog,machineFromRow,type MachineRow} from '@/lib/gym-machine-catalog';
 import {defaultMachineFields,machineTemplateKey,mergeMachineSettings,personalMachineFieldLimit,validFieldValue} from '@/lib/machine-settings';
@@ -9,6 +9,7 @@ import {appAccessBlockedError,AuthError,requireGymIdentity,requireSameOrigin,typ
 import {readLimitedJson} from '@/lib/auth-request';
 import {saveGymOperation} from '@/lib/gym-operation';
 import {workoutLapEntryId,workoutSeriesEntryId,workoutTimeNameLimit} from '@/lib/workout-session';
+import {warmupMinutes} from '@/lib/workout-duration';
 import {workoutVariantSourceTitle} from '@/lib/workout-variant-title';
 import {bestExerciseEntry,entriesForMember,exerciseChartSeries,legacyAnnotationMatchesEntry,newestEntryOrder,parseHistoryFilter,readHistoryPage,recentHistorySize,summarizeHistory,variantLoadHistory} from '@/lib/gym-history';
 import {confirmMemberAccessChange} from '@/lib/password-access';
@@ -404,6 +405,11 @@ export async function POST(req:Request){
    const known=p.items.flatMap(i=>i.id?[i.id]:[]);if(new Set(known).size!==known.length||known.some(i=>!oldMap.has(i)))throw new Problem(400,'Esercizi della scheda non validi.');
    const machineList=await rows<Machine>(db,'SELECT * FROM machines'),machineMap=new Map(machineList.map(machine=>[machine.id,machine])),oldItems=new Map(old.map(item=>[item.id,item]));
    const itemsWithMachines=p.items.map(item=>{const previous=item.id?oldItems.get(item.id):undefined,machineId=item.machineId===undefined?previous?.machine_id??null:item.machineId,machine=machineId?machineMap.get(machineId):undefined;
+    if(item.exerciseId===WARMUP_EXERCISE_ID){
+     const minutes=warmupMinutes(item.reps);
+     if(!minutes||item.sets!==1||item.weight!==null||machineId)throw new Problem(400,'Per Riscaldamento indica solo la durata in minuti.');
+     return {...item,reps:minutes+' min',machineId:null,machineName:''};
+    }
     if(machineId&&!machine)throw new Problem(400,'Il macchinario selezionato non è più disponibile. Scegline un altro.');
     if(machine?.status==='maintenance'&&previous?.machine_id!==machineId)throw new Problem(400,'Il macchinario selezionato è in manutenzione.');
     const legacy=previous?.exercise_id===item.exerciseId&&previous?.machine_id===machineId;
@@ -451,6 +457,7 @@ export async function POST(req:Request){
   if(!i)throw new Problem(404,'Esercizio non trovato.');
   const w=await permittedWorkout(db,m,i.workout_id);if(w.member_id!==m.id||w.archived)throw new Problem(403,'Puoi annotare soltanto le tue schede attive.');
   if(p.annotationRevision===undefined||!p.workoutId||!p.exerciseId)throw new Problem(409,'Ricarica la scheda prima di salvare gli appunti.');
+  if(p.exerciseId===WARMUP_EXERCISE_ID&&p.weight!==null)throw new Problem(400,'Per Riscaldamento indica solo la durata in minuti.');
   const updatedAt=now();
   const saved=await db.prepare(`
    INSERT INTO annotations AS a (member_id,item_id,weight,note,updated_at,revision,source_entry_id,weight_updated_at)
@@ -474,6 +481,8 @@ export async function POST(req:Request){
  if(action==='entry'){
   const p=z.object({kind:z.enum(['weight','stretch','contraction','cardio','timed_set']).default('weight'),duration:z.number().finite().positive().max(86400).nullable().optional(),distance:z.number().finite().positive().max(1000).nullable().optional(),speed:z.number().finite().positive().max(200).nullable().optional(),exerciseId:clean,workoutId:clean.nullable(),itemId:clean.optional(),annotationRevision,weight,reps:z.number().int().min(1).max(1000),sets:z.number().int().min(1).max(100),note:text.default(''),date:clean.regex(/^\d{4}-\d{2}-\d{2}$/),seriesNumber:z.number().int().min(1).max(100).optional()}).parse(body),parsed=new Date(p.date+'T12:00:00Z');
   return await saveGymOperation(db,m.id,operationId,'entry',p,async commit=>{
+   const warmup=p.exerciseId===WARMUP_EXERCISE_ID;
+   if(warmup&&!isWarmupRegistration(p))throw new Problem(400,'Per Riscaldamento indica solo la durata in minuti.');
    if(p.kind!=='weight'&&!p.duration)throw new Problem(400,'Inserisci una durata maggiore di zero.');
    if(p.kind!=='cardio'&&p.speed!=null)throw new Problem(400,'La velocità è prevista solo per il cardio.');
    if(p.kind!=='cardio'&&p.distance!=null)throw new Problem(400,'La distanza è prevista solo per il cardio.');
@@ -499,9 +508,9 @@ export async function POST(req:Request){
    }
    const w=p.workoutId?await permittedWorkout(db,m,p.workoutId):null;
    if(w&&(w.member_id!==m.id||w.archived))throw new Problem(403,'Seleziona una tua scheda attiva.');
-   const itemId=p.kind==='weight'?p.itemId??null:null;
+   const itemId=p.kind==='weight'||warmup?p.itemId??null:null;
    const series=p.seriesNumber??null;
-   if(series!==null&&(!w||!itemId||p.sets!==1||!operationId))throw new Problem(400,'Indica una serie di carico della tua scheda.');
+   if(series!==null&&(!isWorkoutSeriesRegistration(p)||!w||!itemId||p.sets!==1||!operationId))throw new Problem(400,'Indica una serie della tua scheda.');
    if(itemId&&!w)throw new Problem(400,'Seleziona una scheda per questo esercizio.');
    if(w&&!await first(db,`SELECT id FROM workout_items WHERE workout_id=? AND exercise_id=?
     AND (? IS NULL OR id=?) AND sets>=? LIMIT 1`,w.id,p.exerciseId,itemId,itemId,series??1))throw new Problem(400,'L’esercizio o la serie non è disponibile nella scheda.');
@@ -517,7 +526,7 @@ export async function POST(req:Request){
    `).bind(entryId,p.workoutId,p.weight,p.reps,p.sets,p.note,p.date,date,p.kind,
     p.kind==='weight'?null:p.duration!,p.kind==='cardio'?p.distance??null:null,p.kind==='cardio'?p.speed??null:null,itemId,series,
     p.exerciseId,m.id,p.workoutId,p.workoutId,w?.version??null,itemId,itemId,series??1)];
-   if(itemId&&series===null){
+   if(p.kind==='weight'&&itemId&&series===null){
     // Older queued operations carry no base revision. Their history remains valid,
     // but they can only initialize an annotation that nobody has created meanwhile.
     statements.push(db.prepare(`
@@ -544,6 +553,10 @@ export async function POST(req:Request){
  }
  if(action==='edit-entry'){
   const p=entryEdit.parse(body);
+  if(p.kind==='cardio'&&(p.changes.distance!==null||p.changes.speed!==null)&&
+     await first(db,"SELECT id FROM entries WHERE id=? AND member_id=? AND kind='cardio' AND exercise_id=?",p.id,m.id,WARMUP_EXERCISE_ID)){
+   throw new Problem(400,'Per Riscaldamento indica solo la durata in minuti.');
+  }
   const editable=`e.id=? AND e.member_id=? AND e.kind=? AND EXISTS (
     SELECT 1 FROM members m WHERE m.id=e.member_id AND m.status='active' AND m.app_access_blocked=0
   )`;

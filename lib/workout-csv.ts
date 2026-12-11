@@ -7,7 +7,8 @@ const columns = [
 
 export const workoutCsvTemplate = '\uFEFF' + columns.join(';') + '\r\n' +
   'Giorno A;;esercizio;Panca piana con bilanciere;3;8–12;12,5;;\r\n' +
-  'Giorno A;;macchinario;Lat machine;3;10;;;\r\n';
+  'Giorno A;;macchinario;Lat machine;3;10;;;\r\n' +
+  'Giorno A;;esercizio;Riscaldamento;1;5 min;;;\r\n';
 
 export const workoutCsvFileLimit = 150_000;
 

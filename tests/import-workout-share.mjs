@@ -149,6 +149,27 @@ db.exec('DROP TRIGGER fail_copy');
 beforeBatch = () => db.exec("UPDATE workout_shares SET revoked_at='now' WHERE revoked_at IS NULL");
 assert.equal((await post('second',fresh)).status,404);
 assert.equal(count(),before,'revocation between reading the snapshot and committing creates no workout');
+beforeBatch = undefined;
+db.exec(`
+ INSERT INTO exercises(id,owner_id,name,muscle) VALUES
+  ('cardio-warmup',NULL,'Riscaldamento','Cardio'),('legacy-warmup','author','Riscaldamento','Cardio');
+ INSERT INTO workout_items(id,workout_id,exercise_id,position,sets,reps) VALUES
+  ('warmup','source','cardio-warmup',4,1,'5 min'),('warmup-legacy','source','legacy-warmup',5,3,'12');
+`);
+const warmupLink = await createLink();
+assert.equal(warmupLink.status,201);
+const warmupToken = (await warmupLink.json()).url.split('/').at(-1);
+const publicWarmup = await readPublicShare(new Request(origin+'/api/workout-shares/'+warmupToken),
+  {params:Promise.resolve({token:warmupToken})});
+const publicItems = (await publicWarmup.json()).workout.items;
+assert.equal(publicItems[4].durationOnly,true);
+assert.equal(publicItems[5].durationOnly,undefined);
+const importedWarmup = await post('second',warmupToken);
+assert.equal(importedWarmup.status,201);
+const warmupItems = items((await importedWarmup.json()).workoutId);
+assert.deepEqual([warmupItems[4].exercise_id,warmupItems[4].reps],['cardio-warmup','5 min']);
+assert.equal(warmupItems[5].owner_id,'second');
+assert.equal(warmupItems[5].reps,'12');
 assert.deepEqual(db.prepare('PRAGMA foreign_key_check').all(),[]);
 db.close();
 console.log('OK: import personale atomico, replay concorrente, isolamento, consenso ai carichi e revoca.');

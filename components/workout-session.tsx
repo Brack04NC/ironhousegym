@@ -2,6 +2,8 @@
 
 import {useEffect, useEffectEvent, useRef, useState, type PointerEvent} from 'react';
 import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Dumbbell, Pause, Pencil, Play, RotateCcw, Square, Timer} from 'lucide-react';
+import {WARMUP_EXERCISE_ID} from '@/lib/gym-types';
+import {warmupMinutes} from '@/lib/workout-duration';
 import {ChangedWorkoutSession, readWorkoutCheckpoint, writeWorkoutCheckpoint, type SessionVersion} from '@/lib/offline-store';
 import type {ItemAliases} from '@/lib/offline-model';
 import {closeWorkoutNotification, notificationAvailable, showWorkoutNotification} from '@/lib/workout-notification';
@@ -33,6 +35,7 @@ type Props = {
 const dateInRome = new Intl.DateTimeFormat('en-CA', {timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit'});
 const loadFormat = new Intl.NumberFormat('it-IT', {maximumFractionDigits: 2});
 type Phase = 'loading' | 'intro' | 'countdown' | 'training' | 'summary';
+type SeriesDraft = {weight: string; reps: string} | {duration: string};
 
 export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliases, command, onClose, onSave, onRename, onSaveSeries}: Props) {
   const [phase, setPhase] = useState<Phase>('loading');
@@ -43,7 +46,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
   const [notificationMessage, setNotificationMessage] = useState('');
   const [error, setError] = useState('');
   const [savedTime, setSavedTime] = useState<{lap: WorkoutLap; destination: 'device' | 'server'}>();
-  const [seriesDraft, setSeriesDraft] = useState<{weight: string; reps: string}>();
+  const [seriesDraft, setSeriesDraft] = useState<SeriesDraft>();
   const [seriesError, setSeriesError] = useState('');
   const [seriesMessage, setSeriesMessage] = useState('');
   const [rename, setRename] = useState<{lapId: string; name: string}>();
@@ -257,6 +260,37 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     void saveCheckpoint(next).then(saved => { if (saved && !completed.current) updateNotification(next); });
   }
 
+  function selectedIndex(state?: WorkoutSession) {
+    if (!state) return 0;
+    const alias = itemAliases?.[state.itemId];
+    const itemId = alias?.workoutId === workoutId ? alias.itemId : state.itemId;
+    return items.findIndex(row => row.id === itemId && row.exerciseId === state.exerciseId);
+  }
+
+  function seriesRecorded(state?: WorkoutSession, exercise?: TrainingExercise) {
+    return !!exercise && !!state?.loggedSeries?.some(log => log.series === state.series &&
+      (log.itemId === exercise.id || (itemAliases?.[log.itemId]?.workoutId === workoutId && itemAliases[log.itemId].itemId === exercise.id)));
+  }
+
+  function openSeries() {
+    const state = current.current;
+    if (!state || stale.current || completed.current || busy.current) return;
+    const pending = state.pendingSeries;
+    const exercise = items[selectedIndex(state)];
+    if (!pending && (!exercise || state.series > exercise.sets || seriesRecorded(state, exercise) ||
+      (!exercise.logWeight && exercise.exerciseId !== WARMUP_EXERCISE_ID))) return;
+    setSeriesError('');
+    if (pending) {
+      setSeriesDraft(pending.duration === undefined ? {weight: String(pending.weight), reps: String(pending.reps)}
+        : {duration: String(pending.duration / 60)});
+    } else if (exercise.exerciseId === WARMUP_EXERCISE_ID) {
+      setSeriesDraft({duration: warmupMinutes(exercise.reps)});
+    } else {
+      setSeriesDraft({weight: exercise.weight == null ? '' : String(exercise.weight), reps: exercise.reps.match(/^\s*(\d+)/)?.[1] ?? ''});
+    }
+    toggle(false);
+  }
+
   async function lap(operationId?: string) {
     const state = current.current;
     if (!state || stale.current || completed.current || busy.current) return;
@@ -264,6 +298,10 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     const position = selectedIndex(state);
     const item = items[position];
     if (!state.pending && (!item || state.series > item.sets)) return;
+    if (!state.pending && item.exerciseId === WARMUP_EXERCISE_ID) {
+      openSeries();
+      return;
+    }
     const elapsed = elapsedWorkout(state, time);
     const seconds = Math.floor((elapsed - state.previousLap) / 100) / 10;
     if (!state.pending && seconds < 0.1) return;
@@ -331,30 +369,32 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     }
   }
 
-  function openSeries() {
-    const pending = current.current?.pendingSeries;
-    setSeriesError('');
-    setSeriesDraft(pending ? {weight: String(pending.weight), reps: String(pending.reps)} : {
-      weight: item.weight == null ? '' : String(item.weight),
-      reps: item.reps.match(/^\s*(\d+)/)?.[1] ?? '',
-    });
-  }
-
   async function saveSeries() {
     const state = current.current;
     if (!seriesDraft || !state || stale.current || completed.current || busy.current) return;
-    const weight = Number(seriesDraft.weight);
-    const reps = Number(seriesDraft.reps);
-    if (!seriesDraft.weight.trim() || !Number.isFinite(weight) || weight < 0 || weight > 2000 ||
-      !Number.isInteger(reps) || reps < 1 || reps > 1000) {
-      setSeriesError('Inserisci un peso da 0 a 2000 kg e da 1 a 1000 ripetizioni.');
-      return;
+    let log = state.pendingSeries;
+    if (!log) {
+      if (!selected || seriesLogged) return;
+      const currentSeries = {id: crypto.randomUUID(), itemId: item.id, exerciseId: item.exerciseId,
+        name: item.name, series: state.series, date: dateInRome.format(new Date())};
+      if ('duration' in seriesDraft) {
+        const minutes = Number(seriesDraft.duration);
+        if (!warmup || !Number.isFinite(minutes) || minutes < 0.1 || minutes > 1440) {
+          setSeriesError('Inserisci una durata da 0,1 a 1440 minuti.');
+          return;
+        }
+        log = {...currentSeries, duration: minutes * 60};
+      } else {
+        const weight = Number(seriesDraft.weight);
+        const reps = Number(seriesDraft.reps);
+        if (!item.logWeight || !seriesDraft.weight.trim() || !Number.isFinite(weight) || weight < 0 || weight > 2000 ||
+          !Number.isInteger(reps) || reps < 1 || reps > 1000) {
+          setSeriesError('Inserisci un peso da 0 a 2000 kg e da 1 a 1000 ripetizioni.');
+          return;
+        }
+        log = {...currentSeries, weight, reps};
+      }
     }
-    if (!state.pendingSeries && (!selected || !item.logWeight || seriesLogged)) return;
-    const log = state.pendingSeries ?? {
-      id: crypto.randomUUID(), itemId: item.id, exerciseId: item.exerciseId, name: item.name,
-      series: state.series, date: dateInRome.format(new Date()), weight, reps,
-    };
     const retryState = {...state, pendingSeries: log};
     busy.current = true;
     setSaving(true);
@@ -367,7 +407,9 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         ...retryState, pendingSeries: undefined,
         loggedSeries: [...(retryState.loggedSeries ?? []), {itemId: log.itemId, series: log.series}],
       });
-      setSeriesMessage(`Serie ${log.series} · ${loadFormat.format(log.weight)} kg · ${destination === 'device' ? 'Salvata sul dispositivo' : 'Registrata nello storico'}`);
+      const measurement = log.duration === undefined ? `Serie ${log.series} · ${loadFormat.format(log.weight)} kg`
+        : `${log.name} · ${loadFormat.format(log.duration / 60)} min`;
+      setSeriesMessage(`${measurement} · ${destination === 'device' ? 'Salvata sul dispositivo' : 'Registrata nello storico'}`);
       setSeriesDraft(undefined);
     } catch (reason) {
       if (mounted.current && !stale.current) {
@@ -521,23 +563,20 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     void closeWorkoutNotification(final.id).catch(() => {});
   }
 
-  function selectedIndex(state?: WorkoutSession) {
-    if (!state) return 0;
-    const alias = itemAliases?.[state.itemId];
-    const itemId = alias?.workoutId === workoutId ? alias.itemId : state.itemId;
-    return items.findIndex(row => row.id === itemId && row.exerciseId === state.exerciseId);
-  }
   const index = selectedIndex(session);
   const item = items[index];
   const series = session?.series ?? 1;
   const selected = !!item && series <= item.sets;
-  const seriesLogged = session?.loggedSeries?.some(log =>
-    log.series === series && (log.itemId === item?.id ||
-      (itemAliases?.[log.itemId]?.workoutId === workoutId && itemAliases[log.itemId].itemId === item?.id)));
+  const warmup = item?.exerciseId === WARMUP_EXERCISE_ID;
+  const pendingDuration = session?.pendingSeries?.duration !== undefined;
+  const seriesLogged = seriesRecorded(session, item);
+  const advanceAfterSave = seriesLogged && !session?.pendingSeries && series < (item?.sets ?? 0);
   const running = session?.runningSince != null;
   const elapsed = session ? elapsedWorkout(session, now) : 0;
-  const description = item && <><p className="training-reps">{item.sets} × {item.reps}</p>
-    {item.weight != null && <p className="training-weight">{loadFormat.format(item.weight)} kg</p>}</>;
+  const plannedMinutes = warmup ? warmupMinutes(item.reps) : '';
+  const description = item && (warmup ? (plannedMinutes && <p className="training-reps">{loadFormat.format(Number(plannedMinutes))} min</p>)
+    : <><p className="training-reps">{item.sets} × {item.reps}</p>
+      {item.weight != null && <p className="training-weight">{loadFormat.format(item.weight)} kg</p>}</>);
 
   if (conflict) return <main className="training-screen"><div className="training-stage">
     <p className="training-error" role="alert">{conflict}</p>
@@ -552,8 +591,8 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
       {phase === 'intro' && <div className="training-intro">
         <h1 ref={heading} tabIndex={-1}>{session ? 'Riprendi ' : 'Avvia '}{title}</h1>
         {selected && <div className="training-preview"><h2>{item.name}</h2>{description}
-          {session && <p>Serie {series} di {item.sets} · {formatWorkoutTime(elapsed)}</p>}</div>}
-        <p>Premi Tempo per registrare il parziale della serie.</p>
+          {session && <p>{!warmup && `Serie ${series} di ${item.sets} · `}{formatWorkoutTime(elapsed)}</p>}</div>}
+        <p>{warmup ? 'Registra la durata del riscaldamento in minuti.' : 'Premi Tempo per registrare il parziale della serie.'}</p>
         {copyDisabled && <p>Salva i tempi del cronometro prima di chiudere questa finestra.</p>}
         <button type="button" className="training-start" onClick={() => {
           setNotificationMessage('');
@@ -583,7 +622,9 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
             {items.map((row, i) => <option key={row.id} value={row.id}>{i + 1}. {row.name}</option>)}
           </select>
         </>}
-        {session.pendingSeries && <button ref={seriesButton} className="training-start" type="button" disabled={saving} onClick={openSeries}>Riprova salvataggio serie</button>}
+        {session.pendingSeries && <button ref={seriesButton} className="training-start" type="button" disabled={saving} onClick={openSeries}>
+          {pendingDuration ? 'Riprova salvataggio durata' : 'Riprova salvataggio serie'}
+        </button>}
         <button ref={stopButton} type="button" className="training-stop" disabled={saving} onClick={() => setConfirm(true)}>Stop</button>
       </div>}
       {phase === 'training' && session && selected && <>
@@ -607,7 +648,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
             </button>}
           </div>
         </div>
-        <div className="training-series" aria-live="polite">Serie {series}/{item.sets}<small>Esercizio {index + 1}/{items.length}</small></div>
+        <div className="training-series" aria-live="polite">{!warmup && `Serie ${series}/${item.sets}`}<small>Esercizio {index + 1}/{items.length}</small></div>
         <nav className="training-nav" aria-label="Navigazione allenamento">
           <button className="training-edge training-edge-left" type="button" aria-label="Esercizio precedente" disabled={index === 0 || saving || !!session.pending} onClick={() => moveExercise(-1)}><ArrowLeft aria-hidden="true"/></button>
           <button className="training-edge training-edge-up" type="button" aria-label="Serie precedente" disabled={(index === 0 && series === 1) || saving || !!session.pending} onClick={() => moveSeries(-1)}><ArrowUp aria-hidden="true"/></button>
@@ -619,17 +660,21 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
             <button type="button" className="training-play" disabled={saving} onClick={() => toggle(!running)}>
               {running ? <Pause size={22}/> : <Play size={22}/>} {running ? 'Pausa' : 'Avvia'}
             </button>
-            <div className="training-secondary-buttons">
+            <div className="training-secondary-buttons" data-duration-only={warmup && !session.pending ? true : undefined}>
               <button ref={stopButton} type="button" className="training-stop" disabled={saving} onClick={() => setConfirm(true)}><Square size={18}/> Stop</button>
               <button type="button" disabled={saving || !!session.pending} onClick={reset}><RotateCcw size={18}/> Reset</button>
-              <button type="button" aria-disabled={saving || (!session.pending && elapsed - session.previousLap < 100)} onClick={() => void lap()}>
+              {(!warmup || session.pending) && <button type="button" aria-disabled={saving || (!session.pending && elapsed - session.previousLap < 100)} onClick={() => void lap()}>
                 <Timer size={18}/> {saving ? 'Salvo…' : session.pending ? 'Riprova' : 'Tempo'}
-              </button>
+              </button>}
             </div>
-            {(item.logWeight || session.pendingSeries) && <button ref={seriesButton} type="button" className="training-log-series"
-              disabled={saving || (!session.pendingSeries && seriesLogged)} onClick={openSeries}>
-              <Dumbbell size={17} aria-hidden="true"/>
-              {session.pendingSeries ? 'Riprova salvataggio serie' : seriesLogged ? 'Serie registrata' : 'Registra questa serie'}
+            {(item.logWeight || warmup || session.pendingSeries) && <button ref={seriesButton} type="button" className="training-log-series"
+              disabled={saving || (!session.pendingSeries && seriesLogged && (!advanceAfterSave || !!session.pending))}
+              onClick={advanceAfterSave ? () => moveSeries(1) : openSeries}>
+              {advanceAfterSave ? <ArrowDown size={17} aria-hidden="true"/> : warmup || pendingDuration ? <Timer size={17} aria-hidden="true"/>
+                : <Dumbbell size={17} aria-hidden="true"/>}
+              {advanceAfterSave ? `Vai alla serie ${series + 1} di ${item.sets}`
+                : session.pendingSeries ? (pendingDuration ? 'Riprova salvataggio durata' : 'Riprova salvataggio serie')
+                  : warmup ? (seriesLogged ? 'Durata registrata' : 'Registra durata') : seriesLogged ? 'Serie registrata' : 'Registra questa serie'}
             </button>}
           </div>
         </div>
@@ -652,22 +697,33 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
         else seriesButton.current?.focus();
       }}>
         <DialogHeader>
-          <DialogTitle>Registra questa serie</DialogTitle>
-          <DialogDescription>{session?.pendingSeries?.name ?? item?.name} · Serie {session?.pendingSeries?.series ?? series}</DialogDescription>
+          <DialogTitle>{seriesDraft && 'duration' in seriesDraft ? 'Registra durata' : 'Registra questa serie'}</DialogTitle>
+          <DialogDescription>{session?.pendingSeries?.name ?? item?.name}
+            {seriesDraft && 'weight' in seriesDraft && ` · Serie ${session?.pendingSeries?.series ?? series}`}
+          </DialogDescription>
         </DialogHeader>
         {seriesDraft && <form className="training-name-form" onSubmit={event => {event.preventDefault(); void saveSeries();}}>
-          <label htmlFor="training-series-weight">Peso (kg)</label>
-          <input id="training-series-weight" type="number" inputMode="decimal" step="any" min={0} max={2000} required
-            readOnly={saving || !!session?.pendingSeries} value={seriesDraft.weight}
-            onChange={event => setSeriesDraft({...seriesDraft, weight: event.target.value})}/>
-          <label htmlFor="training-series-reps">Ripetizioni</label>
-          <input id="training-series-reps" type="number" inputMode="numeric" min={1} max={1000} required
-            readOnly={saving || !!session?.pendingSeries} value={seriesDraft.reps}
-            onChange={event => setSeriesDraft({...seriesDraft, reps: event.target.value})}/>
+          {'duration' in seriesDraft ? <>
+            <label htmlFor="training-series-duration">Durata (minuti)</label>
+            <input id="training-series-duration" type="number" inputMode="decimal" step="any" min={0.1} max={1440} required
+              readOnly={saving || !!session?.pendingSeries} value={seriesDraft.duration}
+              onChange={event => setSeriesDraft({duration: event.target.value})}/>
+          </> : <>
+            <label htmlFor="training-series-weight">Peso (kg)</label>
+            <input id="training-series-weight" type="number" inputMode="decimal" step="any" min={0} max={2000} required
+              readOnly={saving || !!session?.pendingSeries} value={seriesDraft.weight}
+              onChange={event => setSeriesDraft({...seriesDraft, weight: event.target.value})}/>
+            <label htmlFor="training-series-reps">Ripetizioni</label>
+            <input id="training-series-reps" type="number" inputMode="numeric" min={1} max={1000} required
+              readOnly={saving || !!session?.pendingSeries} value={seriesDraft.reps}
+              onChange={event => setSeriesDraft({...seriesDraft, reps: event.target.value})}/>
+          </>}
           {seriesError && <p role="alert">{seriesError}</p>}
           <DialogFooter>
             <button type="button" className="btn btn-outline" disabled={saving} onClick={() => setSeriesDraft(undefined)}>Chiudi</button>
-            <button type="submit" className="btn btn-primary" disabled={saving}>{saving ? 'Salvo…' : session?.pendingSeries ? 'Riprova' : 'Salva serie'}</button>
+            <button type="submit" className="btn btn-primary" disabled={saving}>
+              {saving ? 'Salvo…' : session?.pendingSeries ? 'Riprova' : 'duration' in seriesDraft ? 'Salva durata' : 'Salva serie'}
+            </button>
           </DialogFooter>
         </form>}
       </DialogContent>

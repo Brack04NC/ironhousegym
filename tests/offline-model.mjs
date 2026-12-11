@@ -292,4 +292,25 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(state.snapshot.entries.find(row => row.id === entryId).weight, 45);
   assert.deepEqual(state.snapshot.annotations, [annotation]);
 }
+{
+  const warmup = {
+    operationId: crypto.randomUUID(), createdAt: '2026-01-02T10:00:00Z',
+    body: {...log.body, workoutId:'official', itemId:'warmup-item', exerciseId:'cardio-warmup',
+      kind:'cardio', seriesNumber:1, sets:1, weight:0, reps:1, duration:450, distance:null, speed:null},
+  };
+  const state = structuredClone({ownerId:owner, snapshot, queue:[warmup]});
+  state.snapshot.exercises.push({id:'cardio-warmup', owner_id:null});
+  state.snapshot.items.push({id:'warmup-item', workout_id:'official', exercise_id:'cardio-warmup', sets:1});
+  validateOwnership(state.snapshot, warmup.body);
+  assert.throws(() => validateOwnership(state.snapshot, {...warmup.body, distance:1}));
+  const entryId = `serie:${owner}:${warmup.operationId}`;
+  const pending = deviceState(state).data.entries.find(row => row.id === entryId);
+  assert.deepEqual([pending.kind,pending.duration,pending.workout_item_id],['cardio',450,'warmup-item']);
+  assert.throws(() => acknowledge(state, warmup, {id:'wrong-entry'}));
+  assert.equal(state.queue.length,1);
+  acknowledge(state, warmup, {id:entryId});
+  assert.equal(state.queue.length,0);
+  assert.equal(state.snapshot.entries.find(row => row.id === entryId).duration,450);
+  assert.deepEqual(state.snapshot.annotations,[annotation]);
+}
 console.log('OK: isolamento della copia locale, ID riconciliati, conflitti, recupero delle registrazioni e replay tardivo.');

@@ -38,6 +38,15 @@ try{
  assert.equal(db.prepare("SELECT machine_id FROM workout_items WHERE id='legacy-pair'").get().machine_id,'existing-rowing');
  const rowing=db.prepare("SELECT * FROM machines WHERE id='existing-rowing'").get();assert.equal(rowing.status,'maintenance');assert.ok(rowing.exercise_id);assert.ok(JSON.parse(rowing.settings_json).some(f=>f.label==='Appoggio'));
  const before=db.prepare('SELECT COUNT(*) n FROM machines').get().n;await ensureMachineCatalog(adapter);assert.equal(db.prepare('SELECT COUNT(*) n FROM machines').get().n,before);
+ // A database with the original machine catalogue adds warmup without resetting existing settings.
+ db.exec("DELETE FROM exercises WHERE id='cardio-warmup'; UPDATE gym SET machine_catalog_version=1; UPDATE machines SET settings_json='[]' WHERE id='existing-rowing';");
+ await ensureMachineCatalog(adapter);
+ await ensureMachineCatalog(adapter);
+ assert.deepEqual({...db.prepare("SELECT name,muscle,equipment FROM exercises WHERE id='cardio-warmup'").get()},
+  {name:'Riscaldamento',muscle:'Cardio',equipment:'free'});
+ assert.equal(db.prepare('SELECT machine_catalog_version FROM gym').get().machine_catalog_version,2);
+ assert.equal(db.prepare("SELECT settings_json FROM machines WHERE id='existing-rowing'").get().settings_json,'[]');
+ assert.equal(db.prepare('SELECT COUNT(*) n FROM machines').get().n,before);
  const template=[{id:'seat',label:'Seduta',type:'number',value:'3'},{id:'support',label:'Appoggio',type:'number',value:'4'}],saved=[{...template[0],value:''},{id:'personal-mono',label:'Mono',type:'boolean',value:'yes'}];
  const merged=mergeMachineSettings(template,saved);assert.equal(merged[0].value,'');assert.equal(merged[1].value,'4');assert.equal(merged[2].value,'yes');
  const retained=mergeMachineSettings([],saved);assert.equal(retained.find(f=>f.label==='Seduta').id,'personal-seat');assert.equal(retained.find(f=>f.label==='Mono').id,'personal-mono');

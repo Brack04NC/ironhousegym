@@ -1,4 +1,5 @@
 import {database, first} from './gym-db';
+import {WARMUP_EXERCISE_ID} from './gym-types';
 import {AuthError, gymIdentity, hash, secret} from './gym-auth';
 
 import {workoutShareToken} from './workout-share-link';
@@ -119,6 +120,8 @@ export function publicWorkoutShare(share: InternalWorkoutShare) {
   return {
     title: share.title,
     authorName: share.authorName,
-    items: share.items.map(({name,machineName,sets,reps,weight})=>({name,machineName,sets,reps,weight})),
+    items: share.items.map(({exerciseId,name,machineName,sets,reps,weight})=>({
+      name,machineName,sets,reps,weight,...(exerciseId===WARMUP_EXERCISE_ID?{durationOnly:true}:{}),
+    })),
   };
 }

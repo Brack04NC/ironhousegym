@@ -18,9 +18,7 @@ export type WorkoutSeriesLog = {
   name: string;
   series: number;
   date: string;
-  weight: number;
-  reps: number;
-};
+} & ({weight: number; reps: number; duration?: never} | {duration: number; weight?: never; reps?: never});
 
 export type WorkoutSession = {
   id: string;
@@ -47,10 +45,12 @@ export function workoutSeriesEntryId(owner: string, operationId: string) {
 }
 
 export function workoutSeriesMutation(series: WorkoutSeriesLog, workoutId: string, itemId: string) {
-  return {
-    action: 'entry', kind: 'weight', workoutId, exerciseId: series.exerciseId, itemId,
-    seriesNumber: series.series, weight: series.weight, reps: series.reps, sets: 1, note: '', date: series.date,
+  const entry = {
+    action: 'entry', workoutId, exerciseId: series.exerciseId, itemId,
+    seriesNumber: series.series, sets: 1, note: '', date: series.date,
   } as const;
+  return series.duration === undefined ? {...entry, kind: 'weight', weight: series.weight, reps: series.reps} as const
+    : {...entry, kind: 'cardio', duration: series.duration, weight: 0, reps: 1, distance: null, speed: null} as const;
 }
 
 export const workoutTimeNameLimit = 100;

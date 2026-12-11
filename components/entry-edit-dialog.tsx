@@ -3,7 +3,7 @@
 import {useState, type FormEvent} from 'react';
 import {Save} from 'lucide-react';
 import {Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle} from '@/components/ui/dialog';
-import type {Entry} from '@/lib/gym-types';
+import {WARMUP_EXERCISE_ID, type Entry} from '@/lib/gym-types';
 
 export function EntryEditDialog({
   entry, description, busy, offline, onClose, restoreFocus, onSave,
@@ -18,6 +18,7 @@ export function EntryEditDialog({
 }) {
   const [error, setError] = useState('');
   const cardio = entry.kind === 'cardio';
+  const warmup = entry.exercise_id === WARMUP_EXERCISE_ID;
   const durationMinutes = entry.duration == null ? '' : String(entry.duration / 60);
 
   async function submit(event: FormEvent<HTMLFormElement>) {
@@ -32,8 +33,8 @@ export function EntryEditDialog({
       expected: {duration: entry.duration ?? null, distance: entry.distance ?? null, speed: entry.speed ?? null, note: entry.note},
       changes: {
         duration: number('duration') === Number(durationMinutes) ? entry.duration : number('duration') * 60,
-        distance: optional('distance'),
-        speed: optional('speed'),
+        distance: warmup ? null : optional('distance'),
+        speed: warmup ? null : optional('speed'),
         note,
       },
     } : {
@@ -62,15 +63,15 @@ export function EntryEditDialog({
       <form onSubmit={submit}>
         <fieldset className="form-grid min-w-0" disabled={busy}>
           {cardio ? <>
-            <label className="field"><span>Durata (min)</span>
-              <input name="duration" type="number" inputMode="decimal" min={0} max={1440} step="any" required defaultValue={durationMinutes}/>
+            <label className="field"><span>{warmup ? 'Durata (minuti)' : 'Durata (min)'}</span>
+              <input name="duration" type="number" inputMode="decimal" min={warmup ? 0.1 : 0} max={1440} step="any" required defaultValue={durationMinutes}/>
             </label>
-            <label className="field"><span>Distanza (km)</span>
+            {!warmup && <><label className="field"><span>Distanza (km)</span>
               <input name="distance" type="number" inputMode="decimal" min={0} max={1000} step="any" defaultValue={entry.distance ?? ''}/>
             </label>
             <label className="field"><span>Velocità (km/h)</span>
               <input name="speed" type="number" inputMode="decimal" min={0} max={200} step="any" defaultValue={entry.speed ?? ''}/>
-            </label>
+            </label></>}
           </> : <>
             <label className="field"><span>Carico (kg)</span>
               <input name="weight" type="number" inputMode="decimal" min={0} max={2000} step="any" required defaultValue={entry.weight}/>

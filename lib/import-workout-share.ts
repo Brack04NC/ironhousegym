@@ -1,6 +1,7 @@
 import {AuthError, hash} from './gym-auth';
 import {database, rows} from './gym-db';
 import {exerciseIdentity} from './gym-progress';
+import {WARMUP_EXERCISE_ID} from './gym-types';
 import type {Exercise} from './gym-types';
 import {readWorkoutShare} from './workout-shares';
 
@@ -52,13 +53,15 @@ export async function importWorkoutShare(token: string, memberId: string) {
   const personal = new Map<string, string>();
   for (const exercise of visible) {
     const key = exerciseIdentity(exercise);
-    if (!byContent.has(key)) byContent.set(key, exercise);
+    // Older shared programs can contain a custom exercise with the same name.
+    if (exercise.id !== WARMUP_EXERCISE_ID && !byContent.has(key)) byContent.set(key, exercise);
     if (exercise.owner_id === memberId && exercise.equipment !== 'machine') personal.set(key, exercise.id);
   }
   const prepared = share.items.map(item => {
     const identity = exerciseIdentity({...item, description: ''});
     const source = byId.get(item.exerciseId);
-    const candidate = source && source.owner_id === null && source.name === item.name && source.muscle === item.muscle
+    const candidate = source && source.owner_id === null &&
+      (source.id === WARMUP_EXERCISE_ID || (source.name === item.name && source.muscle === item.muscle))
       ? source : byContent.get(identity);
     return {
       name: item.name, muscle: item.muscle, machineId: item.machineId,

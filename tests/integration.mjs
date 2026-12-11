@@ -46,7 +46,11 @@ async function recentGoogleSession(memberId){
 try{
  await request(null,null,401);let a=await request(admin,null);assert.equal(a.initialized,false);
  await request(admin,{action:'setup',name:'Amministratore test',examples:true},201);await request(admin,{action:'setup',name:'Secondo account',examples:false},409);
- a=await request(admin,null);assert.equal(a.exercises.length,26);assert.equal(a.exercises.find(e=>e.id==='chest').equipment,'machine');assert.equal(a.exercises.find(e=>e.id==='incline').equipment,'free');assert.ok(a.machines.some(m=>m.name==='Chest press inclinata'));assert.ok(a.items.filter(i=>['lat','legcurl'].includes(i.exercise_id)).every(i=>i.machine_id));assert.equal(a.workouts.length,2);assert.equal(a.entries.length,0);
+ a=await request(admin,null);assert.equal(a.exercises.length,27);assert.equal(a.exercises.find(e=>e.id==='chest').equipment,'machine');assert.equal(a.exercises.find(e=>e.id==='incline').equipment,'free');assert.ok(a.machines.some(m=>m.name==='Chest press inclinata'));assert.ok(a.items.filter(i=>['lat','legcurl'].includes(i.exercise_id)).every(i=>i.machine_id));assert.equal(a.workouts.length,2);assert.equal(a.entries.length,0);
+ const warmupId='cardio-warmup';
+ const warmupExercise=a.exercises.find(e=>e.id===warmupId);
+ assert.deepEqual([warmupExercise.name,warmupExercise.muscle,warmupExercise.owner_id,warmupExercise.equipment],['Riscaldamento','Cardio',null,'free']);
+ await request(admin,{action:'delete-exercise',id:warmupId},409);
  await request(unknown,null,403);
  await request(admin,{action:'member',name:'Atleta Alice',email:alice.email,role:'user',status:'active',subscription_type:'  Piano test  '});
  await request(admin,{action:'member',name:'Atleta Bob',email:bob.email,role:'user',status:'active'});
@@ -611,6 +615,39 @@ try{
  await request(alice,cardioEdit);
  const correctedCardio=(await readHistory('cardio-treadmill')).cardioEntries.find(e=>e.id===cardioEditId);
  assert.deepEqual(correctedCardio,{...cardioBefore,...cardioEdit.changes,note:'Velocità ricalcolata'});
+ const warmupItem={exerciseId:warmupId,sets:1,reps:'7,5 min',weight:null};
+ const warmupWorkout={action:'workout',memberId:al.member.id,official:false,title:'Scheda con riscaldamento',items:[warmupItem]};
+ await request(alice,{...warmupWorkout,items:[{...warmupItem,sets:3}]},400);
+ const savedWarmup=await request(alice,warmupWorkout,201);
+ const warmupItemId=savedWarmup.itemIds[0];
+ assert.deepEqual({...db.prepare('SELECT sets,reps,target_weight FROM workout_items WHERE id=?').get(warmupItemId)},
+  {sets:1,reps:'7.5 min',target_weight:null});
+ const warmupRegistration={action:'entry',exerciseId:warmupId,workoutId:null,kind:'cardio',
+  weight:0,reps:1,sets:1,duration:450,distance:null,speed:null,note:'',date};
+ for(const change of [{kind:'weight'},{kind:'timed_set'},{duration:null},{distance:1},{speed:5},{sets:2},{reps:8},{weight:20}]){
+  await request(alice,{...warmupRegistration,...change},400);
+ }
+ const freeWarmup=await request(alice,warmupRegistration,201);
+ const warmupFromSheet={...warmupRegistration,workoutId:savedWarmup.id,itemId:warmupItemId};
+ const plannedWarmup=await request(alice,warmupFromSheet,201);
+ assert.equal(readEntry(plannedWarmup.id).workout_item_id,warmupItemId);
+ await request(alice,{action:'annotation',itemId:warmupItemId,workoutId:savedWarmup.id,exerciseId:warmupId,
+  annotationRevision:null,weight:20,note:''},400);
+ const warmupTimer={...warmupFromSheet,seriesNumber:1,duration:330,operationId:crypto.randomUUID(),expectedMemberId:al.member.id};
+ await request(alice,{...warmupTimer,seriesNumber:2},400);
+ const timerWarmup=await request(alice,warmupTimer,201);
+ assert.equal(timerWarmup.id,'serie:'+al.member.id+':'+warmupTimer.operationId);
+ assert.deepEqual(await request(alice,warmupTimer,201),timerWarmup);
+ assert.equal(readEntry(timerWarmup.id).series_number,1);
+ const warmupEdit={action:'edit-entry',id:freeWarmup.id,kind:'cardio',
+  expected:{duration:450,distance:null,speed:null,note:''},changes:{duration:480,distance:null,speed:null,note:''}};
+ await request(alice,{...warmupEdit,changes:{...warmupEdit.changes,speed:5}},400);
+ await request(alice,warmupEdit);
+ const warmupHistory=await readHistory(warmupId);
+ assert.equal(warmupHistory.record,null);
+ assert.deepEqual(warmupHistory.weightDays,[]);
+ assert.deepEqual(warmupHistory.cardioEntries.map(e=>e.duration).sort((a,b)=>a-b),[330,450,480]);
+ assert.ok(warmupHistory.cardioEntries.every(e=>e.distance===null&&e.speed===null));
  const adminStepUp=await recentGoogleSession(a.member.id);
  const dateOffset=days=>new Date(Date.parse(date+'T00:00:00Z')+days*86400000).toISOString().slice(0,10);
  const roster=async (query='',headers=adminStepUp,expected=200)=>{

@@ -1,4 +1,5 @@
 import { z } from 'zod';
+import {isWorkoutSeriesRegistration} from './gym-types';
 import type { GymData } from './gym-types';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutSeriesMutation, type WorkoutSession} from './workout-session';
 import { acknowledge, deviceState, itemIds, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
@@ -347,7 +348,7 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
   const op: Operation = {
     operationId: operationId ?? crypto.randomUUID(), createdAt: new Date().toISOString(), body: parsed.data,
   };
-  const series = parsed.data.action === 'entry' && parsed.data.kind === 'weight' && parsed.data.seriesNumber !== undefined
+  const series = parsed.data.action === 'entry' && isWorkoutSeriesRegistration(parsed.data)
     ? parsed.data : undefined;
   const seriesId = series && workoutSeriesEntryId(owner, op.operationId);
   return update(owner, account => {
@@ -366,9 +367,10 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     if (series && seriesId) {
       const entry = account.snapshot.entries.find(entry => entry.id === seriesId);
       if (entry) {
-        if (entry.kind !== 'weight' || entry.workout_id !== series.workoutId || entry.workout_item_id !== series.itemId ||
+        if (entry.kind !== series.kind || entry.workout_id !== series.workoutId || entry.workout_item_id !== series.itemId ||
             entry.exercise_id !== series.exerciseId || entry.series_number !== series.seriesNumber ||
-            entry.weight !== series.weight || entry.reps !== series.reps || entry.performed_at !== series.date) {
+            entry.weight !== series.weight || entry.reps !== series.reps || entry.performed_at !== series.date ||
+            (series.kind === 'cardio' && entry.duration !== series.duration)) {
           throw new Error('Questo identificativo è già associato a un’altra registrazione.');
         }
         return {id: seriesId, state: deviceState(account)};

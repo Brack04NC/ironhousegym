@@ -9,7 +9,7 @@ import styles from './workout-share.module.css';
 type SharedProgram = {
   title: string;
   authorName: string;
-  items: {name: string; sets: number; reps: string; weight: number | null; machineName: string | null}[];
+  items: {name: string; sets: number; reps: string; weight: number | null; machineName: string | null; durationOnly?: boolean}[];
 };
 type PageState =
   | {kind: 'loading'}
@@ -124,9 +124,11 @@ export function SharedWorkout({token}: {token: string}) {
                 <h3>{item.name}</h3>
                 {item.machineName && item.machineName !== item.name && <p className={styles.machine}>Macchinario · {item.machineName}</p>}
                 <dl className={styles.measures}>
+                  {item.durationOnly ? <div><dt>Durata</dt><dd>{item.reps.replace('.', ',')}</dd></div> : <>
                   <div><dt>Serie</dt><dd>{item.sets}</dd></div>
                   <div><dt>Ripetizioni</dt><dd>{item.reps}</dd></div>
                   {item.weight != null && <div><dt>Carico</dt><dd>{kg.format(item.weight)} kg</dd></div>}
+                  </>}
                 </dl>
               </li>
             )}</ol> : <p>La scheda è ancora senza esercizi.</p>}

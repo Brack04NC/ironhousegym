@@ -18,6 +18,7 @@ test('Il modello si importa e riconosce BOM, virgole decimali e campi facoltativ
   assert.deepEqual(parsed.workout.items, [
     {line: 2, type: 'free', name: 'Panca piana con bilanciere', sets: 3, reps: '8–12', weight: 12.5, notes: '', description: ''},
     {line: 3, type: 'machine', name: 'Lat machine', sets: 3, reps: '10', weight: null, notes: '', description: ''},
+    {line: 4, type: 'free', name: 'Riscaldamento', sets: 1, reps: '5 min', weight: null, notes: '', description: ''},
   ]);
 });
 

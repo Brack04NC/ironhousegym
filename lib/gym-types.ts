@@ -65,4 +65,23 @@ export type MachineField={id:string;label:string;type:'text'|'number'|'boolean';
 export type Machine={id:string;exercise_id:string|null;name:string;muscle:string;description:string;status:'available'|'maintenance';settings:MachineField[]};
 export type MachineSettings={member_id:string;machine_id:string;fields:MachineField[];version:number;updated_at:string};
 
-export const CARDIO_EXERCISES=[{id:'cardio-run',name:'Corsa'},{id:'cardio-elliptical',name:'Ellittica'},{id:'cardio-stairs',name:'Scale mobili / Stair climber'},{id:'cardio-treadmill',name:'Tapis roulant'},{id:'cardio-bike',name:'Cyclette'}];
+export const WARMUP_EXERCISE_ID = 'cardio-warmup';
+export const warmupExercise = {id:WARMUP_EXERCISE_ID,name:'Riscaldamento'};
+export const CARDIO_EXERCISES=[{id:'cardio-run',name:'Corsa'},{id:'cardio-elliptical',name:'Ellittica'},{id:'cardio-stairs',name:'Scale mobili / Stair climber'},{id:'cardio-treadmill',name:'Tapis roulant'},{id:'cardio-bike',name:'Cyclette'},warmupExercise];
+
+type Registration = {
+ kind:string; exerciseId:string; seriesNumber?:number;
+};
+
+export function isWorkoutSeriesRegistration(entry:Registration) {
+ return entry.seriesNumber !== undefined &&
+  (entry.kind === 'weight' || (entry.kind === 'cardio' && entry.exerciseId === WARMUP_EXERCISE_ID));
+}
+
+export function isWarmupRegistration(entry:Registration & {
+ weight:number; reps:number; sets:number; duration?:number|null; speed?:number|null; distance?:number|null;
+}) {
+ return entry.kind === 'cardio' && entry.duration != null && entry.duration > 0 &&
+  entry.distance == null && entry.speed == null && entry.weight === 0 && entry.reps === 1 && entry.sets === 1 &&
+  (entry.seriesNumber === undefined || entry.seriesNumber === 1);
+}

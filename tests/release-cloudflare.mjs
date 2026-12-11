@@ -91,7 +91,7 @@ try {
   db.prepare('INSERT INTO google_sessions (token_hash,member_id,expires_at,created_at) VALUES (?,?,?,?)').run(digest, admin.id, Math.floor(Date.now() / 1000) + 3600, new Date().toISOString());
   const sessionHeaders = { ...forged, Cookie: '__Host-iron-google=' + secret };
   r = await worker.fetch(req('/api/gym', { headers: sessionHeaders }), globalThis.__releaseEnv, {});
-  equal(r.status, 200, 'valid Google session reaches app'); const data = await r.json(); equal(data.member.id, admin.id, 'invited admin reused'); equal(data.exercises.length, 26, 'machine and cardio catalog initialized');
+  equal(r.status, 200, 'valid Google session reaches app'); const data = await r.json(); equal(data.member.id, admin.id, 'invited admin reused'); equal(data.exercises.length, 27, 'machine and cardio catalog initialized');
   r = await worker.fetch(req('/api/auth/logout', { headers: sessionHeaders }), globalThis.__releaseEnv, {});
   equal(r.status, 303, 'Google logout clears session before redirect'); equal(db.prepare('SELECT COUNT(*) n FROM google_sessions').get().n, 0, 'session revoked');
   equal((await worker.fetch(req('/api/gym', { headers: sessionHeaders }), globalThis.__releaseEnv, {})).status, 401, 'revoked session rejected');

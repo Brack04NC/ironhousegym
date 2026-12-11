@@ -1,7 +1,9 @@
 import { z } from 'zod';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutTimeNameLimit} from './workout-session';
 import {compareEntriesNewest} from './gym-progress';
+import {isWarmupRegistration,isWorkoutSeriesRegistration,WARMUP_EXERCISE_ID} from './gym-types';
 import type { Entry, GymData, Workout, WorkoutItem } from './gym-types';
+import {warmupMinutes} from './workout-duration';
 
 const title = z.string().trim().min(2).max(100);
 const description = z.string().trim().max(3000).default('');
@@ -100,12 +102,13 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
   if (body.action === 'entry') {
     const owner = data.member!.id;
     const id = receipt?.id ?? (body.kind === 'timed_set' ? workoutLapEntryId(owner, op.operationId)
-      : body.seriesNumber !== undefined ? workoutSeriesEntryId(owner, op.operationId) : op.operationId);
+      : isWorkoutSeriesRegistration(body) ? workoutSeriesEntryId(owner, op.operationId) : op.operationId);
     data.entries = [{
       id, member_id: data.member!.id, exercise_id: body.exerciseId, workout_id: body.workoutId,
       weight: body.weight, reps: body.reps, sets: body.sets, note: body.note, performed_at: body.date,
       created_at: op.createdAt, kind: body.kind, duration: body.duration, distance: body.distance, speed: body.speed,
-      ...((body.kind === 'weight' || body.kind === 'timed_set') && body.itemId ? {workout_item_id: body.itemId} : {}),
+      ...((body.kind === 'weight' || body.kind === 'timed_set' || body.exerciseId === WARMUP_EXERCISE_ID) && body.itemId
+        ? {workout_item_id: body.itemId} : {}),
       ...(body.seriesNumber !== undefined ? {series_number: body.seriesNumber} : {}),
     }, ...data.entries.filter(e => e.id !== id)];
     // A replayed receipt can refer to an entry outside the cached history.
@@ -209,12 +212,18 @@ export function validateOwnership(data: GymData, body: Mutation) {
     if (body.items.some(i => !data.exercises.some(e => e.id === i.exerciseId))) {
       throw new Error('Seleziona gli esercizi dal catalogo disponibile sul dispositivo.');
     }
+    if (body.items.some(i => i.exerciseId === WARMUP_EXERCISE_ID &&
+      (!warmupMinutes(i.reps) || i.sets !== 1 || i.weight !== null || i.machineId))) {
+      throw new Error('Per Riscaldamento indica solo la durata in minuti.');
+    }
+  } else if (body.exerciseId === WARMUP_EXERCISE_ID && !isWarmupRegistration(body)) {
+    throw new Error('Per Riscaldamento indica solo la durata in minuti.');
   } else if (body.kind === 'timed_set' && (!id || !body.itemId || !body.seriesNumber || !body.duration ||
     body.weight !== 0 || body.sets !== 1 || body.reps !== 1 || body.speed != null || body.distance != null ||
     !data.items.some(i => i.id === body.itemId && i.workout_id === id && i.exercise_id === body.exerciseId && i.sets >= body.seriesNumber!))) {
     throw new Error('La serie non è disponibile in questa scheda.');
   } else if (body.kind !== 'timed_set' && body.seriesNumber !== undefined &&
-    (body.kind !== 'weight' || !id || !body.itemId || body.sets !== 1 || !data.items.some(i =>
+    (!isWorkoutSeriesRegistration(body) || !id || !body.itemId || body.sets !== 1 || !data.items.some(i =>
       i.id === body.itemId && i.workout_id === id && i.exercise_id === body.exerciseId && i.sets >= body.seriesNumber!))) {
     throw new Error('La serie non è disponibile in questa scheda.');
   } else if (!data.exercises.some(e => e.id === body.exerciseId)
@@ -325,7 +334,7 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
   if (op.body.action === 'rename-time' && result.id !== workoutLapEntryId(account.ownerId, op.body.lapId)) {
     throw new Error('La conferma non corrisponde al tempo. Il nome resta in attesa.');
   }
-  if (op.body.action === 'entry' && op.body.kind === 'weight' && op.body.seriesNumber !== undefined &&
+  if (op.body.action === 'entry' && isWorkoutSeriesRegistration(op.body) &&
       result.id !== workoutSeriesEntryId(account.ownerId, op.operationId)) {
     throw new Error('La conferma non corrisponde alla serie. La registrazione resta in attesa.');
   }
