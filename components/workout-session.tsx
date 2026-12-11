@@ -9,6 +9,7 @@ import type {ItemAliases} from '@/lib/offline-model';
 import {closeWorkoutNotification, notificationAvailable, showWorkoutNotification} from '@/lib/workout-notification';
 import {
   elapsedWorkout, formatWorkoutTime, pauseWorkout, workoutClockNow, workoutNotificationCommand, workoutTimeNameLimit,
+  WorkoutAssignmentRemoved,
   type WorkoutLap, type WorkoutNotificationCommand, type WorkoutSeriesLog, type WorkoutSession,
 } from '@/lib/workout-session';
 import {
@@ -48,6 +49,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
   const [savedTime, setSavedTime] = useState<{lap: WorkoutLap; destination: 'device' | 'server'}>();
   const [seriesDraft, setSeriesDraft] = useState<SeriesDraft>();
   const [seriesError, setSeriesError] = useState('');
+  const [assignmentRemoved, setAssignmentRemoved] = useState(false);
   const [seriesMessage, setSeriesMessage] = useState('');
   const [rename, setRename] = useState<{lapId: string; name: string}>();
   const [renameError, setRenameError] = useState('');
@@ -280,6 +282,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
     if (!pending && (!exercise || state.series > exercise.sets || seriesRecorded(state, exercise) ||
       (!exercise.logWeight && exercise.exerciseId !== WARMUP_EXERCISE_ID))) return;
     setSeriesError('');
+    setAssignmentRemoved(false);
     if (pending) {
       setSeriesDraft(pending.duration === undefined ? {weight: String(pending.weight), reps: String(pending.reps)}
         : {duration: String(pending.duration / 60)});
@@ -371,7 +374,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
 
   async function saveSeries() {
     const state = current.current;
-    if (!seriesDraft || !state || stale.current || completed.current || busy.current) return;
+    if (!seriesDraft || !state || assignmentRemoved || stale.current || completed.current || busy.current) return;
     let log = state.pendingSeries;
     if (!log) {
       if (!selected || seriesLogged) return;
@@ -415,7 +418,31 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
       if (mounted.current && !stale.current) {
         current.current = retryState;
         setSession(retryState);
+        setAssignmentRemoved(reason instanceof WorkoutAssignmentRemoved);
         setSeriesError(reason instanceof Error && !(reason instanceof DOMException) ? reason.message : 'Serie da confermare. Riprova.');
+      }
+    } finally {
+      busy.current = false;
+      if (mounted.current) setSaving(false);
+    }
+  }
+
+  async function discardUnavailableSeries() {
+    const state = current.current;
+    if (!assignmentRemoved || !state?.pendingSeries || busy.current) return;
+    busy.current = true;
+    setSaving(true);
+    try {
+      const next = {...state, pendingSeries: undefined};
+      await checkpoint(next);
+      if (!mounted.current) return;
+      current.current = next;
+      setSession(next);
+      setSeriesDraft(undefined);
+      setAssignmentRemoved(false);
+    } catch (reason) {
+      if (mounted.current && !(reason instanceof ChangedWorkoutSession)) {
+        setSeriesError('Impossibile aggiornare la sessione salvata su questo dispositivo. Riprova.');
       }
     } finally {
       busy.current = false;
@@ -721,9 +748,11 @@ export function WorkoutSessionScreen({owner, workoutId, title, items, itemAliase
           {seriesError && <p role="alert">{seriesError}</p>}
           <DialogFooter>
             <button type="button" className="btn btn-outline" disabled={saving} onClick={() => setSeriesDraft(undefined)}>Chiudi</button>
-            <button type="submit" className="btn btn-primary" disabled={saving}>
+            {assignmentRemoved ? <button type="button" className="btn btn-primary" disabled={saving} onClick={() => void discardUnavailableSeries()}>
+              Scarta la serie e continua
+            </button> : <button type="submit" className="btn btn-primary" disabled={saving}>
               {saving ? 'Salvo…' : session?.pendingSeries ? 'Riprova' : 'duration' in seriesDraft ? 'Salva durata' : 'Salva serie'}
-            </button>
+            </button>}
           </DialogFooter>
         </form>}
       </DialogContent>

@@ -313,4 +313,44 @@ const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later
   assert.equal(state.snapshot.entries.find(row => row.id === entryId).duration,450);
   assert.deepEqual(state.snapshot.annotations,[annotation]);
 }
+{
+  const base = {action:'annotation', workoutId:'official', itemId:'official-item', exerciseId:'bench',
+    annotationRevision:annotation.updated_at, note:'Prima bozza', weight:0};
+  const firstNote = {operationId:crypto.randomUUID(), createdAt:'2026-02-01', body:base};
+  const secondNote = {operationId:crypto.randomUUID(), createdAt:'2026-02-02',
+    body:{...base, annotationRevision:firstNote.operationId, note:'Seconda bozza'}};
+  const state = {...account(), queue:[firstNote,secondNote]};
+  validateOwnership(state.snapshot, mutationSchema.parse(base));
+  assert.throws(()=>validateOwnership(state.snapshot,{...base, exerciseId:'other'}));
+  assert.throws(()=>validateOwnership(state.snapshot,{...base, workoutId:'other'}));
+  const device = deviceState(state);
+  assert.deepEqual(device.pendingAnnotationItems,['official-item']);
+  assert.equal(device.data.annotations[0].note,'Seconda bozza');
+  assert.equal(device.data.entries.length,state.snapshot.entries.length);
+  const saved = {...annotation, weight:0, note:base.note, revision:'already-saved', updated_at:firstNote.createdAt};
+  for(const receipt of [{id:'official-item'}, {id:'another-item',annotation:saved},
+    {id:'official-item',annotation:{...saved,member_id:'another'}}, {id:'official-item',annotation:{...saved,item_id:'another-item'}},
+    {id:'official-item',annotation:{...saved,note:'Altra bozza'}}, {id:'official-item',annotation:{...saved,weight:null}}]){
+    assert.throws(()=>acknowledge(state,firstNote,receipt));
+  }
+  assert.equal(state.queue.length,2);
+  acknowledge(state,firstNote,{id:'official-item',annotation:saved});
+  assert.equal(state.snapshot.annotations[0].revision,'already-saved');
+  assert.equal(secondNote.body.annotationRevision,'already-saved');
+  secondNote.error = {status:409,message:'Conflitto'};
+  state.snapshot.annotations[0] = {...saved,note:'Salvata altrove',revision:'altro-dispositivo'};
+  const issue = deviceState(state).issues[0];
+  assert.ok(issue.localDetails.includes(secondNote.body.note));
+  assert.ok(issue.serverDetails.includes('Salvata altrove'));
+  const discard = structuredClone(state);
+  assert.equal(resolveIssue(discard,secondNote.operationId,'server').data.annotations[0].note,'Salvata altrove');
+  assert.equal(resolveIssue(state,secondNote.operationId,'local').pending,1);
+  assert.equal(secondNote.body.annotationRevision,'altro-dispositivo');
+  assert.equal(secondNote.error,undefined);
+  const invalid = structuredClone(state);
+  invalid.snapshot.items=[];
+  invalid.queue[0].error={status:409,message:'Riga rimossa'};
+  assert.equal(deviceState(invalid).issues[0].canReapply,false);
+  assert.throws(()=>resolveIssue(invalid,invalid.queue[0].operationId,'local'));
+}
 console.log('OK: isolamento della copia locale, ID riconciliati, conflitti, recupero delle registrazioni e replay tardivo.');

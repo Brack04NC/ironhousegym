@@ -145,7 +145,17 @@ def check_admin_mobile(page):
     editor.get_by_label("Scadenza certificato medico", exact=True).fill(upcoming)
     editor.get_by_label("Codice badge").fill("Badge-T00061")
     expect(editor.get_by_role("checkbox", name="Badge attivo")).to_be_checked()
-    editor.get_by_role("button", name="Salva iscritto").tap()
+    with page.expect_request(lambda request: request.method == "POST" and request.url.endswith("/api/gym")) as save:
+        editor.get_by_role("button", name="Salva iscritto").tap()
+    payload = save.value.post_data_json
+    assert payload["changes"] == {
+        "subscription_type": "Mensile",
+        "subscription_expires_on": expired,
+        "medical_certificate_expires_on": upcoming,
+        "badge_code": "Badge-T00061",
+    }
+    assert payload["expected"]["badge_code"] is None
+    assert payload["expected"]["subscription_expires_on"] is None
     expect(editor).not_to_be_visible()
     expect(member).to_contain_text("Mensile")
     expect(member.locator('[data-tone="expired"]')).to_have_text("Scaduto")

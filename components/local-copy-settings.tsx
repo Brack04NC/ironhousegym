@@ -66,7 +66,7 @@ export function LocalCopySettings({isAdmin, state, copyEnabled, pendingRecovery,
     : readiness === 'preparing' ? 'Preparazione offline in corso' : 'Preparazione offline incompleta';
   return <section className="panel settings-card" aria-label="Copia locale">
     <h2>Copia locale</h2>
-    <p className="settings-help">Su un dispositivo personale puoi conservare schede, settaggi e le ultime {OFFLINE_HISTORY_LIMIT} registrazioni sincronizzate. La copia si apre offline fino a 7 giorni dall’ultima verifica online.</p>
+    <p className="settings-help">Su un dispositivo personale puoi conservare schede, appunti, settaggi e le ultime {OFFLINE_HISTORY_LIMIT} registrazioni sincronizzate. La copia si apre offline fino a 7 giorni dall’ultima verifica online.</p>
     {!copyEnabled && <p className="settings-help">Su un dispositivo condiviso, lascia disattivata la copia offline.</p>}
     <div role="status" aria-atomic="true">
       <p><strong>{availability}</strong></p>

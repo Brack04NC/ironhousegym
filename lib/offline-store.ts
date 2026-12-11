@@ -2,7 +2,7 @@ import { z } from 'zod';
 import {isWorkoutSeriesRegistration} from './gym-types';
 import type { GymData } from './gym-types';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutSeriesMutation, type WorkoutSession} from './workout-session';
-import { acknowledge, deviceState, itemIds, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
+import { acknowledge, deviceState, itemIds, matchesAnnotationReceipt, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
 import type { Account, ConflictChoice, Operation, OfflineState } from './offline-model';
 export type { OfflineState } from './offline-model';
 
@@ -352,6 +352,10 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     ? parsed.data : undefined;
   const seriesId = series && workoutSeriesEntryId(owner, op.operationId);
   return update(owner, account => {
+    if (op.body.action === 'annotation') {
+      const alias = account.itemAliases?.[op.body.itemId];
+      if (alias?.workoutId === op.body.workoutId) op.body.itemId = alias.itemId;
+    }
     if (operationId && op.body.action === 'entry' && op.body.kind === 'timed_set') {
       const confirmedId = workoutLapEntryId(owner, operationId);
       const entry = account.snapshot.entries.find(entry => entry.id === confirmedId);
@@ -378,6 +382,9 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     }
     const queued = account.queue.find(candidate => candidate.operationId === op.operationId);
     if (queued) {
+      if (op.body.action === 'annotation' && JSON.stringify(queued.body) === JSON.stringify(op.body)) {
+        return {id: op.operationId, state: deviceState(account)};
+      }
       if (queued.body.action === 'rename-time' && op.body.action === 'rename-time' &&
           queued.body.lapId === op.body.lapId && queued.body.name === op.body.name) {
         if (queued.error) throw new Error(queued.error.message);
@@ -428,11 +435,16 @@ function nextOperation(account: StoredAccount): Operation | undefined {
   // Keep dependent operations behind their rejected workout. Unrelated
   // workouts and standalone logs can still advance.
   const blocked = new Set<string>();
+  const blockedNotes = new Set<string>();
   const pendingLaps = new Set(account.queue.filter(op => op.body.action === 'entry' && op.body.kind === 'timed_set')
     .map(op => op.operationId));
   for (const op of account.queue) {
     const id = workoutId(op);
     if (op.error && op.body.action === 'workout' && id) blocked.add(id);
+    if (op.body.action === 'annotation') {
+      if (op.error) blockedNotes.add(op.body.itemId);
+      if (blockedNotes.has(op.body.itemId)) continue;
+    }
     if (op.body.action === 'rename-time' && pendingLaps.has(op.body.lapId)) continue;
     if (!op.error && (!id || !blocked.has(id))) return op;
   }
@@ -486,8 +498,13 @@ async function drain(owner: string): Promise<OfflineState | null> {
     const ids = itemIds(op);
     const receipt = z.object({
       ok: z.literal(true), id: z.string(), version: z.number().int().positive().optional(), itemIds: z.array(z.string()).optional(),
+      annotation: z.object({
+        member_id: z.string(), item_id: z.string(), note: z.string(), weight: z.number().nullable(), updated_at: z.string(),
+        revision: z.string().nullable().optional(), source_entry_id: z.string().nullable().optional(), weight_updated_at: z.string().nullable().optional(),
+      }).optional(),
     }).safeParse(raw);
-    if (!receipt.success || (op.body.action === 'workout' &&
+    if (!receipt.success || (op.body.action === 'annotation' && !matchesAnnotationReceipt(owner, op.body, receipt.data.id, receipt.data.annotation)) ||
+      (op.body.action === 'workout' &&
       (!receipt.data.version || receipt.data.itemIds?.length !== ids.length))) {
       throw new Error('Conferma del server incompleta. La modifica resta in attesa.');
     }

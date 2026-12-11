@@ -56,7 +56,7 @@ export function OfflineStatus({state, disconnected, shell, syncing, error, copyE
       {issue.localTitle && <p>Versione locale: <strong>{issue.localTitle}</strong></p>}
       {issue.serverTitle && <p>Versione online: <strong>{issue.serverTitle}</strong></p>}
       {(issue.localDetails.length > 0 || issue.serverDetails.length > 0) && <details>
-        <summary>Confronta il contenuto delle schede</summary>
+        <summary>{issue.isAnnotation ? 'Confronta gli appunti' : 'Confronta il contenuto delle schede'}</summary>
         <p><strong>Sul dispositivo</strong></p>
         <ul>{issue.localDetails.map((line, index) => <li key={index}>{line}</li>)}</ul>
         {issue.serverDetails.length > 0 && <>
@@ -65,8 +65,8 @@ export function OfflineStatus({state, disconnected, shell, syncing, error, copyE
         </>}
       </details>}
       <div className="offline-status-row">
-        <button className="btn btn-outline" disabled={syncing} onClick={() => onResolve(issue.operationId, 'server')}>Scarta modifica locale</button>
-        {issue.canReapply && <button className="btn btn-primary" disabled={syncing} onClick={() => onResolve(issue.operationId, 'local')}>Usa la versione locale</button>}
+        <button className="btn btn-outline" disabled={syncing} onClick={() => onResolve(issue.operationId, 'server')}>{issue.isAnnotation ? 'Usa la versione online' : 'Scarta modifica locale'}</button>
+        {issue.canReapply && <button className="btn btn-primary" disabled={syncing} onClick={() => onResolve(issue.operationId, 'local')}>{issue.isAnnotation ? 'Mantieni i miei appunti' : 'Usa la versione locale'}</button>}
         {issue.canDetach && <button className="btn btn-outline" disabled={syncing} onClick={() => onResolve(issue.operationId, 'detach')}>Registra senza scheda</button>}
         {issue.canKeepCopy && <button className="btn btn-primary" disabled={syncing} onClick={() => onResolve(issue.operationId, 'copy')}>Salva la versione locale come nuova scheda</button>}
       </div>

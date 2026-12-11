@@ -1,3 +1,5 @@
+export class WorkoutAssignmentRemoved extends Error {}
+
 export type WorkoutLap = {
   id: string;
   elapsed: number;

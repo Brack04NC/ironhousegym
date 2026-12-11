@@ -133,3 +133,36 @@ def check_workout_variants(playwright, origin, passwords):
         assert not any(row["kind"] == "weight" for row in trainer_view["entries"])
         assert next(row for row in trainer_view["items"] if row["id"] == official_item)["target_weight"] == 40
         assert all(row["target_weight"] is None for row in trainer_view["items"] if row["workout_id"] == variants[0]["id"])
+
+        retired_name = "Rematore ritirato di prova"
+        retired = _gym(admin, origin, expected=201, data={
+            "action": "exercise", "name": retired_name, "muscle": "Dorso", "shared": True,
+        })
+        retained_title = "Scheda con esercizio ritirato"
+        retained = _gym(admin, origin, expected=201, data={
+            "action": "workout", "memberId": member_id, "official": True, "title": retained_title,
+            "items": [{"exerciseId": retired["id"], "sets": 3, "reps": "8", "weight": 20}],
+        })
+        _gym(admin, origin, data={"action": "delete-exercise", "id": retired["id"]})
+        athlete.reload()
+        athlete.get_by_role("button", name="Le mie schede", exact=True).click()
+        athlete.get_by_role("heading", name=retained_title, exact=True).click()
+        expect(athlete.get_by_role("button", name=retired_name, exact=True)).to_be_visible()
+        athlete.get_by_role("button", name="Crea variante", exact=True).click()
+        editor = athlete.get_by_role("dialog", name="Crea variante")
+        expect(editor.get_by_role("combobox", name="Seleziona o cerca un esercizio")).to_have_value(retired_name)
+        editor.get_by_role("button", name="Salva scheda", exact=True).click()
+        expect(athlete.get_by_role("heading", name=f"Variante 1 - {retained_title}", exact=True)).to_be_visible()
+        expect(athlete.get_by_role("button", name=retired_name, exact=True)).to_be_visible()
+        current = _gym(athlete, origin)
+        copied = next(row for row in current["workouts"] if row.get("variant_of_workout_id") == retained["id"])
+        assert any(row["workout_id"] == copied["id"] and row["exercise_id"] == retired["id"] for row in current["items"])
+
+        athlete.get_by_role("button", name="Le mie schede", exact=True).click()
+        athlete.get_by_role("button", name="Nuova scheda", exact=True).click()
+        editor = athlete.get_by_role("dialog", name="Nuova scheda personale")
+        editor.get_by_role("button", name="Aggiungi esercizio").click()
+        picker = editor.get_by_role("combobox", name="Seleziona o cerca un esercizio").first
+        picker.fill(retired_name)
+        expect(editor.get_by_text("Nessun esercizio corrispondente.")).to_be_visible()
+        expect(editor.get_by_role("option").filter(has_text=retired_name)).to_have_count(0)

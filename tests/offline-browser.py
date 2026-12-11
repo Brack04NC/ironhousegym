@@ -21,11 +21,13 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 from playwright.sync_api import expect, sync_playwright
 
+from annotation_offline_browser import check_annotation_offline
 from membership_offline_browser import check_bulk_expiry_block, check_membership_offline
 from pwa_smoke import check_pwa_smoke
 from ui_navigation import check_admin_mobile, check_navigation_and_notes
 from ui_accessibility import check_ui_accessibility
 from warmup_browser import check_warmup
+from single_window_browser import check_single_window
 from workout_audit_browser import check_workout_audit
 from workout_csv_browser import check_workout_csv_import
 from workout_variants_browser import check_workout_variants
@@ -744,11 +746,16 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     open_settings(page)
     expect(page.get_by_role("region", name="Copia locale").get_by_role("button", name="Rimuovi la copia offline")).to_be_disabled()
     page.go_back()
+    # Persist the profile without leaving an athlete tab for Chromium to restore
+    # alongside the cold-start tab on the next launch.
+    page.goto("about:blank")
     context.close()
 
     # Reopen the same persisted browser profile with the network already disabled.
     context = open_browser(offline=True)
     page = context.pages[0]
+    for extra in context.pages[1:]:
+        extra.close()
     page.on("pageerror", lambda exc: print("Browser error:", exc, flush=True))
     response = page.goto(origin)
     expect(page.get_by_label("Disponibilità offline")).to_be_visible()
@@ -1461,6 +1468,8 @@ def main():
                             playwright, origin, directory, passwords[1], start_server, stop_server, previous_config,
                         )
                         print("OK: aggiornamento fra due release e sincronizzazione senza duplicati")
+                    check_single_window(playwright, origin, passwords[3], login, enable_personal_copy)
+                    print("OK: finestra unica per account, subentro offline e browser indipendenti")
                     # The next scenarios start with a fresh login window.
                     # All browser contexts share the local Worker's source IP.
                     stop_server()
@@ -1489,6 +1498,8 @@ def main():
                     print("OK: pressione prolungata, annullamento e blocco delle sole scadenze passate")
                     check_warmup(playwright, origin, passwords[3], enable_personal_copy)
                     print("OK: riscaldamento a durata singola da catalogo, scheda, cronometro e copia offline")
+                    check_annotation_offline(playwright, origin, passwords[0], enable_personal_copy, open_settings)
+                    print("OK: appunti e peso offline, replay senza duplicati, conflitti e rimozione della copia")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

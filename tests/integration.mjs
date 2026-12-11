@@ -133,6 +133,20 @@ try{
  al=await request(alice,null);assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_name,'Pressa 45°');
  await request(admin,{action:'delete-machine',id:machine.id});inventory=await request(admin,null);assert.equal(inventory.machines.length,initialMachineCount-1);
  al=await request(alice,null);assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_id,null);assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_name,'Pressa 45°');assert.ok(al.workouts.some(w=>w.id===machinePersonal.id));
+ const formerMachineVersion=al.workouts.find(w=>w.id===machinePersonal.id).version;
+ await request(alice,{...machineWorkout,id:machinePersonal.id,version:formerMachineVersion,
+  items:[{...machineWorkout.items[0],id:personalMachineItem.id,sets:4}]});
+ const officialMachineItem=al.items.find(i=>i.workout_id===machineOfficial.id);
+ const retiredVariant=await request(alice,{...machineWorkout,variantOfWorkoutId:machineOfficial.id,operationId:crypto.randomUUID(),expectedMemberId:al.member.id,
+  items:[{...machineWorkout.items[0],sourceItemId:officialMachineItem.id,machineId:null}]},201);
+ al=await request(alice,null);
+ assert.equal(al.items.find(i=>i.workout_id===retiredVariant.id).machine_name,officialMachineItem.machine_name);
+ await request(alice,{...machineWorkout,items:[{...machineWorkout.items[0],machineId:null}]},400);
+ const retiredMachineSeries={action:'entry',kind:'weight',operationId:crypto.randomUUID(),expectedMemberId:al.member.id,workoutId:machineOfficial.id,
+  itemId:officialMachineItem.id,exerciseId:machine.exercise_id,seriesNumber:1,sets:1,reps:8,weight:55,date};
+ await request(alice,retiredMachineSeries,201);
+ await request(alice,retiredMachineSeries,201);
+ assert.equal((await request(alice,null)).entries.filter(entry=>entry.workout_item_id===officialMachineItem.id&&entry.weight===55).length,1);
  // A machine is chosen directly and cannot be paired with an unrelated free exercise.
  const chest=al.machines.find(m=>m.exercise_id==='chest'),rowing=al.machines.find(m=>m.name==='Rowing');
  await request(alice,{...machineWorkout,items:[{...official.items[0],exerciseId:'bench',machineId:chest.id}]},400);
@@ -229,10 +243,27 @@ try{
  assert.equal((await request(admin,null)).exercises.find(e=>e.id===relinkTarget.id).archived,1);
  await request(alice,{action:'exercise',id:'bench',name:'Tentativo',muscle:'Petto',shared:false},403);
  await request(admin,{action:'exercise',id:'bench',name:'Panca piana',muscle:'Petto',description:'Indicazioni trainer',shared:true});
- await request(admin,{action:'delete-exercise',id:'bench'},409);
  const shared=await request(admin,{action:'exercise',name:'Nuovo condiviso',muscle:'Core',shared:true},201);
  await request(alice,{action:'delete-exercise',id:shared.id},403);
+ const sharedPrescription={...official.items[0],exerciseId:shared.id};
+ const existingShared=await request(admin,{...official,title:'Con esercizio da ritirare',items:[sharedPrescription]},201);
+ const historicalShared={action:'entry',kind:'weight',exerciseId:shared.id,workoutId:existingShared.id,
+  itemId:existingShared.itemIds[0],weight:22,reps:8,sets:1,date};
+ const oldRecord=await request(alice,historicalShared,201);
  await request(admin,{action:'delete-exercise',id:shared.id});
+ al=await request(alice,null);
+ assert.equal(al.exercises.find(exercise=>exercise.id===shared.id).archived,1);
+ assert.ok(al.items.some(item=>item.id===existingShared.itemIds[0]&&item.exercise_id===shared.id));
+ assert.ok(al.entries.some(entry=>entry.id===oldRecord.id&&entry.weight===22));
+ await request(alice,{...historicalShared,operationId:crypto.randomUUID(),expectedMemberId:al.member.id,seriesNumber:2,weight:24},201);
+ await request(bob,{...historicalShared,workoutId:null,itemId:undefined},403);
+ await request(admin,{...official,memberId:bo.member.id,title:'Non assegnabile',items:[sharedPrescription]},400);
+ await request(admin,{...official,id:existingShared.id,version:1,title:'Con esercizio conservato',
+  items:[{...sharedPrescription,id:existingShared.itemIds[0]},sharedPrescription]},400);
+ await request(admin,{...official,id:existingShared.id,version:1,title:'Con esercizio conservato',
+  items:[{...sharedPrescription,id:existingShared.itemIds[0],sets:2}]});
+ const noLongerAssigned=await request(alice,{...historicalShared,operationId:crypto.randomUUID(),expectedMemberId:al.member.id,seriesNumber:3},400);
+ assert.equal(noLongerAssigned.code,'workout_assignment_removed');
  await request(admin,{action:'exercise',id:custom.id,name:'Personale altrui',muscle:'Core',shared:true},403);
  for(const kind of ['stretch','contraction','cardio'])await request(alice,{action:'entry',kind,exerciseId:kind==='cardio'?'cardio-run':'bench',workoutId:null,weight:0,reps:1,sets:2,note:'',date,duration:kind==='cardio'?1800:45,distance:kind==='cardio'?5:null},201);
  al=await request(alice,null);assert.equal(al.entries.find(e=>e.kind==='cardio').distance,5);assert.equal(al.entries.find(e=>e.kind==='stretch').duration,45);
@@ -371,12 +402,15 @@ try{
  db.prepare('UPDATE annotations SET weight_updated_at=NULL WHERE member_id=? AND item_id=?').run(al.member.id,queuedEntry.itemId);
  const noteOnly={action:'annotation',itemId:queuedEntry.itemId,exerciseId:'bench',workoutId:createdOffline.id,
   annotationRevision:automatic.revision,weight:automatic.weight,note:'Appunto aggiornato senza cambiare peso'};
- await request(alice,noteOnly);
+ const annotated=await request(alice,noteOnly);
  const amended=persistedAnnotation();
  assert.equal(amended.weight_updated_at,automatic.updated_at);
  assert.equal(amended.source_entry_id,automatic.source_entry_id);
  assert.equal(amended.note,noteOnly.note);
  assert.notEqual(amended.revision,automatic.revision);
+ assert.equal(annotated.id,queuedEntry.itemId);
+ assert.deepEqual(await request(alice,{...noteOnly,note:' '+noteOnly.note+' '}),annotated);
+ assert.deepEqual(persistedAnnotation(),amended,'a legacy retry keeps the original revision and load provenance');
  // Existing annotations can predate explicit source and revision tracking.
  db.prepare(`UPDATE annotations SET weight_updated_at=NULL,source_entry_id=NULL,revision=NULL,note=?,updated_at=?
   WHERE member_id=? AND item_id=?`).run(automatic.note,automatic.updated_at,al.member.id,queuedEntry.itemId);
@@ -390,7 +424,8 @@ try{
  const manual=persistedAnnotation();
  assert.equal(manual.source_entry_id,null);
  assert.equal(manual.weight_updated_at,manual.updated_at);
- await request(alice,{...annotationRequest,note:'Modulo rimasto aperto'},409);
+ const staleAnnotation=await request(alice,{...annotationRequest,note:'Modulo rimasto aperto'},409);
+ assert.deepEqual(staleAnnotation.currentAnnotation,{member_id:al.member.id,item_id:queuedEntry.itemId,...manual});
  await request(alice,{action:'annotation',itemId:queuedEntry.itemId,weight:12,note:'Modulo della versione precedente'},409);
  const delayed={...queuedEntry,annotationRevision:automatic.revision,operationId:crypto.randomUUID()};
  const delayedReceipt=await request(alice,delayed,201);
@@ -399,6 +434,33 @@ try{
  await request(alice,{...delayed,annotationRevision:undefined,operationId:crypto.randomUUID()},201);
  await request(alice,{...delayed,annotationRevision:undefined,operationId:undefined},201);
  assert.deepEqual(persistedAnnotation(),manual);
+
+ const queuedAnnotation={...annotationRequest,annotationRevision:manual.revision,weight:null,note:'  Appunti offline  ',
+  operationId:crypto.randomUUID(),expectedMemberId:al.member.id};
+ await request(alice,{...queuedAnnotation,expectedMemberId:undefined},400);
+ await request(alice,{...queuedAnnotation,operationId:'non-un-uuid'},400);
+ const wrongAnnotationAccount=await request(bob,queuedAnnotation,403);
+ assert.equal(wrongAnnotationAccount.code,'account_changed');
+ const otherAnnotation=await request(bob,{...queuedAnnotation,expectedMemberId:bo.member.id},403);
+ assert.equal(otherAnnotation.currentAnnotation,undefined);
+ const annotationReceipts=await Promise.all([
+  request(alice,queuedAnnotation),request(alice,queuedAnnotation),
+ ]);
+ const confirmedAnnotation=annotationReceipts[0];
+ assert.deepEqual(annotationReceipts[1],confirmedAnnotation);
+ assert.equal(confirmedAnnotation.id,queuedEntry.itemId);
+ assert.equal(confirmedAnnotation.annotation.revision,queuedAnnotation.operationId);
+ assert.equal(confirmedAnnotation.annotation.weight,null);
+ assert.equal(confirmedAnnotation.annotation.note,'Appunti offline');
+ assert.deepEqual(await request(alice,{...queuedAnnotation,operationId:crypto.randomUUID()}),confirmedAnnotation);
+ assert.deepEqual(await request(alice,{...queuedAnnotation,annotationRevision:queuedAnnotation.operationId}),confirmedAnnotation);
+ await request(alice,{...queuedAnnotation,annotationRevision:queuedAnnotation.operationId,note:'UUID già usato'},409);
+ const rejectedAnnotation=await request(alice,{...queuedAnnotation,operationId:crypto.randomUUID(),note:'Valori differenti'},409);
+ assert.deepEqual(rejectedAnnotation.currentAnnotation,confirmedAnnotation.annotation);
+ assert.deepEqual(persistedAnnotation(),{
+  weight:null,note:'Appunti offline',revision:queuedAnnotation.operationId,source_entry_id:null,
+  updated_at:confirmedAnnotation.annotation.updated_at,weight_updated_at:confirmedAnnotation.annotation.weight_updated_at,
+ });
 
  const guardedSheet=await request(admin,{...official,title:'Scheda per modifica concorrente'},201);
  const guardedItem=guardedSheet.itemIds[0];
@@ -413,8 +475,11 @@ try{
  assert.equal(db.prepare('SELECT COUNT(*) n FROM entries WHERE workout_id=?').get(guardedSheet.id).n,0);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM gym_operations WHERE operation_id=?').get(guardedEntry.operationId).n,0);
  const oldForm={action:'annotation',itemId:guardedItem,exerciseId:'squat',workoutId:guardedSheet.id,annotationRevision:null,weight:43,note:'Vecchia form'};
+ const removedAnnotation=await request(alice,{...oldForm,annotationRevision:crypto.randomUUID()},409);
+ assert.equal(removedAnnotation.currentAnnotation,null);
  beforeAnnotationWrite=()=>request(admin,{action:'archive',id:guardedSheet.id,archived:true});
- await request(alice,oldForm,409);
+ const archivedAnnotation=await request(alice,oldForm,409);
+ assert.equal(archivedAnnotation.currentAnnotation,undefined);
  assert.equal(db.prepare('SELECT COUNT(*) n FROM annotations WHERE item_id=?').get(guardedItem).n,0);
 
  await request(alice,{...queuedEntry,operationId:'non-un-uuid'},400);
@@ -681,6 +746,37 @@ try{
  await request(null,{...bobEdit,badge_code:'t-001'},409,'',adminStepUp);
  await request(null,{...bobEdit,subscription_expires_on:date,medical_certificate_expires_on:dateOffset(31)},200,'',adminStepUp);
  assert.deepEqual((await roster('subscriptionExpiry=soon&medicalExpiry=valid&badge=missing')).items.map(member=>member.id),[bo.member.id]);
+ const memberPatch={action:'member',id:al.member.id,expected:{
+  name:memberEdit.name,email:memberEdit.email,role:'user',status:'active',
+  subscription_type:null,subscription_expires_on:lifecycle.subscription_expires_on,
+  medical_certificate_expires_on:lifecycle.medical_certificate_expires_on,
+  badge_code:'T-001',badge_active:false,app_access_blocked:false,
+ }};
+ const nextExpiry=dateOffset(45);
+ await request(null,{action:'member',id:al.member.id,changes:{subscription_expires_on:nextExpiry}},400,'',adminStepUp);
+ await Promise.all([
+  request(null,{...memberPatch,changes:{subscription_expires_on:nextExpiry}},200,'',adminStepUp),
+  request(null,{...memberPatch,changes:{badge_code:'T-002'}},200,'',adminStepUp),
+ ]);
+ const updatedRoster=(await roster('query=t-002')).items[0];
+ assert.deepEqual([updatedRoster.subscription_expires_on,updatedRoster.badge_code,updatedRoster.badge_active],
+  [nextExpiry,'T-002',0],'independent renewal and badge edits both commit');
+ const staleRenewal=await request(null,{...memberPatch,changes:{subscription_expires_on:dateOffset(20)}},409,'',adminStepUp);
+ assert.equal(staleRenewal.code,'member_changed');
+ const staleBadge=await request(null,{...memberPatch,changes:{badge_active:true}},409,'',adminStepUp);
+ assert.equal(staleBadge.code,'member_changed','the old status checkbox cannot affect a reassigned badge');
+ const freshRenewal={...memberPatch,expected:{...memberPatch.expected,subscription_expires_on:nextExpiry}};
+ binding.batch=async statements=>{
+  if(statements.some(statement=>statement.sql.includes('UPDATE members SET subscription_expires_on='))){
+   db.prepare('UPDATE members SET subscription_expires_on=? WHERE id=?').run(dateOffset(46),al.member.id);
+  }
+  return originalBatch(statements);
+ };
+ try{
+  assert.equal((await request(null,{...freshRenewal,changes:{subscription_expires_on:dateOffset(90)}},409,'',adminStepUp)).code,'member_changed');
+  assert.equal((await access(aliceAuth)).subscriptionExpiresOn,dateOffset(46),'D1 checks the expected date in the same write');
+ }finally{binding.batch=originalBatch;}
+ await request(null,lifecycle,200,'',adminStepUp);
  binding.batch=async statements=>{
   if(statements.some(statement=>statement.sql.includes('UPDATE members SET name='))){
    db.prepare('UPDATE members SET subscription_expires_on=? WHERE id=?').run(dateOffset(45),al.member.id);
