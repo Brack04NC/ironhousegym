@@ -86,15 +86,16 @@ export function MemberRosterFields({draft, self, onChange}: {
   return <>
     <fieldset className={styles.fields}>
       <legend>Abbonamento e certificato medico</legend>
+      {draft.membership_managed===1&&<p>Usa Abbonamenti per registrare un rinnovo o una rettifica.</p>}
       <div className={styles.fieldGrid}>
         <label className="field">
           <span>Tipo di abbonamento</span>
-          <input maxLength={80} value={draft.subscription_type ?? ''}
+          <input maxLength={80} readOnly={draft.membership_managed===1} value={draft.subscription_type ?? ''}
             onChange={event => onChange({...draft, subscription_type: event.target.value})}/>
         </label>
         <label className="field">
           <span>Scadenza abbonamento</span>
-          <input type="date" min="0001-01-01" max="9999-12-31" value={draft.subscription_expires_on ?? ''}
+          <input type="date" min="0001-01-01" max="9999-12-31" readOnly={draft.membership_managed===1} value={draft.subscription_expires_on ?? ''}
             onChange={event => onChange({...draft, subscription_expires_on: event.target.value || null})}/>
         </label>
         <label className="field">

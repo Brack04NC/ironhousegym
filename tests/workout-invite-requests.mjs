@@ -64,6 +64,7 @@ try {
   const timestamp = new Date().toISOString();
   const member = db.prepare('INSERT INTO members(id,name,email,role,status,auth_id,google_subject,created_at) VALUES (?,?,?,?,?,?,?,?)');
   member.run('admin', 'Admin', 'admin@example.test', 'admin', 'active', 'admin-session', null, timestamp);
+  db.prepare("UPDATE members SET staff_role='reception' WHERE id='admin'").run();
   member.run('trainer', 'Trainer', 'trainer@example.test', 'user', 'active', 'trainer-session', null, timestamp);
   member.run('pre', 'Pre-iscritto', 'pre@example.test', 'user', 'active', null, null, timestamp);
   member.run('google', 'Google', 'google@example.test', 'user', 'active', null, 'google-fixture', timestamp);

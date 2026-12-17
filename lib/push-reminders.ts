@@ -1,4 +1,5 @@
 import {buildPushPayload} from '@block65/webcrypto-web-push';
+import {activeStaffSql} from './staff-roles';
 
 const rome = new Intl.DateTimeFormat('en-CA', {
   timeZone: 'Europe/Rome', year: 'numeric', month: '2-digit', day: '2-digit',
@@ -68,7 +69,9 @@ export type ReminderDevice = {
   evening: number;
 };
 const inviteRequestNotice = {kind: 'invite-requests'} as const;
-type Reminder = typeof testReminder | NonNullable<ReturnType<typeof scheduledReminder>> | typeof inviteRequestNotice;
+type WorkoutReminder = {kind:'workout'; title:string; body:string; tag:string; topic:string};
+type Reminder = WorkoutReminder | (Omit<WorkoutReminder,'kind'>&{kind:'gym-announcement'})
+  | typeof testReminder | NonNullable<ReturnType<typeof scheduledReminder>> | typeof inviteRequestNotice;
 type Vapid = NonNullable<ReturnType<typeof pushVapid>>;
 
 export async function sendReminder(device: ReminderDevice, message: Reminder, vapid: Vapid) {
@@ -77,7 +80,8 @@ export async function sendReminder(device: ReminderDevice, message: Reminder, va
     const payload = await buildPushPayload({
       data: message.kind === 'invite-requests' ? {type: 'IRON_INVITE_REQUEST'} :
         {type: 'IRON_REMINDER', title: message.title, body: message.body, tag: message.tag},
-      options: {ttl: message.kind === 'test' ? 120 : 3600, urgency: 'normal', topic: 'iron-' + message.kind},
+      options: {ttl: message.kind === 'test' ? 120 : message.kind === 'workout' ? 900 : 3600,
+        urgency: 'normal', topic: 'topic' in message ? message.topic : 'iron-' + message.kind},
     }, {endpoint: device.endpoint, expirationTime: null, keys: {auth: device.auth, p256dh: device.p256dh}}, vapid);
     const response = await fetch(device.endpoint, {...payload, redirect: 'error', signal: AbortSignal.timeout(6000)});
     await response.body?.cancel();
@@ -103,7 +107,7 @@ export async function notifyAdminInviteRequests(env: Cloudflare.Env) {
   const {results} = await db.prepare(`
     SELECT p.endpoint,p.member_id,p.session_hash,p.auth,p.p256dh,p.morning,p.evening
     FROM push_subscriptions p JOIN members m ON m.id=p.member_id
-    WHERE m.status='active' AND m.app_access_blocked=0 AND m.role='admin' AND p.invite_requests=1 AND ${pushSessionIsActive}
+    WHERE ${activeStaffSql('m','members')} AND p.invite_requests=1 AND ${pushSessionIsActive}
   `).all<ReminderDevice>();
   const expired: D1PreparedStatement[] = [];
   for (let index = 0; index < results.length; index += 5) {

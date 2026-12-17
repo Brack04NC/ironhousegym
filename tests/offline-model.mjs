@@ -50,6 +50,26 @@ for (const field of ['badge_code','badge_active','medical_certificate_expires_on
 }
 assert.equal(personalSnapshot({...snapshot,member:{...memberWithDeadlines,app_access_blocked:1}}),null);
 
+{
+  const cached=personalSnapshot({...snapshot,
+    exercises:[{id:'bench',owner_id:null,muscle:'Petto',equipment:'machine'},
+      {id:'alternate',owner_id:null,muscle:'Petto',equipment:'free'}],
+    machines:[{id:'machine',exercise_id:'bench',muscle:'Petto',status:'maintenance',settings:[seat],
+      alternative_exercise_id:'alternate',reason:'Nota riservata alla palestra'}],
+    items:snapshot.items.map(row=>row.id==='official-item'?{...row,machine_id:'machine',sets:3}:row),
+  });
+  assert.equal(cached.machines[0].alternative_exercise_id,'alternate');
+  assert.equal(Object.hasOwn(cached.machines[0],'reason'),false);
+  const body=mutationSchema.parse({action:'entry',kind:'weight',workoutId:'official',itemId:'official-item',
+    exerciseId:'alternate',weight:20,sets:3,reps:8,note:'',date:'2026-01-03'});
+  validateOwnership(cached,body);
+  const changed=deviceState({ownerId:owner,snapshot:cached,queue:[{
+    operationId:'alternate-log',createdAt:'2026-01-03T10:00:00Z',body,
+  }]});
+  assert.equal(changed.data.entries.find(entry=>entry.id==='alternate-log')?.exercise_id,'alternate');
+  assert.deepEqual(changed.data.annotations,[annotation],'an alternative never updates the original reference load');
+}
+
 const draft = (id, title, version) => ({
   operationId:id,createdAt:'2026-01-01',body:{action:'workout',id:'w',memberId:owner,official:false,title,description:'',items:[{...item}],version},
 });
@@ -466,5 +486,37 @@ const scheduleConflict = {status:409,code:'workout_schedule_conflict',message:'G
   invalid.queue[0].error={status:409,message:'Riga rimossa'};
   assert.equal(deviceState(invalid).issues[0].canReapply,false);
   assert.throws(()=>resolveIssue(invalid,invalid.queue[0].operationId,'local'));
+}
+{
+  const sessionId=crypto.randomUUID();
+  const make=(body,error)=>({operationId:crypto.randomUUID(),createdAt:'2026-03-20T08:03:00.000Z',
+    body:mutationSchema.parse(body),error});
+  const begin=make({action:'session-start',sessionId,workoutId:'official',workoutVersion:official.version,
+    startedAt:'2026-03-20T08:03:00.000Z'}, {status:409,code:'session_plan_changed',message:'Scheda cambiata'});
+  const lifting={action:'entry',kind:'weight',sessionId,workoutId:'official',itemId:'official-item',exerciseId:'bench',
+    seriesNumber:1,step:0,weight:25,reps:8,sets:1,note:'',date:'2026-03-20',rpe:8.5};
+  const series=make(lifting);
+  const lap=make({...lifting,kind:'timed_set',weight:0,reps:1,duration:20,rpe:undefined});
+  const finish=make({action:'session-finish',sessionId,finishedAt:'2026-03-20T08:20:00.000Z'});
+  const rename=make({action:'rename-time',lapId:lap.operationId,name:'Ultima ripetizione'});
+  const state={...account(), queue:[begin,series,lap,rename,finish]};
+  assert.equal(nextOperation(state),undefined);
+  const recovered=resolveIssue(state,begin.operationId,'server');
+  assert.deepEqual(recovered.issues.map(issue=>issue.canDetach),[true,true]);
+  assert.equal(recovered.pending,3);
+  assert.equal(nextOperation(state),undefined);
+  resolveIssue(state,series.operationId,'detach');
+  resolveIssue(state,lap.operationId,'detach');
+  assert.equal(series.body.recoveredWorkoutId,'official');
+  assert.equal(series.body.rpe,8.5);
+  assert.equal(series.body.sessionId,undefined);
+  assert.equal(lap.body.duration,20);
+  assert.equal(rename.body.lapId,lap.operationId);
+  acknowledge(state,series,{id:`serie:${owner}:${series.operationId}`});
+  acknowledge(state,lap,{id:`tempo:${owner}:${lap.operationId}`});
+  assert.equal(nextOperation(state),rename);
+  acknowledge(state,rename,{id:`tempo:${owner}:${lap.operationId}`});
+  assert.equal(state.queue.length,0);
+  assert.equal(state.snapshot.entries.find(entry=>entry.id===`tempo:${owner}:${lap.operationId}`).note,'Ultima ripetizione');
 }
 console.log('OK: isolamento della copia locale, ID riconciliati, conflitti, recupero delle registrazioni e replay tardivo.');

@@ -1,3 +1,5 @@
+import {dispatchWorkoutReminders,workoutReminderCron} from '../../lib/workout-calendar-push';
+import {dispatchGymAnnouncements} from '../../lib/gym-announcement-push';
 import handler from 'vinext/server/fetch-handler';
 import { googleClientId } from '../../lib/gym-auth';
 import { dispatchReminders, removeInactivePushSubscriptions } from '../../lib/push-reminders';
@@ -17,6 +19,13 @@ export function standaloneRequest(request: Request): Request {
 const worker = {
   async scheduled(controller: ScheduledController, env: Cloudflare.Env) {
     if (!env.DB || env.AUTH_MODE !== 'standalone') return;
+    if(controller.cron===workoutReminderCron){
+      const results=await Promise.allSettled([
+        dispatchWorkoutReminders(env,controller.scheduledTime),dispatchGymAnnouncements(env,controller.scheduledTime),
+      ]);
+      if(results.some(result=>result.status==='rejected'))throw new Error('Iron House push dispatch failed');
+      return;
+    }
     const maintenance = Promise.all([
       removeExpiredInviteRequests(env.DB, pendingInviteRequestCutoff(Date.now(), env.INVITE_REQUEST_RETENTION_DAYS ?? '')),
       removeInactivePushSubscriptions(env.DB),

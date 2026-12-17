@@ -7,7 +7,7 @@ export async function pushApi<T>(body?: Record<string, unknown>): Promise<T> {
   return data as T;
 }
 
-export function workerSupports(worker: ServiceWorker, type: 'CHECK_REMINDER_PUSH' | 'CHECK_WORKOUT_NOTIFICATIONS' | 'CHECK_INVITE_REQUEST_PUSH') {
+export function workerSupports(worker: ServiceWorker, type: 'CHECK_REMINDER_PUSH' | 'CHECK_WORKOUT_NOTIFICATIONS' | 'CHECK_INVITE_REQUEST_PUSH' | 'CHECK_WORKOUT_REMINDER_PUSH' | 'CHECK_GYM_ANNOUNCEMENT_PUSH') {
   return new Promise<boolean>(resolve => {
     const channel = new MessageChannel();
     const timeout = window.setTimeout(() => {

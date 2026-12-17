@@ -9,6 +9,10 @@ import type {Exercise, GymData, Machine, Member, WorkoutRecipient} from '@/lib/g
 import {WARMUP_EXERCISE_ID} from '@/lib/gym-types';
 import {warmupMinutes} from '@/lib/workout-duration';
 import {parseWorkoutCsv, workoutCsvCatalog, workoutCsvFileLimit, workoutCsvMatches, workoutCsvTemplate, type WorkoutCsv} from '@/lib/workout-csv';
+import {parseWorkoutProgramFile} from '@/lib/workout-program-file';
+import type {WorkoutItemAdvanced} from '@/lib/workout-advanced';
+import {WorkoutProgramDetails} from '@/components/workout-program-details';
+import {hasStaffCapability} from '@/lib/staff-roles';
 
 export type ImportedWorkoutDraft = {
   memberId: string;
@@ -25,6 +29,7 @@ export type ImportedWorkoutDraft = {
     weight: string;
     notes: string;
     description: string;
+    advanced?:WorkoutItemAdvanced|null;
   }>;
 };
 
@@ -107,7 +112,7 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
     setChoices({});
     setFileErrors([]);
     if (file.size > workoutCsvFileLimit) {
-      setFileErrors(['Scegli un file CSV fino a 150 kB.']);
+      setFileErrors(['Scegli un file CSV o JSON fino a 150 kB.']);
       return;
     }
     setReading(true);
@@ -115,7 +120,7 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
       const bytes = await file.arrayBuffer();
       if (readRevision.current !== revision) return;
       const source = new TextDecoder('utf-8', {fatal: true}).decode(bytes);
-      const result = parseWorkoutCsv(source);
+      const result = /\.json$/i.test(file.name)||source.trimStart().startsWith('{')?parseWorkoutProgramFile(source):parseWorkoutCsv(source);
       if (result.ok) setCsv(result.workout);
       else setFileErrors(result.errors);
     } catch (reason) {
@@ -137,7 +142,7 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
     const selected = choices[item.line] ? catalog[item.type].find(option => option.id === choices[item.line])
       : matches.length === 1 ? matches[0] : undefined;
     const warmup = selected?.exerciseId === WARMUP_EXERCISE_ID;
-    const invalidWarmup = warmup && (item.sets !== 1 || item.weight !== null || !warmupMinutes(item.reps));
+    const invalidWarmup = warmup && (item.sets !== 1 || item.weight !== null || !!item.advanced || !warmupMinutes(item.reps));
     return {item, matches, selected, warmup, invalidWarmup};
   }) : [];
 
@@ -157,11 +162,12 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
       weight: item.weight,
       notes: item.notes,
       description: item.description,
+      advanced:item.advanced,
     }] : []);
     const sheet = {memberId: targetId, official, title: csv.title, description: csv.description};
     const payload = JSON.stringify({action: 'workout', ...sheet, items});
     if (new TextEncoder().encode(payload).byteLength > workoutCsvFileLimit) {
-      setFileErrors(['La scheda supera il limite di 150 kB. Accorcia le note o le descrizioni del CSV.']);
+      setFileErrors(['La scheda supera il limite di 150 kB. Accorcia le note o le descrizioni.']);
       return;
     }
     handingOff.current = true;
@@ -178,7 +184,7 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
 
   return <section className="panel settings-card" aria-labelledby={id+'-title'}>
     <h2 id={id+'-title'}><FileUp size={19} aria-hidden="true"/>Importa scheda</h2>
-    <p>{offline ? 'Connettiti per importare una scheda e abbinarla al catalogo.' : 'Carica un CSV con una scheda e fino a 60 esercizi.'}</p>
+    <p>{offline ? 'Connettiti per importare una scheda e abbinarla al catalogo.' : 'Carica il modello CSV o una scheda avanzata Iron House Gym in JSON, fino a 60 esercizi.'}</p>
     <Dialog open={open} onOpenChange={next => {
       setOpen(next);
       if (!next) reset();
@@ -195,10 +201,10 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
       }}>
         <DialogHeader>
           <DialogTitle>Importa scheda</DialogTitle>
-          <DialogDescription>Usa il modello CSV in UTF-8 e verifica gli abbinamenti prima di aprire l’editor.</DialogDescription>
+          <DialogDescription>Usa il modello CSV in UTF-8 o il file JSON esportato dalla scheda. Verifica gli abbinamenti prima di aprire l’editor.</DialogDescription>
         </DialogHeader>
         <form onSubmit={event => {event.preventDefault(); openEditor();}}>
-          {member.role === 'admin' && <div className="form-grid">
+          {hasStaffCapability(member,'workouts') && <div className="form-grid">
             <label className="field"><span>Tipo di scheda</span><select value={official ? 'official' : 'personal'} onChange={event => {
               setOfficial(event.target.value === 'official');
               changeRecipient();
@@ -210,13 +216,13 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
               selected={recipient} memberId={recipient?.id ?? ''} disabled={offline} onChange={changeRecipient}/>}
           </div>}
           <div className="csv-file">
-            <input id={id+'-file'} className="peer sr-only" aria-label="File CSV" aria-describedby={fileName ? id+'-file-name' : undefined}
-              type="file" accept=".csv,text/csv" disabled={offline || reading} onChange={event => {
+            <input id={id+'-file'} className="peer sr-only" aria-label="File CSV o JSON" aria-describedby={fileName ? id+'-file-name' : undefined}
+              type="file" accept=".csv,text/csv,.json,application/json" disabled={offline || reading} onChange={event => {
               const file = event.currentTarget.files?.[0];
               event.currentTarget.value = '';
               if (file) void readFile(file);
             }}/>
-            <label htmlFor={id+'-file'} className="btn btn-outline cursor-pointer peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-disabled:opacity-50">Scegli file CSV</label>
+            <label htmlFor={id+'-file'} className="btn btn-outline cursor-pointer peer-focus-visible:outline-2 peer-focus-visible:outline-offset-2 peer-disabled:opacity-50">Scegli file CSV o JSON</label>
             {fileName && <span id={id+'-file-name'} role="status">{fileName}</span>}
           </div>
           {reading && <p role="status">Lettura del file…</p>}
@@ -244,6 +250,7 @@ export function WorkoutCsvImport({member, recipientRevision, exercises, machines
                   ? <p className="settings-error" role="alert">Per il riscaldamento indica 1 nella colonna serie, una durata da 0,1 a 1440 minuti nella colonna ripetizioni e lascia vuoto il carico.</p>
                   : <p className="muted">{warmupMinutes(item.reps).replace('.', ',')} min</p>)
                   : <p className="muted">{item.sets} × {item.reps}{item.weight !== null && ` · ${weightFormat.format(item.weight)} kg`}</p>}
+                <WorkoutProgramDetails value={item.advanced}/>
                 {matches.length === 1 ? <p className="settings-help !mb-0 break-words">Abbinato a {selected?.name} · {selected?.detail}</p> : <>
                   <p className="settings-help">{matches.length ? 'Più risultati nel catalogo. Scegli una corrispondenza.' : 'Nessuna corrispondenza esatta. Scegli dal catalogo.'}</p>
                   <ExercisePicker value={selected?.id ?? ''} label={`${item.type === 'machine' ? 'macchinario' : 'esercizio'} per la riga ${item.line}`}

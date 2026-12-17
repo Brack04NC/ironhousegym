@@ -65,7 +65,7 @@ export async function importWorkoutShare(token: string, memberId: string) {
       ? source : byContent.get(identity);
     return {
       name: item.name, muscle: item.muscle, machineId: item.machineId,
-      sets: item.sets, reps: item.reps, weight: item.weight,
+      sets: item.sets, reps: item.reps, weight: item.weight, advanced:item.advanced??null,
       rowId: crypto.randomUUID(), privateId: crypto.randomUUID(), privateKey: JSON.stringify([memberId, identity]),
       privateMatch: personal.get(identity),
       candidateId: candidate?.id, candidateName: candidate?.name, candidateMuscle: candidate?.muscle,
@@ -90,9 +90,10 @@ export async function importWorkoutShare(token: string, memberId: string) {
       ON CONFLICT(identity_key) DO NOTHING
     `).bind(json, memberId, memberId, memberId, workoutId),
     db.prepare(resolvedRows + `
-      INSERT INTO workout_items (id,workout_id,exercise_id,machine_id,machine_name,position,sets,reps,target_weight)
+      INSERT INTO workout_items (id,workout_id,exercise_id,machine_id,machine_name,position,sets,reps,target_weight,advanced_json)
       SELECT r.item->>'$.rowId',?,COALESCE(r.existing_id,personal.id),r.machine_id,COALESCE(r.machine_name,''),
-        r.position,r.item->>'$.sets',r.item->>'$.reps',r.item->>'$.weight'
+        r.position,r.item->>'$.sets',r.item->>'$.reps',r.item->>'$.weight',
+        CASE WHEN json_type(r.item,'$.advanced')='object' THEN r.item->>'$.advanced' END
       FROM resolved r LEFT JOIN exercises personal ON personal.identity_key=r.item->>'$.privateKey'
         AND personal.owner_id=? AND personal.archived=0
       WHERE EXISTS (SELECT 1 FROM workouts WHERE id=?)

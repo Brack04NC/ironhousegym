@@ -20,10 +20,14 @@ export type MemberRosterFilters = {
   appAccess: 'all' | 'allowed' | 'blocked';
   role: 'all' | 'user' | 'admin';
 };
-type ListOptions = {archived?:boolean; filters?:MemberRosterFilters};
+type ListOptions = {
+  archived?:boolean;
+  filters?:MemberRosterFilters;
+  workoutExpiry?:{mode:'due'|'expired'|'soon'; day:string};
+};
 
 export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:number, list: 'members'|'official'|'recipients', query: string,
-  {archived=false, filters}: ListOptions = {}) {
+  {archived=false, filters, workoutExpiry}: ListOptions = {}) {
   const [cache,setCache]=useState<CachedLists<T>>();
   const [append,setAppend]=useState<Request>();
   const [failure,setFailure]=useState<Request>();
@@ -31,6 +35,7 @@ export function useGymAdminList<T extends {id:string}>(ownerId:string, revision:
   const scope=new URLSearchParams({
     adminList:list,query,...(list==='recipients'?{paged:'1'}:{archived:archived?'1':'0'}),
     ...(list==='members'?filters:undefined),
+    ...(list==='official'&&workoutExpiry?{workoutExpiry:workoutExpiry.mode,calendarDay:workoutExpiry.day}:undefined),
   }).toString();
   const account=ownerId?ownerId+':'+revision:'';
   const page=account&&cache?.account===account?cache.pages.get(scope):undefined;

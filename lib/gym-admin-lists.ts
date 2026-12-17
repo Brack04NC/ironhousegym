@@ -4,11 +4,14 @@ import type {AdminList, AdminSummary, Member, WorkoutRecipient} from './gym-type
 import {memberInvitationStatus} from './member-invitation-sql';
 import {addCalendarDays,MEMBER_EXPIRY_SOON_DAYS,romeDate} from './member-expiry';
 import {scheduleColumns,workoutFromScheduleRow,type WorkoutScheduleRow} from './workout-schedule-db';
+import {effectiveStaffRoleSql,hasStaffCapability} from './staff-roles';
+import {WORKOUT_EXPIRY_NOTICE_DAYS} from './workout-library';
 
 const pageSize = 40;
 const memberFields = 'm.id,m.name,m.email,m.role,m.status,m.created_at,m.subscription_type';
 const memberLifecycleFields = 'm.badge_code,m.badge_active,m.app_access_blocked,m.subscription_expires_on,m.medical_certificate_expires_on';
-const memberRows = `SELECT ${memberFields},${memberLifecycleFields},
+const memberRows = `SELECT ${memberFields},${memberLifecycleFields},${effectiveStaffRoleSql('m')} AS staff_role,
+  EXISTS (SELECT 1 FROM membership_periods p WHERE p.member_id=m.id AND p.actor_id IS NOT NULL) AS membership_managed,
   (SELECT COUNT(*) FROM workouts w WHERE w.member_id=m.id AND w.official=1 AND w.archived=0) workout_count,
   (SELECT COUNT(*) FROM entries e WHERE e.member_id=m.id) entry_count,
   (SELECT MAX(performed_at) FROM entries e WHERE e.member_id=m.id) last_entry,
@@ -21,26 +24,26 @@ const officialRows = `SELECT w.*,m.name member_name,${scheduleColumns} FROM work
 const memberOrder = ' ORDER BY m.created_at DESC,m.id DESC';
 const officialOrder = ' ORDER BY w.updated_at DESC,w.id DESC';
 
-export async function readAdminDashboard(db: D1Database) {
-  const [roster, official, summary] = await db.batch([
-    db.prepare(memberRows + memberOrder + ' LIMIT 5'),
-    db.prepare(officialRows + ' AND w.archived=0' + officialOrder + ' LIMIT 3'),
-    db.prepare(`SELECT
-      (SELECT COUNT(*) FROM members WHERE status='active') activeMembers,
-      (SELECT COUNT(*) FROM workouts WHERE official=1 AND archived=0) activeOfficialWorkouts,
-      (SELECT COUNT(*) FROM entries) entries`),
+export async function readAdminDashboard(db: D1Database, member: Member) {
+  const [roster, official, summary] = await Promise.all([
+    hasStaffCapability(member,'members')?rows<Member>(db,memberRows+memberOrder+' LIMIT 5'):[],
+    hasStaffCapability(member,'workouts')?rows<WorkoutScheduleRow>(db,officialRows+' AND w.archived=0'+officialOrder+' LIMIT 3'):[],
+    first<AdminSummary>(db,`SELECT
+      ${hasStaffCapability(member,'members')?"(SELECT COUNT(*) FROM members WHERE status='active')":'0'} activeMembers,
+      ${hasStaffCapability(member,'workouts')?'(SELECT COUNT(*) FROM workouts WHERE official=1 AND archived=0)':'0'} activeOfficialWorkouts,
+      ${hasStaffCapability(member,'staff')?'(SELECT COUNT(*) FROM entries)':'0'} entries`),
   ]);
   return {
-    members: roster.results as Member[],
-    adminWorkouts: (official.results as WorkoutScheduleRow[]).map(row=>workoutFromScheduleRow(row)),
-    adminSummary: summary.results[0] as AdminSummary,
+    members: roster,
+    adminWorkouts: official.map(row=>workoutFromScheduleRow(row)),
+    adminSummary: summary??undefined,
   };
 }
 
-export async function readLegacyAdminLists(db: D1Database) {
+export async function readLegacyAdminLists(db: D1Database, member: Member) {
   const [members, official] = await Promise.all([
-    rows<Member>(db, memberRows + memberOrder),
-    rows<WorkoutScheduleRow>(db, officialRows + ' ORDER BY w.archived,w.updated_at DESC,w.id DESC'),
+    hasStaffCapability(member,'members')?rows<Member>(db,memberRows+memberOrder):[],
+    hasStaffCapability(member,'workouts')?rows<WorkoutScheduleRow>(db,officialRows+' ORDER BY w.archived,w.updated_at DESC,w.id DESC'):[],
   ]);
   return {members, adminWorkouts:official.map(row=>workoutFromScheduleRow(row))};
 }
@@ -133,8 +136,11 @@ export async function readAdminList(db: D1Database, params: URLSearchParams) {
     ]);
     return listPage(page.results as Member[],(count?.results[0] as {total:number}|undefined)?.total,row=>row.created_at);
   }
-  const scope = ' AND w.archived=?'+(query?' AND '+matchingOfficial:'');
-  const args = query ? [Number(archived),needle] : [Number(archived)];
+  const expires=z.enum(['all','due','expired','soon']).parse(params.get('workoutExpiry')??'all');
+  const today=romeDate(),soonUntil=addCalendarDays(today,WORKOUT_EXPIRY_NOTICE_DAYS);
+  const expiry=expires==='due'?{clause:'w.expires_on<=?',args:[soonUntil]}:expiryScope('w.expires_on',expires,today,soonUntil);
+  const scope = ' AND w.archived=?'+(query?' AND '+matchingOfficial:'')+(expiry.clause?' AND '+expiry.clause:'');
+  const args = [Number(archived),...(query?[needle]:[]),...expiry.args];
   const cursor = after ? ' AND (w.updated_at,w.id)<(?,?)' : '';
   const [page,count] = await db.batch([
     db.prepare(officialRows+scope+cursor+officialOrder+' LIMIT ?').bind(...args,...(after?[after.time,after.id]:[]),limit),

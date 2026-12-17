@@ -1,6 +1,6 @@
 'use client';
 
-import type {ReactNode} from 'react';
+import {useState,type ReactNode} from 'react';
 import Image from 'next/image';
 import {BadgeCheck, Globe, ImageIcon, Info, LockKeyhole, Mail, Phone} from 'lucide-react';
 import type {Member} from '@/lib/gym-types';
@@ -9,6 +9,8 @@ import {ReminderSettings} from '@/components/reminder-settings';
 import {ProfilePhotoSettings} from '@/components/profile-photo-settings';
 import {FeedbackSettings} from '@/components/feedback-settings';
 import {formatMemberExpiryDate, isMemberExpiryDate} from '@/lib/member-expiry';
+import {hasStaffCapability} from '@/lib/staff-roles';
+import {MembershipHistory} from '@/components/gym-management';
 
 const doubleNEmail = 'info@doublen.it';
 
@@ -20,10 +22,11 @@ type Props = {
   onOpenPassword: () => void;
   onPhotoChange: (hasPhoto: boolean) => void;
   workoutImport: ReactNode;
+  calendarSettings?: ReactNode;
   localCopy: ReactNode;
 };
 
-export function MemberSettings({member,offline,provider,googleClientId,onOpenPassword,onPhotoChange,workoutImport,localCopy}: Props) {
+export function MemberSettings({member,offline,provider,googleClientId,onOpenPassword,onPhotoChange,workoutImport,calendarSettings,localCopy}: Props) {
   return <div className="settings-grid">
     <section className="panel settings-card" aria-labelledby="access-settings">
       <h2 id="access-settings"><LockKeyhole size={19} aria-hidden="true"/>Accesso e password</h2>
@@ -48,8 +51,10 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
         </dd></div>
         {!offline && <div><dt>Scadenza certificato medico</dt><dd><ExpiryDate value={member.medical_certificate_expires_on}/></dd></div>}
       </dl>
+      {!offline&&<OwnMembershipHistory member={member}/>}
     </section>
-    <ReminderSettings key={member.id} offline={offline} isAdmin={member.role === 'admin'}/>
+    <ReminderSettings key={member.id} offline={offline} isAdmin={hasStaffCapability(member,'members')}/>
+    {calendarSettings}
     {workoutImport}
     {localCopy}
     <FeedbackSettings email="supporto@doublen.it"/>
@@ -59,6 +64,13 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
 
 function ExpiryDate({value}: {value?: string | null}) {
   return value && isMemberExpiryDate(value) ? <time dateTime={value}>{formatMemberExpiryDate(value)}</time> : 'Non indicata';
+}
+function OwnMembershipHistory({member}:{member:Member}) {
+ const [open,setOpen]=useState(false);
+ return <details onToggle={event=>setOpen(event.currentTarget.open)}>
+  <summary>Storico abbonamenti</summary>
+  {open&&<MembershipHistory key={member.id} member={member}/>}
+ </details>;
 }
 
 function AboutSettings() {

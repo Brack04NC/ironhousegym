@@ -28,21 +28,22 @@ export function WorkoutScheduleDays({value, onChange, disabled = false}: {
   </fieldset>;
 }
 
-export function WorkoutScheduleBadges({schedule, today, pending, conflicted}: {
+export function WorkoutScheduleBadges({schedule, today, isToday, pending, conflicted}: {
   schedule?: WorkoutSchedule | null;
   today?: WorkoutWeekday;
+  isToday?:boolean;
   pending?: boolean;
   conflicted?: boolean;
 }) {
   const days = schedule?.days ?? [];
-  if (!days.length && !pending && !conflicted) return null;
+  if (!days.length && !pending && !conflicted && !isToday) return null;
 
   return <span className={styles.badges}>
     {days.length > 0 && <span className={styles.badge}>
       <CalendarDays size={14} aria-hidden="true"/>
       {formatDays(days)}
     </span>}
-    {today && days.includes(today) && <span className={styles.todayBadge}>Oggi</span>}
+    {(isToday??(today&&days.includes(today))) && <span className={styles.todayBadge}>Oggi</span>}
     {conflicted ? <span className={styles.syncBadge}>Giorni da verificare</span>
       : pending ? <span className={styles.syncBadge}>Giorni da sincronizzare</span> : null}
   </span>;
@@ -183,6 +184,9 @@ export type TodayWorkout = {
   workout: Workout;
   exerciseCount: number;
   resume: boolean;
+  sourceDate?:string;
+  inProgress?:boolean;
+  otherLocalSession?:boolean;
   pending?: boolean;
   conflicted?: boolean;
 };
@@ -190,7 +194,7 @@ export type TodayWorkout = {
 export function TodayWorkouts({weekday, workouts, onLaunch, onOpen}: {
   weekday: WorkoutWeekday;
   workouts: readonly TodayWorkout[];
-  onLaunch: (workout: Workout) => void;
+  onLaunch: (workout: Workout,sourceDate?:string) => void;
   onOpen: (workout: Workout) => void;
 }) {
   const headingId = useId();
@@ -203,21 +207,22 @@ export function TodayWorkouts({weekday, workouts, onLaunch, onOpen}: {
       <span className={styles.todayDay}>{workoutWeekdayLabels[weekday]}</span>
     </header>
     <ul className={styles.todayList}>
-      {workouts.map(({workout, exerciseCount, resume, pending, conflicted}) => {
+      {workouts.map(({workout, exerciseCount, resume, pending, conflicted, sourceDate,inProgress,otherLocalSession},index) => {
         const launchLabel = resume ? 'Riprendi allenamento' : 'Avvia allenamento';
         const workoutKind = workout.official ? 'Scheda ufficiale'
           : workout.variant_of_workout_id ? 'Variante personale' : 'Scheda personale';
-        return <li key={workout.id} className={styles.todayWorkout}>
+        return <li key={workout.id+(sourceDate??'')} className={styles.todayWorkout}>
           <div className={styles.todayWorkoutText}>
             <h3>{workout.title}</h3>
             <p>{workoutKind} · {exerciseCount} {exerciseCount === 1 ? 'esercizio' : 'esercizi'}</p>
+            {inProgress&&!resume&&<p>Allenamento in corso</p>}
             <WorkoutScheduleBadges pending={pending} conflicted={conflicted}/>
           </div>
           <div className={styles.todayActions}>
-            <button type="button" className="btn btn-primary" id={`today-launch-${workout.id}`}
-              aria-label={`${launchLabel} ${workout.title}`} onClick={() => onLaunch(workout)}>
+            {(resume||!inProgress&&!otherLocalSession)&&<button type="button" className="btn btn-primary" id={`today-launch-${workout.id}`+(workouts.findIndex(item=>item.workout.id===workout.id)===index?'':'-'+sourceDate)}
+              aria-label={`${launchLabel} ${workout.title}`} onClick={() => onLaunch(workout,sourceDate)}>
               <Play size={16} aria-hidden="true"/>{launchLabel}
-            </button>
+            </button>}
             <button type="button" className="btn btn-outline"
               aria-label={`Apri scheda ${workout.title}`} onClick={() => onOpen(workout)}>
               Apri scheda<ChevronRight size={17} aria-hidden="true"/>

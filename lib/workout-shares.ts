@@ -1,6 +1,7 @@
 import {database, first} from './gym-db';
 import {WARMUP_EXERCISE_ID} from './gym-types';
 import {AuthError, gymIdentity, hash, secret} from './gym-auth';
+import {redactWorkoutAdvanced,type WorkoutItemAdvanced} from './workout-advanced';
 
 import {workoutShareToken} from './workout-share-link';
 export {workoutShareToken} from './workout-share-link';
@@ -15,6 +16,7 @@ export type SharedWorkoutItem = {
   sets: number;
   reps: string;
   weight: number | null;
+  advanced?:WorkoutItemAdvanced|null;
 };
 
 export type InternalWorkoutShare = {
@@ -58,7 +60,9 @@ export async function readWorkoutShare(token: string): Promise<InternalWorkoutSh
   if (!row) return;
   const items = JSON.parse(row.snapshot_json) as SharedWorkoutItem[];
   return {id:row.id,owner_id:row.owner_id,workout_id:row.workout_id,title:row.title,
-    authorName:row.author_name,items:row.include_weights === 1 ? items : items.map(item => ({...item, weight:null}))};
+    authorName:row.author_name,items:row.include_weights === 1 ? items : items.map(item => ({
+      ...item,weight:null,...(item.advanced?{advanced:redactWorkoutAdvanced(item.advanced)}:{}),
+    }))};
 }
 
 export async function workoutShareStatus(member:ShareMember, workoutId:string) {
@@ -89,11 +93,21 @@ export async function createWorkoutShare(member:ShareMember, workoutId:string, i
         SELECT json_group_array(json_object(
           'exerciseId',visible.exercise_id,'name',visible.name,'muscle',visible.muscle,'equipment',visible.equipment,
           'machineId',visible.machine_id,'machineName',visible.machine_name,'sets',visible.sets,'reps',visible.reps,
-          'weight',CASE WHEN ? = 1 THEN visible.target_weight ELSE NULL END
+          'weight',CASE WHEN ? = 1 THEN visible.target_weight ELSE NULL END,
+          'advanced',json(CASE WHEN ?=1 OR json_type(visible.advanced_json,'$.series') IS NULL THEN visible.advanced_json
+            ELSE json_set(visible.advanced_json,'$.series',json((
+              SELECT json_group_array(json(CASE WHEN json_type(series.value,'$.drops') IS NULL
+                THEN json_remove(series.value,'$.load')
+                ELSE json_set(json_remove(series.value,'$.load'),'$.drops',json((
+                  SELECT json_group_array(json(json_remove(drop_step.value,'$.load'))) FROM json_each(series.value,'$.drops') drop_step
+                )))
+              END)) FROM json_each(visible.advanced_json,'$.series') series
+            )))
+          END)
         ))
         FROM (
           SELECT i.exercise_id,e.name,e.muscle,e.equipment,i.machine_id,
-            coalesce(a.name,i.machine_name,'') AS machine_name,i.sets,i.reps,i.target_weight
+            coalesce(a.name,i.machine_name,'') AS machine_name,i.sets,i.reps,i.target_weight,i.advanced_json
           FROM workout_items i JOIN exercises e ON e.id=i.exercise_id
           LEFT JOIN machines a ON a.id=i.machine_id
           WHERE i.workout_id=w.id ORDER BY i.position,i.id
@@ -102,7 +116,7 @@ export async function createWorkoutShare(member:ShareMember, workoutId:string, i
       FROM workouts w JOIN members m ON m.id=w.member_id LEFT JOIN member_credentials c ON c.member_id=m.id
       WHERE w.id=? AND w.member_id=? AND w.archived=0 AND m.status='active'
         AND EXISTS(SELECT 1 FROM workout_items i WHERE i.workout_id=w.id)
-    `).bind(id, await hash(token), shareWeights, shareWeights, createdAt, workoutId, member.id),
+    `).bind(id, await hash(token), shareWeights, shareWeights, shareWeights, createdAt, workoutId, member.id),
   ]);
   if (!results[1].meta.changes) throw new AuthError(404,'Serve una scheda attiva con almeno un esercizio.');
   return token;
@@ -120,8 +134,8 @@ export function publicWorkoutShare(share: InternalWorkoutShare) {
   return {
     title: share.title,
     authorName: share.authorName,
-    items: share.items.map(({exerciseId,name,machineName,sets,reps,weight})=>({
-      name,machineName,sets,reps,weight,...(exerciseId===WARMUP_EXERCISE_ID?{durationOnly:true}:{}),
+    items: share.items.map(({exerciseId,name,machineName,sets,reps,weight,advanced})=>({
+      name,machineName,sets,reps,weight,...(advanced?{advanced}:{}),...(exerciseId===WARMUP_EXERCISE_ID?{durationOnly:true}:{}),
     })),
   };
 }

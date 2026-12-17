@@ -1,0 +1,25 @@
+import assert from 'node:assert/strict';
+import {expandWorkoutPlan,parseWorkoutAdvanced,prescribedLoad,validateWorkoutProgram,workoutItemAdvancedSchema} from '../lib/workout-advanced.ts';
+
+const block={id:crypto.randomUUID(),kind:'circuit',rounds:2,restAfterRound:90};
+const item=(id,change={})=>({id,exerciseId:id,sets:2,reps:'10',weight:20,advanced:{version:1,block,...change}});
+const first=item('a',{series:[{series:2,reps:'6',load:{kg:30},drops:[{reps:'8',load:{percent:-20}}]}]});
+const items=[first,item('b'),item('c')];
+assert.equal(validateWorkoutProgram(items,'warmup'),undefined);
+assert.deepEqual(parseWorkoutAdvanced(JSON.stringify(first.advanced)),first.advanced);
+const sequence=expandWorkoutPlan(items);
+assert.deepEqual(sequence.map(step=>step.id),['a:1:0','b:1:0','c:1:0','a:2:0','a:2:1','b:2:0','c:2:0']);
+assert.deepEqual(sequence.map(step=>step.rest),[0,0,90,0,0,0,90]);
+assert.equal(sequence[3].transition,'drop');
+assert.equal(sequence[2].transition,'round');
+assert.equal(sequence.at(-1).transition,'finish');
+assert.equal(prescribedLoad(sequence[4].load,30,27.5),22);
+assert.equal(prescribedLoad(sequence[4].load,30,null),null);
+assert.equal(prescribedLoad(sequence[3].load,20,null),30);
+assert.ok(validateWorkoutProgram([first,item('b')],'warmup'));
+assert.ok(validateWorkoutProgram([{...first,exerciseId:'warmup'},item('b'),item('c')],'warmup'));
+assert.ok(validateWorkoutProgram([item('x',{series:[{series:3}]})],'warmup'));
+assert.ok(validateWorkoutProgram([item('x',{series:[{series:1,load:{percent:5}}]})],'warmup'));
+assert.equal(workoutItemAdvancedSchema.safeParse({version:2,block}).success,false);
+assert.equal(workoutItemAdvancedSchema.safeParse({version:1,series:[{series:2,rest:-1}]}).success,false);
+console.log('Schede avanzate: sequenza di circuito e drop set, carico relativo e convalida.');

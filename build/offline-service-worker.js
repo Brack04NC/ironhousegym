@@ -142,7 +142,7 @@ self.addEventListener('message', event => {
   const port = event.ports[0];
   const action = event.data?.type;
   if (!port) return;
-  if (action === 'CHECK_REMINDER_PUSH' || action === 'CHECK_WORKOUT_NOTIFICATIONS' || action === 'CHECK_INVITE_REQUEST_PUSH') {
+  if (action === 'CHECK_REMINDER_PUSH' || action === 'CHECK_WORKOUT_NOTIFICATIONS' || action === 'CHECK_INVITE_REQUEST_PUSH' || action === 'CHECK_WORKOUT_REMINDER_PUSH' || action === 'CHECK_GYM_ANNOUNCEMENT_PUSH') {
     port.postMessage(true);
     return;
   }
@@ -182,16 +182,16 @@ function sendWorkoutCommand(client, command, timeout, type = 'WORKOUT_NOTIFICATI
   });
 }
 
-function openReminder(event, inviteRequests = false) {
+function openReminder(event, destination) {
   event.notification.close();
   event.waitUntil((async () => {
-    const target = new URL(inviteRequests ? '/#inviti-richieste=1' : '/', self.location.origin);
+    const target = new URL(destination === 'invites' ? '/#inviti-richieste=1' : destination==='calendar' ? '/#calendario=1' : '/', self.location.origin);
     const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
     const client = clients.find(window => ['/', shell].includes(new URL(window.url).pathname));
     if (client) {
       try {
         await client.focus();
-        if (!inviteRequests || await sendWorkoutCommand(client, null, 750, 'OPEN_INVITE_REQUESTS')) return;
+        if (!destination || await sendWorkoutCommand(client,null,750,destination==='invites'?'OPEN_INVITE_REQUESTS':'OPEN_WORKOUT_CALENDAR')) return;
       } catch {
         // A window can close between discovery and the tap.
       }
@@ -202,11 +202,11 @@ function openReminder(event, inviteRequests = false) {
 
 self.addEventListener('notificationclick', event => {
   if (event.notification.data?.type === 'IRON_INVITE_REQUEST') {
-    openReminder(event, true);
+    openReminder(event, 'invites');
     return;
   }
   if (event.notification.data?.type === 'IRON_REMINDER') {
-    openReminder(event);
+    openReminder(event,event.notification.tag?.startsWith('iron-reminder-workout-')?'calendar':undefined);
     return;
   }
   if (event.notification.tag !== 'iron-house-training') return;
@@ -252,7 +252,7 @@ self.addEventListener('push', event => {
     return;
   }
   if (payload?.type !== 'IRON_REMINDER' || typeof payload.title !== 'string' || typeof payload.body !== 'string' ||
-      typeof payload.tag !== 'string' || !/^iron-reminder-(test|(morning|evening)-[0-9]{4}-[0-9]{2}-[0-9]{2})$/.test(payload.tag)) return;
+      typeof payload.tag !== 'string' || !/^iron-reminder-(test|(morning|evening)-[0-9]{4}-[0-9]{2}-[0-9]{2}|workout-[a-f0-9]{20}|announcement-[a-f0-9-]{36})$/.test(payload.tag)) return;
   event.waitUntil(self.registration.showNotification(payload.title, {
     body: payload.body,
     tag: payload.tag,

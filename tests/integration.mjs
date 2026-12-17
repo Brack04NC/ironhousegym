@@ -31,7 +31,8 @@ const api=await import(pathToFileURL(compiled).href);
 let checks=0;
 const admin={id:'test-admin',email:'admin@example.test'},alice={id:'test-alice',email:'alice@example.test'},bob={id:'test-bob',email:'bob@example.test'},unknown={id:'test-unknown',email:'unknown@example.test'};
 async function request(user,body,expected=200,memberId='',headers={}){
- const req=new Request('https://gym.test/api/gym'+(memberId?'?member='+memberId:''),{method:body?'POST':'GET',headers:{...(user?{'oai-authenticated-user-id':user.id,'oai-authenticated-user-email':user.email}:{}),...(body?{'Content-Type':'application/json'}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
+ const search=memberId.startsWith('?')?memberId:memberId?'?member='+memberId:'';
+ const req=new Request('https://gym.test/api/gym'+search,{method:body?'POST':'GET',headers:{...(user?{'oai-authenticated-user-id':user.id,'oai-authenticated-user-email':user.email}:{}),...(body?{'Content-Type':'application/json'}:{}),...headers},...(body?{body:JSON.stringify(body)}:{})});
  const response=await (body?api.POST(req):api.GET(req));const data=await response.json();assert.equal(response.status,expected,JSON.stringify(data));checks++;return data;
 }
 async function recentGoogleSession(memberId){
@@ -131,22 +132,49 @@ try{
  al=await request(alice,null);machinePersonalVersion=al.workouts.find(w=>w.id===machinePersonal.id).version;
  await request(alice,{...machineWorkout,id:machinePersonal.id,version:machinePersonalVersion,items:[{...machineWorkout.items[0],id:personalMachineItem.id}]});
  al=await request(alice,null);assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_name,'Pressa 45°');
- await request(admin,{action:'delete-machine',id:machine.id});inventory=await request(admin,null);assert.equal(inventory.machines.length,initialMachineCount-1);
- al=await request(alice,null);assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_id,null);assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_name,'Pressa 45°');assert.ok(al.workouts.some(w=>w.id===machinePersonal.id));
+ const alternateMachineExercise=await request(admin,{action:'exercise',name:'Squat con due manubri',muscle:'Gambe',shared:true},201);
+ const equipmentChange={action:'machine-lifecycle',id:machine.id,status:'retired',
+  expectedRevision:inventory.machines.find(m=>m.id===machine.id).availability_revision,
+  alternativeExerciseId:alternateMachineExercise.id,notes:'Verbale interno di dismissione'};
+ await request(alice,equipmentChange,403);
+ // The sheet update above did not change the equipment revision.
+ await request(admin,equipmentChange);
+ await request(admin,equipmentChange,409);
+ inventory=await request(admin,null);
+ assert.equal(inventory.machines.length,initialMachineCount);
+ assert.equal(inventory.machines.find(m=>m.id===machine.id).status,'retired');
+ assert.equal(inventory.machines.find(m=>m.id===machine.id).alternative_exercise_id,alternateMachineExercise.id);
+ al=await request(alice,null);
+ assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_id,machine.id);
+ assert.equal(al.items.find(i=>i.id===personalMachineItem.id).machine_name,'Pressa 45°');
+ assert.ok(al.workouts.some(w=>w.id===machinePersonal.id));
+ assert.ok(!JSON.stringify(al.machines).includes('Verbale interno'));
+ await request(alice,null,403,'?machineHistory='+machine.id);
+ const machineAudit=await request(admin,null,200,'?machineHistory='+machine.id);
+ assert.equal(machineAudit.interventions[0].notes,'Verbale interno di dismissione');
+ assert.equal(machineAudit.interventions[0].alternative_name,'Squat con due manubri');
  const formerMachineVersion=al.workouts.find(w=>w.id===machinePersonal.id).version;
  await request(alice,{...machineWorkout,id:machinePersonal.id,version:formerMachineVersion,
   items:[{...machineWorkout.items[0],id:personalMachineItem.id,sets:4}]});
  const officialMachineItem=al.items.find(i=>i.workout_id===machineOfficial.id);
  const retiredVariant=await request(alice,{...machineWorkout,variantOfWorkoutId:machineOfficial.id,operationId:crypto.randomUUID(),expectedMemberId:al.member.id,
-  items:[{...machineWorkout.items[0],sourceItemId:officialMachineItem.id,machineId:null}]},201);
+  items:[{...machineWorkout.items[0],sourceItemId:officialMachineItem.id,machineId:machine.id}]},201);
  al=await request(alice,null);
- assert.equal(al.items.find(i=>i.workout_id===retiredVariant.id).machine_name,officialMachineItem.machine_name);
+ assert.equal(al.items.find(i=>i.workout_id===retiredVariant.id).machine_id,machine.id);
+ assert.equal(al.items.find(i=>i.workout_id===retiredVariant.id).machine_name,'Pressa 45°');
  await request(alice,{...machineWorkout,items:[{...machineWorkout.items[0],machineId:null}]},400);
  const retiredMachineSeries={action:'entry',kind:'weight',operationId:crypto.randomUUID(),expectedMemberId:al.member.id,workoutId:machineOfficial.id,
   itemId:officialMachineItem.id,exerciseId:machine.exercise_id,seriesNumber:1,sets:1,reps:8,weight:55,date};
  await request(alice,retiredMachineSeries,201);
  await request(alice,retiredMachineSeries,201);
  assert.equal((await request(alice,null)).entries.filter(entry=>entry.workout_item_id===officialMachineItem.id&&entry.weight===55).length,1);
+ const substituteLog={action:'entry',kind:'weight',operationId:crypto.randomUUID(),expectedMemberId:al.member.id,
+  workoutId:machineOfficial.id,itemId:officialMachineItem.id,exerciseId:alternateMachineExercise.id,sets:3,reps:8,weight:16,date};
+ await request(alice,{...substituteLog,exerciseId:'bench'},400);
+ const substitute=await request(alice,substituteLog,201);
+ const afterSubstitute=await request(alice,null);
+ assert.equal(afterSubstitute.entries.find(entry=>entry.id===substitute.id).exercise_id,alternateMachineExercise.id);
+ assert.ok(!afterSubstitute.annotations.some(annotation=>annotation.item_id===officialMachineItem.id));
  // A machine is chosen directly and cannot be paired with an unrelated free exercise.
  const chest=al.machines.find(m=>m.exercise_id==='chest'),rowing=al.machines.find(m=>m.name==='Rowing');
  await request(alice,{...machineWorkout,items:[{...official.items[0],exerciseId:'bench',machineId:chest.id}]},400);
@@ -190,8 +218,15 @@ try{
  await request(alice,{action:'machine-settings',machineId:rowing.id,version:2,fields:[{...template[0],value:''},{id:'personal-mono',label:'Mono',type:'boolean',value:''}]});
  al=await request(alice,null);assert.equal(al.machineSettings.find(s=>s.machine_id===rowing.id).fields.find(f=>f.id==='seat').value,'');
  await request(alice,{action:'machine-settings',machineId:chest.id,version:0,fields:[]});
- await request(admin,{action:'delete-machine',id:chest.id});al=await request(alice,null);assert.equal(al.machineSettings.some(s=>s.machine_id===chest.id),false);assert.equal(al.exercises.find(e=>e.id==='chest').archived,1);
- const afterDeletion=await request(alice,null);assert.equal(afterDeletion.machines.some(m=>m.id===chest.id),false); // catalog upgrades never recreate deleted machines
+ await request(admin,{action:'delete-machine',id:chest.id});al=await request(alice,null);
+ assert.equal(al.machineSettings.some(s=>s.machine_id===chest.id),true);
+ assert.equal(al.exercises.find(e=>e.id==='chest').archived,1);
+ const retiredChest=al.machines.find(m=>m.id===chest.id);
+ assert.equal(retiredChest.status,'retired');
+ await request(admin,{action:'machine-lifecycle',id:chest.id,status:'available',expectedRevision:retiredChest.availability_revision});
+ al=await request(alice,null);
+ assert.equal(al.machines.find(m=>m.id===chest.id).status,'available');
+ assert.equal(al.exercises.find(e=>e.id==='chest').archived,0);
  // Updated equipment templates preserve prior personal values without raising the new-field quota.
  const transitionTemplate=[{id:'seat',label:'Seduta',type:'number',value:'3'},{id:'support',label:'Appoggio',type:'number',value:''}];
  const transitionBody={action:'machine',name:'Macchina con modello variabile',muscle:'Core',status:'available',settings:transitionTemplate};
@@ -804,7 +839,7 @@ try{
  const secondAdmin=await request(null,{action:'member',name:'Secondo amministratore',email:'secondadmin@example.test',role:'admin',status:'active'},200,'',adminStepUp);
  const secondStepUp=await recentGoogleSession(secondAdmin.id);
  const secondProfile={action:'member',id:secondAdmin.id,name:'Secondo amministratore',email:'secondadmin@example.test',role:'admin',status:'active'};
- await request(null,{...secondProfile,app_access_blocked:true},400,'',secondStepUp);
+ await request(null,{...secondProfile,app_access_blocked:true},403,'',secondStepUp);
  await request(null,{...secondProfile,app_access_blocked:true},200,'',adminStepUp);
  assert.equal((await access(secondStepUp,403)).code,'app_access_blocked');
  await request(null,{...secondProfile,app_access_blocked:false},200,'',adminStepUp);
@@ -968,9 +1003,9 @@ try{
    demote(secondStepUp,a.member.id,a.member.name,admin.email),
   ];
   const results=await Promise.all(concurrentUpdates.map(update=>update.finally(release)));
-  assert.deepEqual(results.map(result=>result.status).sort(),[200,409]);
+  assert.deepEqual(results.map(result=>result.status).sort(),[200,403]);
  }finally{binding.batch=originalBatch;}
- assert.equal(commits,2);
+ assert.equal(commits,1);
  assert.equal(db.prepare("SELECT COUNT(*) n FROM members WHERE role='admin' AND status='active'").get().n,1);
  assert.deepEqual({...db.prepare("SELECT previous_role,new_role FROM member_access_audit WHERE previous_role='admin' AND new_role='user'").get()},
   {previous_role:'admin',new_role:'user'});

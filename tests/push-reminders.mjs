@@ -9,6 +9,7 @@ const {build} = await import(pathToFileURL(resolve('node_modules/.pnpm', esbuild
 const {outputFiles} = await build({
   stdin: {contents: `
     export * from './lib/push-reminders.ts';
+    export {dispatchGymAnnouncements} from './lib/gym-announcement-push.ts';
     export {GET, POST} from './app/api/push/route.ts';
     export {hash, clearGoogleSession} from './lib/gym-auth.ts';
   `, resolveDir: process.cwd()}, bundle: true, format: 'esm', platform: 'node', write: false,
@@ -38,7 +39,7 @@ const env = globalThis.__pushTestEnv = {
   WEB_PUSH_PUBLIC_KEY: await raw(vapid.publicKey),
   WEB_PUSH_PRIVATE_KEY: (await crypto.subtle.exportKey('jwk', vapid.privateKey)).d,
 };
-const {GET, POST, hash, clearGoogleSession, scheduledReminder, dispatchReminders, notifyAdminInviteRequests, removeInactivePushSubscriptions, validPushEndpoint} =
+const {GET, POST, hash, clearGoogleSession, scheduledReminder, dispatchReminders, dispatchGymAnnouncements, notifyAdminInviteRequests, removeInactivePushSubscriptions, validPushEndpoint} =
   await import('data:text/javascript;base64,' + Buffer.from(outputFiles[0].contents).toString('base64'));
 assert.equal(scheduledReminder(Date.parse('2026-03-29T06:00:00Z')).kind, 'morning');
 assert.equal(scheduledReminder(Date.parse('2026-03-29T07:00:00Z')), null);
@@ -111,6 +112,17 @@ try {
   await dispatchReminders(env,morning + 600_000);
   assert.deepEqual(deliveries.filter(item => item.topic === 'iron-morning').map(item => item.target),[endpoint,endpoint]);
   db.prepare("UPDATE members SET status='active' WHERE id='two'").run();
+  const notice=crypto.randomUUID(),laterNotice=crypto.randomUUID();
+  const insertNotice=db.prepare(`INSERT INTO gym_announcements (id,title,body,category,starts_on,created_by,created_at,notify_at)
+    VALUES (?,'Avviso','Testo della palestra','info',?,'one','2026-12-01T07:00:00Z','2026-12-01T07:00:00Z')`);
+  insertNotice.run(notice,'2026-12-01');
+  insertNotice.run(laterNotice,'2026-12-02');
+  assert.equal((await request({action:'enable',endpoint,morning:true,evening:false,gymAnnouncements:true,...keys})).status,200);
+  assert.equal((await (await request({action:'status',endpoint})).json()).gymAnnouncements,true);
+  await Promise.all([dispatchGymAnnouncements(env,morning),dispatchGymAnnouncements(env,morning)]);
+  await dispatchGymAnnouncements(env,morning+300_000);
+  assert.deepEqual(deliveries.filter(item=>item.topic===notice.replaceAll('-','')).map(item=>item.target),[endpoint]);
+  assert.equal(deliveries.some(item=>item.topic===laterNotice.replaceAll('-','')),false);
   await dispatchReminders(env,Date.parse('2026-12-01T21:00:00Z'));
   assert.deepEqual(deliveries.filter(item => item.topic === 'iron-evening').map(item => item.target),[otherEndpoint]);
   assert.equal(db.prepare('SELECT count(*) n FROM push_subscriptions WHERE endpoint=?').get(otherEndpoint).n,0);
@@ -119,7 +131,7 @@ try {
 
   const inviteOptions = {action:'enable',endpoint:otherEndpoint,morning:false,evening:false,inviteRequests:true,...keys};
   assert.equal((await request(inviteOptions,'two')).status,403);
-  db.prepare("UPDATE members SET role='admin' WHERE id='two'").run();
+  db.prepare("UPDATE members SET role='admin',staff_role='reception' WHERE id='two'").run();
   assert.equal((await request(inviteOptions,'two')).status,200);
   assert.deepEqual(await (await request({action:'status',endpoint:otherEndpoint},'two')).json(),{morning:false,evening:false,inviteRequests:true});
   // An older UI can still change its reminder choices without clearing this opt-in.

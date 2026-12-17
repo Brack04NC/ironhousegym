@@ -55,6 +55,9 @@ db.exec(`
     ('b','source','private',1,3,'12',NULL,'','',NULL),('c','source','private',2,1,'4',8,'','',NULL),
     ('d','source','machine',3,2,'6',30,'','','press');
 `);
+const advanced={version:1,series:[{series:2,reps:'6',load:{kg:65},drops:[{reps:'8',load:{percent:-20},rest:30}]}]};
+const redacted={version:1,series:[{series:2,reps:'6',drops:[{reps:'8',rest:30}]}]};
+db.prepare("UPDATE workout_items SET advanced_json=? WHERE id='a'").run(JSON.stringify(advanced));
 const origin = 'https://gym.test';
 const authorHeaders = {'oai-authenticated-user-id':'author','oai-authenticated-user-email':'author@example.test'};
 async function createLink(options = {}) {
@@ -67,12 +70,13 @@ async function createLink(options = {}) {
 async function linkStatus() {
   return readShareStatus(new Request(origin+'/api/workout-shares?workoutId=source',{headers:authorHeaders}));
 }
-async function publicWeights(tokenValue) {
+async function publicProgramItems(tokenValue) {
   const req = new Request(origin+'/api/workout-shares/'+tokenValue);
   const response = await readPublicShare(req,{params:Promise.resolve({token:tokenValue})});
   assert.equal(response.status,200);
-  return (await response.json()).workout.items.map(row => row.weight);
+  return (await response.json()).workout.items;
 }
+const publicWeights=async tokenValue=>(await publicProgramItems(tokenValue)).map(row=>row.weight);
 assert.equal((await createLink({includeWeights:'true'})).status,400);
 const created = await createLink();
 assert.equal(created.status,201);
@@ -81,8 +85,10 @@ assert.equal(defaultLink.includeWeights,false);
 assert.equal((await (await linkStatus()).json()).includeWeights,false);
 const token = defaultLink.url.split('/').at(-1);
 assert.deepEqual(await publicWeights(token),[null,null,null,null]);
+assert.deepEqual((await publicProgramItems(token))[0].advanced,redacted);
 const stored = db.prepare("SELECT snapshot_json FROM workout_shares WHERE revoked_at IS NULL").get();
 assert.ok(JSON.parse(stored.snapshot_json).every(row => row.weight === null));
+assert.deepEqual(JSON.parse(stored.snapshot_json)[0].advanced,redacted);
 // A snapshot persisted before opt-in could contain weights. Hide them from both paths.
 db.exec("UPDATE workout_shares SET snapshot_json=json_set(snapshot_json,'$[0].weight',24) WHERE revoked_at IS NULL");
 assert.deepEqual(await publicWeights(token),[null,null,null,null]);
@@ -108,6 +114,7 @@ assert.equal(copied[0].exercise_id,'shared');
 assert.equal(copied[0].sets,2);
 assert.equal(copied[0].reps,'8–10');
 assert.equal(copied[0].target_weight,null);
+assert.deepEqual(JSON.parse(copied[0].advanced_json),redacted);
 assert.equal(copied[0].description,'');
 assert.equal(copied[0].notes,'');
 assert.equal(copied[1].owner_id,'first');
@@ -135,6 +142,7 @@ assert.equal(replacement.includeWeights,true);
 assert.equal((await (await linkStatus()).json()).includeWeights,true);
 const fresh = replacement.url.split('/').at(-1);
 assert.deepEqual(await publicWeights(fresh),[24,null,8,30]);
+assert.deepEqual((await publicProgramItems(fresh))[0].advanced,advanced);
 assert.equal((await post('first')).status,404);
 const long = await (await post('first',fresh)).json();
 assert.ok(long.title.length <= 100 && long.title.isWellFormed());

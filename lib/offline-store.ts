@@ -1,9 +1,12 @@
+import {calendarExceptionSchema} from './workout-calendar';
+import {matchesOccurrenceReceipt} from './offline-model';
 import { z } from 'zod';
 import {isWorkoutSeriesRegistration} from './gym-types';
 import type { GymData } from './gym-types';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutSeriesMutation, type WorkoutSession} from './workout-session';
 import { acknowledge, deviceState, itemIds, matchesAnnotationReceipt, mutationSchema, nextOperation, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
 import {workoutScheduleSchema} from './workout-schedule';
+import {isPersonalGoalChange,personalGoalReceiptSchema} from './training-insights';
 import type { Account, ConflictChoice, Operation, OfflineState } from './offline-model';
 export type { OfflineState } from './offline-model';
 
@@ -230,14 +233,15 @@ async function lockOwners(store: IDBObjectStore, owner?: string) {
     if (!owner || await request(store.get(key)) === owner) store.delete(key);
   }
 }
-async function update<T>(owner: string, change: (account: Account) => T, verifiedSnapshot?: GymData, requireCopy = false): Promise<T> {
+async function update<T>(owner: string, change: (account: Account, store: IDBObjectStore) => T | Promise<T>,
+  verifiedSnapshot?: GymData, requireCopy = false): Promise<T> {
   return transaction('readwrite', async store => {
     const saved = await current(store, owner);
     const enabled = await copyEnabled(store, owner);
     const snapshot = saved?.snapshot ?? verifiedSnapshot;
     if (!saved || !snapshot || (requireCopy && !enabled)) throw new ChangedAccount();
     const account: Account = {...saved, snapshot};
-    const result = change(account);
+    const result = await change(account, store);
     if (enabled) store.put(account, accountKey(owner));
     else if (account.queue.length) store.put({ownerId: owner, queue: account.queue, itemAliases: account.itemAliases} satisfies StoredAccount, accountKey(owner));
     else store.delete(accountKey(owner));
@@ -330,7 +334,7 @@ export async function saveOfflineSnapshot(data: GymData, verifiedAt?: number): P
     const saved = await request<StoredAccount | undefined>(store.get(accountKey(owner)));
     const account: Account = {
       ownerId: owner, snapshot, queue: saved?.queue ?? [], itemAliases: saved?.itemAliases,
-      savedAt: new Date(verifiedAt ?? Date.now()).toISOString(),
+      savedAt: new Date(verifiedAt ?? Date.now()).toISOString(), lastSyncAt:saved?.lastSyncAt,
     };
     store.put(account, accountKey(owner));
     store.put(owner, activeKey);
@@ -356,6 +360,15 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     ? parsed.data : undefined;
   const seriesId = series && workoutSeriesEntryId(owner, op.operationId);
   return update(owner, account => {
+    if (op.body.action === 'session-start' || op.body.action === 'session-finish') {
+      const body = op.body;
+      const saved = account.snapshot.trainingSessions?.find(session => session.id === body.sessionId);
+      if (saved && (body.action === 'session-start'
+        ? saved.workoutId === body.workoutId && saved.workoutVersion === body.workoutVersion && saved.startedAt === body.startedAt && saved.occurrenceDate === (body.occurrenceDate ?? null)
+        : saved.finishedAt === body.finishedAt)) {
+        return {id: body.sessionId, state: deviceState(account)};
+      }
+    }
     if (op.body.action === 'annotation') {
       const alias = account.itemAliases?.[op.body.itemId];
       if (alias?.workoutId === op.body.workoutId) op.body.itemId = alias.itemId;
@@ -366,7 +379,8 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
       if (entry) {
         if (entry.kind !== 'timed_set' || entry.workout_id !== op.body.workoutId || entry.workout_item_id !== op.body.itemId ||
             entry.exercise_id !== op.body.exerciseId || entry.series_number !== op.body.seriesNumber ||
-            entry.duration !== op.body.duration || entry.performed_at !== op.body.date) {
+            entry.duration !== op.body.duration || entry.performed_at !== op.body.date ||
+            (entry.session_id ?? undefined) !== op.body.sessionId || (entry.series_step ?? 0) !== (op.body.step ?? 0)) {
           throw new Error('Questo identificativo è già associato a un’altra registrazione.');
         }
         return {id: confirmedId, state: deviceState(account)};
@@ -378,6 +392,8 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
         if (entry.kind !== series.kind || entry.workout_id !== series.workoutId || entry.workout_item_id !== series.itemId ||
             entry.exercise_id !== series.exerciseId || entry.series_number !== series.seriesNumber ||
             entry.weight !== series.weight || entry.reps !== series.reps || entry.performed_at !== series.date ||
+            (entry.session_id ?? undefined) !== series.sessionId || (entry.series_step ?? 0) !== (series.step ?? 0) ||
+            (entry.rpe ?? undefined) !== series.rpe || (entry.rir ?? undefined) !== series.rir ||
             (series.kind === 'cardio' && entry.duration !== series.duration)) {
           throw new Error('Questo identificativo è già associato a un’altra registrazione.');
         }
@@ -386,6 +402,15 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     }
     const queued = account.queue.find(candidate => candidate.operationId === op.operationId);
     if (queued) {
+      if (isPersonalGoalChange(op.body) && JSON.stringify(queued.body)===JSON.stringify(op.body)) {
+        if (queued.error) throw new Error(queued.error.message);
+        return {id:op.body.id,state:deviceState(account)};
+      }
+      if ((op.body.action === 'session-start' || op.body.action === 'session-finish') &&
+          JSON.stringify(queued.body) === JSON.stringify(op.body)) {
+        if (queued.error) throw new Error(queued.error.message);
+        return {id: op.body.sessionId, state: deviceState(account)};
+      }
       if (op.body.action === 'annotation' && JSON.stringify(queued.body) === JSON.stringify(op.body)) {
         return {id: op.operationId, state: deviceState(account)};
       }
@@ -401,7 +426,8 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
       if (queued.body.action !== 'entry' || queued.body.kind !== 'timed_set' || op.body.action !== 'entry' || op.body.kind !== 'timed_set' ||
           queued.body.workoutId !== op.body.workoutId || queued.body.itemId !== op.body.itemId ||
           queued.body.exerciseId !== op.body.exerciseId || queued.body.seriesNumber !== op.body.seriesNumber ||
-          queued.body.duration !== op.body.duration || queued.body.date !== op.body.date) {
+          queued.body.duration !== op.body.duration || queued.body.date !== op.body.date ||
+          queued.body.sessionId !== op.body.sessionId || queued.body.step !== op.body.step) {
         throw new Error('Questo identificativo è già associato a un’altra registrazione.');
       }
       if (queued.error) throw new Error(queued.error.message);
@@ -409,6 +435,7 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     }
     validateOwnership(deviceState(account).data, op.body);
     account.queue.push(op);
+    if (isPersonalGoalChange(op.body)) return {id:op.body.id,state:deviceState(account)};
     if (op.body.action === 'rename-time') return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
     return { id: op.body.action === 'workout' || op.body.action === 'workout-schedule' ? workoutId(op)! : seriesId ?? op.operationId, state: deviceState(account) };
   }, undefined, true);
@@ -448,11 +475,17 @@ async function drain(owner: string): Promise<OfflineState | null> {
       const account = await current(store, owner);
       return account ? nextOperation({...account, snapshot: account.snapshot ?? snapshot}) : undefined;
     });
-    if (!op) return transaction('readonly', async store => {
-      const account = await current(store, owner);
-      return account ? deviceState({...account, snapshot: account.snapshot ?? snapshot}) : result;
+    if (!op) return transaction('readwrite', async store => {
+      const saved = await current(store, owner);
+      if (!saved) return result;
+      const account = {...saved,snapshot:saved.snapshot??snapshot};
+      if (!account.queue.length && await copyEnabled(store,owner)) {
+        account.lastSyncAt = new Date().toISOString();
+        store.put(account,accountKey(owner));
+      }
+      return deviceState(account);
     });
-    const response = await fetch('/api/gym', {
+    const response = await fetch(isPersonalGoalChange(op.body)?'/api/training-insights':'/api/gym', {
       method: 'POST', credentials: 'same-origin', cache: 'no-store',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify({ ...op.body, operationId: op.operationId, expectedMemberId: owner }),
@@ -485,12 +518,15 @@ async function drain(owner: string): Promise<OfflineState | null> {
     const receipt = z.object({
       ok: z.literal(true), id: z.string(), version: z.number().int().positive().optional(), itemIds: z.array(z.string()).optional(),
       schedule: workoutScheduleSchema.optional(),
+      occurrence: calendarExceptionSchema.optional(),
+      goal: personalGoalReceiptSchema.optional(),
       annotation: z.object({
         member_id: z.string(), item_id: z.string(), note: z.string(), weight: z.number().nullable(), updated_at: z.string(),
         revision: z.string().nullable().optional(), source_entry_id: z.string().nullable().optional(), weight_updated_at: z.string().nullable().optional(),
       }).optional(),
     }).safeParse(raw);
-    if (!receipt.success || (op.body.action === 'annotation' && !matchesAnnotationReceipt(owner, op.body, receipt.data.id, receipt.data.annotation)) ||
+    if (!receipt.success || (op.body.action==='workout-occurrence'&&!matchesOccurrenceReceipt(op.body,receipt.data.occurrence)) ||
+      (op.body.action === 'annotation' && !matchesAnnotationReceipt(owner, op.body, receipt.data.id, receipt.data.annotation)) ||
       (op.body.action === 'workout' &&
       (!receipt.data.version || receipt.data.itemIds?.length !== ids.length))) {
       throw new Error('Conferma del server incompleta. La modifica resta in attesa.');
@@ -520,5 +556,14 @@ export function syncOffline(owner: string) {
 
 export async function resolveOffline(owner: string, operationId: string, choice: ConflictChoice) {
   const saved = await readOffline(owner);
-  return update(owner, account => resolveIssue(account, operationId, choice), saved ? undefined : await serverSnapshot(owner));
+  return update(owner, async (account, store) => {
+    const change = account.queue.find(operation => operation.operationId === operationId)?.body;
+    const resolved = resolveIssue(account, operationId, choice);
+    if (choice === 'server' && change?.action === 'session-start') {
+      const key = workoutSessionKey(owner, change.workoutId);
+      const checkpoint = await request<SavedSession | undefined>(store.get(key));
+      if (checkpoint?.id === change.sessionId && !checkpoint.pending && !checkpoint.pendingSeries) store.delete(key);
+    }
+    return resolved;
+  }, saved ? undefined : await serverSnapshot(owner));
 }

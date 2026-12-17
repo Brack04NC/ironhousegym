@@ -1,4 +1,5 @@
 import type {Exercise, Machine} from './gym-types';
+import type {WorkoutItemAdvanced} from './workout-advanced';
 
 const columns = [
   'titolo', 'descrizione_scheda', 'tipo', 'nome', 'serie', 'ripetizioni',
@@ -23,6 +24,7 @@ export type WorkoutCsvItem = {
   weight: number | null;
   notes: string;
   description: string;
+  advanced?:WorkoutItemAdvanced|null;
 };
 export type WorkoutCsv = {title: string; description: string; items: WorkoutCsvItem[]};
 type ParseResult = {ok: true; workout: WorkoutCsv} | {ok: false; errors: string[]};

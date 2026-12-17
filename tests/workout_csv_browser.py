@@ -1,10 +1,12 @@
 """Verify CSV import with independent athlete and administrator browser sessions."""
 
+import json
 import os
 from pathlib import Path
 import re
 import shutil
 from urllib.parse import parse_qs, urlparse
+from uuid import uuid4
 
 from playwright.sync_api import expect
 
@@ -98,6 +100,64 @@ def verify_saved_sheet(page, title, official=False):
     assert items[0]["description"] == "Esecuzione controllata"
 
 
+def verify_advanced_program(page):
+    title = "Superset con serie differenziate"
+    block = {"id": str(uuid4()), "kind": "superset", "rounds": 2, "restAfterRound": 45}
+    payload = {
+        "format": "iron-house-gym-workout", "version": 1, "title": title, "description": "",
+        "items": [
+            {"type": "free", "name": name, "sets": 2, "reps": "8", "weight": 20,
+             "notes": "", "description": "", "advanced": {"version": 1, "block": block}}
+            for name in (FIRST_EXERCISE, SECOND_EXERCISE)
+        ],
+    }
+    dialog = open_import(page)
+    dialog.get_by_label("File CSV o JSON").set_input_files({
+        "name": "programma.json", "mimeType": "application/json",
+        "buffer": json.dumps(payload).encode(),
+    })
+    editor_button = dialog.get_by_role("button", name=re.compile("Apri nell.editor"))
+    expect(editor_button).to_be_enabled()
+    editor_button.click()
+    editor = page.get_by_role("dialog", name="Nuova scheda personale", exact=True)
+    expect(editor.get_by_label("Nome della scheda")).to_have_value(title)
+    series = editor.locator(".editor-item").first.locator(".advanced-series-editor")
+    series.locator("summary").click()
+    series.get_by_role("button", name="Personalizza serie", exact=True).click()
+    series.get_by_label("Carico (kg) · Giro 1", exact=True).fill("22.5")
+    series.get_by_role("button", name="Aggiungi passaggio drop", exact=True).click()
+    expect(series.get_by_label("Carico (%) · Giro 1 · Drop 1", exact=True)).to_have_value("-20")
+    editor.get_by_role("button", name="Salva scheda", exact=True).click()
+    expect(editor).to_be_hidden()
+    expect(page.get_by_role("heading", name=title, level=1, exact=True)).to_be_visible()
+    page.get_by_role("button", name="Esporta scheda", exact=True).click()
+    export = page.get_by_role("dialog", name="Esporta scheda", exact=True)
+    with page.expect_download() as downloaded:
+        export.get_by_role("link", name="Scarica JSON", exact=True).click()
+    program = json.loads(downloaded.value.path().read_text(encoding="utf-8"))
+    assert program["items"][0]["weight"] is None
+    plan = program["items"][0]["advanced"]
+    assert plan["block"] == block and plan["series"] == [{"series": 1, "drops": [{}]}]
+    page.keyboard.press("Escape")
+    page.get_by_role("button", name="Avvia scheda", exact=True).click()
+    page.get_by_role("button", name="Inizia", exact=True).click()
+    expect(page.get_by_text("Superset · Giro 1/2", exact=True)).to_be_visible(timeout=12_000)
+    page.get_by_role("button", name="Registra questa serie", exact=True).click()
+    record = page.get_by_role("dialog", name="Registra questa serie", exact=True)
+    expect(record.get_by_label("Peso (kg)", exact=True)).to_have_value("22.5")
+    record.get_by_role("button", name="Salva serie", exact=True).click()
+    page.get_by_role("button", name="Vai al prossimo passaggio", exact=True).click()
+    expect(page.get_by_text("Drop set · Passaggio 2", exact=True)).to_be_visible()
+    page.get_by_role("button", name="Registra questa serie", exact=True).click()
+    expect(record.get_by_label("Peso (kg)", exact=True)).to_have_value("18")
+    record.get_by_role("button", name="Salva serie", exact=True).click()
+    page.get_by_role("button", name="Vai al prossimo passaggio", exact=True).click()
+    expect(page.get_by_role("heading", name=SECOND_EXERCISE, exact=True)).to_be_visible()
+    page.get_by_role("button", name="Stop", exact=True).click()
+    page.get_by_role("button", name="Termina", exact=True).click()
+    expect(page.get_by_role("heading", name="Allenamento concluso", exact=True)).to_be_visible()
+
+
 def check_workout_csv_import(playwright, origin, passwords):
     executable = os.environ.get("CHROMIUM_EXECUTABLE") or shutil.which("chromium")
     with playwright.chromium.launch(executable_path=executable) as browser:
@@ -130,6 +190,7 @@ def check_workout_csv_import(playwright, origin, passwords):
         expect(athlete.get_by_role("heading", name="Storico delle progressioni")).to_be_visible()
         history = athlete.get_by_role("table", name="Storico delle progressioni", exact=True)
         expect(history.get_by_role("row").filter(has_text=title)).to_contain_text("12,3 kg")
+        verify_advanced_program(athlete)
 
         admin = browser.new_page(viewport={"width": 390, "height": 700})
         sign_in(admin, origin, 2, passwords[2])

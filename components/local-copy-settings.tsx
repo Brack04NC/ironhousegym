@@ -65,7 +65,7 @@ export function LocalCopySettings({isAdmin, state, copyEnabled, pendingRecovery,
     : readiness === 'ready' && state ? 'App pronta offline'
     : readiness === 'preparing' ? 'Preparazione offline in corso' : 'Preparazione offline incompleta';
   return <section className="panel settings-card" aria-label="Copia locale">
-    <h2>Copia locale</h2>
+    <h2>Sincronizzazione e copia locale</h2>
     <p className="settings-help">Su un dispositivo personale puoi conservare schede, appunti, settaggi e le ultime {OFFLINE_HISTORY_LIMIT} registrazioni sincronizzate. La copia si apre offline fino a 7 giorni dall’ultima verifica online.</p>
     {!copyEnabled && <p className="settings-help">Su un dispositivo condiviso, lascia disattivata la copia offline.</p>}
     <div role="status" aria-atomic="true">
@@ -74,11 +74,25 @@ export function LocalCopySettings({isAdmin, state, copyEnabled, pendingRecovery,
         ? <>Ultima copia online <time dateTime={state.savedAt}>{savedAt.toLocaleString('it-IT')}</time></>
         : 'Data dell’ultima copia non disponibile.'}</p>}
       {copyEnabled && state && <p>{pending === 0 ? 'Nessuna modifica in attesa.' : pending === 1 ? '1 modifica in attesa di sincronizzazione.' : `${pending} modifiche in attesa di sincronizzazione.`}</p>}
+      {state?.lastSyncAt && <p>Ultima sincronizzazione riuscita <time dateTime={state.lastSyncAt}>
+        {new Date(state.lastSyncAt).toLocaleString('it-IT')}</time></p>}
       {syncing && <p>Sincronizzazione in corso…</p>}
       {action && <p>{action === 'export' ? 'Preparazione del file…' : action === 'remove' || action === 'discard' ? 'Rimozione dei dati locali…' : 'Salvataggio della copia in corso…'}</p>}
     </div>
     {disconnected && <p className="settings-help">Connettiti per preparare la copia o sincronizzare le modifiche.</p>}
     {copyEnabled && pending > 0 && <p className="settings-help">Potrai rimuovere la copia quando tutte le modifiche saranno sincronizzate o risolte.</p>}
+    {!!state?.pendingOperations.length && <details>
+      <summary>Modifiche in attesa</summary>
+      <ul className="grid gap-2">{state.pendingOperations.map(operation => <li key={operation.id}>
+        {({
+          workout:'Scheda', 'workout-schedule':'Giorni di allenamento', 'workout-occurrence':'Data in calendario',
+          'session-start':'Avvio sessione', 'session-finish':'Chiusura sessione', entry:'Registrazione',
+          'rename-time':'Nome del tempo', annotation:'Appunti o peso di riferimento',
+        } as Record<string,string>)[operation.action] ?? 'Obiettivo personale'}
+        {' · '}<time dateTime={operation.at}>{new Date(operation.at).toLocaleString('it-IT')}</time>
+        {' · '}{operation.error ?? 'Salvata sul dispositivo'}
+      </li>)}</ul>
+    </details>}
     {pendingRecovery > 0 && <div className="settings-actions">
       <p className="settings-help">{pendingRecovery === 1 ? '1 modifica da recuperare da una copia precedente.' : `${pendingRecovery} modifiche da recuperare da una copia precedente.`} Puoi sincronizzarle, scaricarle in JSON o scartarle.</p>
       <button type="button" className="btn btn-primary" disabled={disconnected || busy} onClick={() => {setActionError(''); onSync();}}>Sincronizza modifiche precedenti</button>

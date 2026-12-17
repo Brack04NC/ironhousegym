@@ -1,10 +1,19 @@
+import {calendarChangeSchema,occurrenceKey,projectedException,setCalendarException,type CalendarChange,type CalendarException} from './workout-calendar';
+import {formatMemberExpiryDate,romeDate} from './member-expiry';
 import { z } from 'zod';
+import {workoutSessionStartSchema, workoutSessionFinishSchema, workoutSessionEntryFields, type WorkoutSessionSummary} from './workout-session-history';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutTimeNameLimit, WorkoutAssignmentRemoved} from './workout-session';
 import {compareEntriesNewest} from './gym-progress';
 import {isWarmupRegistration,isWorkoutSeriesRegistration,WARMUP_EXERCISE_ID} from './gym-types';
+import {resolveWorkoutMachine} from './machine-availability';
 import type { Annotation, Entry, GymData, Workout, WorkoutItem } from './gym-types';
 import {warmupMinutes} from './workout-duration';
 import {workoutScheduleChangeSchema, workoutWeekdayLabels, type WorkoutSchedule, type WorkoutScheduleChange} from './workout-schedule';
+import {parseWorkoutAdvanced,validateWorkoutProgram,workoutItemAdvancedSchema} from './workout-advanced';
+import {
+  goalCurrentWindow,goalLabels,isPersonalGoalChange,matchesPersonalGoalReceipt,
+  personalGoalArchiveSchema,personalGoalChangeSchema,type PersonalGoal,
+} from './training-insights';
 
 const title = z.string().trim().min(2).max(100);
 const description = z.string().trim().max(3000).default('');
@@ -13,12 +22,14 @@ const item = z.object({
   id: z.string().optional(), exerciseId: z.string().min(1), machineId: z.string().nullable().optional(),
   sets: z.number().int().min(1).max(100), reps: z.string().trim().min(1).max(40),
   weight: weight.nullable(), notes: description, description,
+  advanced:workoutItemAdvancedSchema.nullable().optional(),
 });
 const workout = z.object({
   action: z.literal('workout'), id: z.string().optional(), memberId: z.string().min(1), official: z.literal(false),
   title, description, version: z.number().int().min(1).optional(), items: z.array(item).min(1).max(60),
   variantOfWorkoutId: z.never().optional(), useDefaultVariantTitle: z.never().optional(),
   schedule: workoutScheduleChangeSchema.optional(),
+  advancedFormat:z.literal(1).optional(),
 });
 const workoutSchedule = workoutScheduleChangeSchema.extend({
   action: z.literal('workout-schedule'), workoutId: z.string().min(1),
@@ -33,6 +44,7 @@ const entry = z.object({
   speed: z.number().positive().max(200).nullable().optional(),
   seriesNumber: z.number().int().min(1).max(100).optional(),
   annotationRevision: z.string().min(1).max(100).nullable().optional(),
+  ...workoutSessionEntryFields,
 });
 const renameTime = z.object({
   action: z.literal('rename-time'), lapId: z.uuid().toLowerCase(),
@@ -42,14 +54,17 @@ const annotation = z.object({
   action: z.literal('annotation'), workoutId: z.string().min(1), itemId: z.string().min(1), exerciseId: z.string().min(1),
   weight: weight.nullable(), note: description, annotationRevision: z.string().min(1).max(100).nullable(),
 });
-export const mutationSchema = z.discriminatedUnion('action', [workout, workoutSchedule, entry, renameTime, annotation]);
+export const mutationSchema = z.discriminatedUnion('action', [
+  workout, workoutSchedule, calendarChangeSchema, entry, renameTime, annotation, workoutSessionStartSchema, workoutSessionFinishSchema,
+  personalGoalChangeSchema, personalGoalArchiveSchema,
+]);
 export type Mutation = z.infer<typeof mutationSchema>;
 export type Operation = {
   operationId: string; createdAt: string; body: Mutation;
   error?: { message: string; status: number; code?: string };
 };
 export type ItemAliases = Record<string, {workoutId: string; itemId: string}>;
-export type Account = { ownerId: string; savedAt?: string; snapshot: GymData; queue: Operation[]; itemAliases?: ItemAliases };
+export type Account = { ownerId: string; savedAt?: string; lastSyncAt?: string; snapshot: GymData; queue: Operation[]; itemAliases?: ItemAliases };
 
 export const OFFLINE_HISTORY_LIMIT = 100;
 const scheduleConflictCode = 'workout_schedule_conflict';
@@ -69,9 +84,9 @@ export function personalSnapshot(data: GymData): GymData | null {
   };
   const workouts = data.workouts.filter(w => w.member_id === self.id && (!w.official || !w.archived)).map(
     ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
-      variant_of_workout_id, variant_number, schedule }) =>
+      variant_of_workout_id, variant_number, expires_on, schedule }) =>
       ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
-        variant_of_workout_id, variant_number, schedule }),
+        variant_of_workout_id, variant_number, expires_on, schedule }),
   );
   const ids = new Set(workouts.map(w => w.id));
   const items = data.items.filter(i => ids.has(i.workout_id));
@@ -80,22 +95,26 @@ export function personalSnapshot(data: GymData): GymData | null {
   const entries = recentEntries(data.entries.filter(e => e.member_id === self.id));
   return {
     initialized: true, identity: { name: self.name, email: '' }, member: self, selectedMember: self,
-    members: [], adminWorkouts: [], workouts, items, entries,
+    members: [], adminWorkouts: [], workouts, items, entries, workoutCalendar:data.workoutCalendar,
+    trainingSessions: data.trainingSessions?.slice(0, 30),
+    personalGoals: data.personalGoals, progressionReferences: data.progressionReferences,
     annotations: data.annotations.filter(a => a.member_id === self.id && savedItems.has(a.item_id)),
     machineSettings: data.machineSettings.filter(s => s.member_id === self.id && machines.has(s.machine_id))
       .map(({ member_id, machine_id, fields, version, updated_at }) => ({ member_id, machine_id, fields, version, updated_at })),
     exercises: data.exercises.filter(e => !e.owner_id || e.owner_id === self.id).map(
       ({ id, owner_id, name, muscle, description, archived, equipment }) => ({ id, owner_id, name, muscle, description, archived, equipment }),
     ),
-    machines: data.machines.map(({ id, exercise_id, name, muscle, description, status, settings }) =>
-      ({ id, exercise_id, name, muscle, description, status, settings })),
+    machines: data.machines.map(({ id, exercise_id, name, muscle, description, status, settings,
+      alternative_exercise_id, alternative_machine_id, maintenance_started_on, maintenance_expected_on }) =>
+      ({ id, exercise_id, name, muscle, description, status, settings,
+        alternative_exercise_id, alternative_machine_id, maintenance_started_on, maintenance_expected_on })),
   };
 }
 
 export function workoutId(op: Operation): string | null {
   const body = op.body;
   if (body.action === 'workout') return body.id || op.operationId;
-  return body.action === 'rename-time' ? null : body.workoutId;
+  return body.action === 'rename-time' || body.action === 'session-finish' || isPersonalGoalChange(body) ? null : body.workoutId;
 }
 const localItemId = (operationId: string, index: number) => `device-${operationId}-${index}`;
 export function itemIds(op: Operation): string[] {
@@ -105,6 +124,12 @@ export function itemIds(op: Operation): string[] {
 function activeAnnotationItem(data: GymData, body: z.infer<typeof annotation>) {
   return data.workouts.some(w => w.id === body.workoutId && w.member_id === data.member?.id && !w.archived) &&
     data.items.some(i => i.id === body.itemId && i.workout_id === body.workoutId && i.exercise_id === body.exerciseId);
+}
+
+function matchesWorkoutEntry(data: GymData, item: WorkoutItem, exerciseId: string, itemId?: string) {
+  if (itemId && item.id !== itemId) return false;
+  return item.exercise_id === exerciseId || Boolean(itemId &&
+    resolveWorkoutMachine(item, data.machines, data.exercises).alternative?.exerciseId === exerciseId);
 }
 
 function scheduleChange(body: Mutation): WorkoutScheduleChange | undefined {
@@ -153,7 +178,7 @@ function scheduleDetails(days: WorkoutSchedule['days'] = []) {
   return [days.length ? days.map(day => workoutWeekdayLabels[day]).join(', ') : 'Nessun giorno pianificato'];
 }
 
-type OfflineReceipt = {id:string; itemIds?:string[]; version?:number; annotation?:Annotation; schedule?:WorkoutSchedule};
+type OfflineReceipt = {id:string; itemIds?:string[]; version?:number; annotation?:Annotation; schedule?:WorkoutSchedule; occurrence?:CalendarException; goal?:PersonalGoal};
 
 function remapAnnotationRevision(queue: Operation[], itemId: string, previous: string, next: string) {
   for (const {body} of queue) {
@@ -167,8 +192,71 @@ function noteDetails(value?: Pick<Annotation,'weight'|'note'>) {
   return [value?.note || 'Nessuna nota', value?.weight == null ? 'Peso di riferimento non indicato' : value.weight.toLocaleString('it-IT') + ' kg'];
 }
 
+function projectSession(data: GymData, session: WorkoutSessionSummary) {
+  data.trainingSessions = [session, ...(data.trainingSessions ?? []).filter(value => value.id !== session.id)]
+    .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id)).slice(0, 30);
+}
+
+function itemSeriesCount(item: WorkoutItem) {
+  return item.sets + (parseWorkoutAdvanced(item.advanced_json)?.series?.reduce((sum, series) => sum + (series.drops?.length ?? 0), 0) ?? 0);
+}
+
 export function applyOperation(data: GymData, op: Operation, receipt?: OfflineReceipt) {
   const body = op.body;
+  if (isPersonalGoalChange(body)) {
+    const stored=data.personalGoals?.find(goal=>goal.id===body.id);
+    if (receipt?.goal) {
+      if (!stored || stored.revision<=receipt.goal.revision) {
+        data.personalGoals=[receipt.goal,...(data.personalGoals??[]).filter(goal=>goal.id!==body.id)];
+      }
+      return;
+    }
+    const startedOn=romeDate(new Date(op.createdAt));
+    const revision=(body.revision??0)+1;
+    let projected:PersonalGoal;
+    if (body.action==='archive-goal') {
+      if (!stored) return;
+      projected={...stored,archivedOn:body.archived?startedOn:null,revision,pending:true};
+    } else {
+      projected={
+        baseline:0,startedOn,archivedOn:null,current:{...goalCurrentWindow(body.goal.kind,startedOn),value:0},history:[],
+        ...stored,...body.goal,id:body.id,revision,pending:true,
+        exerciseName:data.exercises.find(exercise=>exercise.id===body.goal.exerciseId)?.name??null,
+      };
+    }
+    data.personalGoals=[projected,...(data.personalGoals??[]).filter(goal=>goal.id!==body.id)];
+    return;
+  }
+  if (body.action === 'session-start') {
+    const sheet = data.workouts.find(workout => workout.id === body.workoutId);
+    if (!sheet || data.trainingSessions?.some(session => session.id === body.sessionId)) return;
+    const items = data.items.filter(item => item.workout_id === sheet.id && (
+      item.exercise_id === WARMUP_EXERCISE_ID || data.exercises.find(exercise => exercise.id === item.exercise_id)?.muscle !== 'Cardio'
+    ));
+    projectSession(data, {
+      id: body.sessionId, workoutId: sheet.id, workoutVersion: body.workoutVersion, title: sheet.title,
+      startedAt: body.startedAt, finishedAt: null, occurrenceDate: body.occurrenceDate ?? null, status: 'in_progress',
+      durationMs: null, plannedExercises: items.length, completedExercises: 0,
+      plannedSeries: items.reduce((total, item) => total + itemSeriesCount(item), 0),
+      completedSeries: 0, volume: 0, durationSeconds: 0, lapCount: 0,
+    });
+    return;
+  }
+  if (body.action === 'session-finish') {
+    const session = data.trainingSessions?.find(value => value.id === body.sessionId);
+    if (!session || session.finishedAt) return;
+    projectSession(data, {
+      ...session, finishedAt: body.finishedAt, durationMs: Math.max(0, Date.parse(body.finishedAt) - Date.parse(session.startedAt)),
+      status: body.interrupted || session.completedSeries === 0 ? 'interrupted'
+        : session.completedSeries >= session.plannedSeries ? 'completed' : 'partial',
+    });
+    return;
+  }
+  if(body.action==='workout-occurrence'){
+    data.workoutCalendar??={exceptions:[],periods:[],earliestDate:romeDate()};
+    setCalendarException(data.workoutCalendar,receipt?.occurrence??projectedException(body),!receipt);
+    return;
+  }
   if (body.action === 'workout-schedule') {
     setSchedule(data, body.workoutId, receipt?.schedule ?? projectedSchedule(body), !!receipt);
     return;
@@ -194,7 +282,8 @@ export function applyOperation(data: GymData, op: Operation, receipt?: OfflineRe
   if (body.action === 'entry') {
     const owner = data.member!.id;
     const id = receipt?.id ?? (body.kind === 'timed_set' ? workoutLapEntryId(owner, op.operationId)
-      : isWorkoutSeriesRegistration(body) ? workoutSeriesEntryId(owner, op.operationId) : op.operationId);
+      : body.recoveredWorkoutId || isWorkoutSeriesRegistration(body) ? workoutSeriesEntryId(owner, op.operationId) : op.operationId);
+    const previousEntry = data.entries.find(entry => entry.id === id);
     data.entries = [{
       id, member_id: data.member!.id, exercise_id: body.exerciseId, workout_id: body.workoutId,
       weight: body.weight, reps: body.reps, sets: body.sets, note: body.note, performed_at: body.date,
@@ -202,7 +291,23 @@ export function applyOperation(data: GymData, op: Operation, receipt?: OfflineRe
       ...((body.kind === 'weight' || body.kind === 'timed_set' || body.exerciseId === WARMUP_EXERCISE_ID) && body.itemId
         ? {workout_item_id: body.itemId} : {}),
       ...(body.seriesNumber !== undefined ? {series_number: body.seriesNumber} : {}),
+      ...(body.sessionId !== undefined ? {session_id: body.sessionId, series_step: body.step ?? 0} : {}),
+      ...(body.rpe !== undefined ? {rpe: body.rpe} : {}),
+      ...(body.rir !== undefined ? {rir: body.rir} : {}),
     }, ...data.entries.filter(e => e.id !== id)];
+    const session = body.sessionId && data.trainingSessions?.find(value => value.id === body.sessionId);
+    if (session && !previousEntry) {
+      const lap = body.kind === 'timed_set';
+      const completedForItem = data.entries.filter(entry => entry.session_id === body.sessionId &&
+        entry.workout_item_id === body.itemId && entry.kind !== 'timed_set').length;
+      const item = data.items.find(row => row.id === body.itemId);
+      projectSession(data, {
+        ...session, completedExercises: session.completedExercises + Number(!lap && !!item && completedForItem === itemSeriesCount(item)),
+        completedSeries: session.completedSeries + Number(!lap), lapCount: session.lapCount + Number(lap),
+        volume: session.volume + (body.kind === 'weight' ? body.weight * body.reps : 0),
+        durationSeconds: session.durationSeconds + (body.kind === 'cardio' ? body.duration ?? 0 : 0),
+      });
+    }
     // A replayed receipt can refer to an entry outside the cached history.
     // Keep an authoritative annotation saved after this local operation.
     const savedAnnotation = data.annotations.find(a => a.item_id === body.itemId);
@@ -234,6 +339,7 @@ export function applyOperation(data: GymData, op: Operation, receipt?: OfflineRe
     id: ids[position], workout_id: id, exercise_id: i.exerciseId, machine_id: i.machineId,
     machine_name: data.machines.find(m => m.id === i.machineId)?.name ?? '', position, sets: i.sets,
     reps: i.reps, target_weight: i.weight, notes: i.notes, description: i.description,
+    advanced_json:i.advanced?JSON.stringify(i.advanced):null,
   }));
   const updatedExercises = new Map(items.map(i => [i.id, i.exercise_id]));
   const removedItems = new Set(data.items.filter(i =>
@@ -243,19 +349,42 @@ export function applyOperation(data: GymData, op: Operation, receipt?: OfflineRe
   if (receipt?.schedule) setSchedule(data, id, receipt.schedule, true);
 }
 
-function workoutDetails(data: GymData, description: string, items: Pick<WorkoutItem, 'exercise_id' | 'sets' | 'reps' | 'target_weight' | 'machine_id' | 'description' | 'notes'>[]) {
+function workoutDetails(data: GymData, description: string, items: Pick<WorkoutItem, 'exercise_id' | 'sets' | 'reps' | 'target_weight' | 'machine_id' | 'description' | 'notes' | 'advanced_json'>[]) {
   const lines = description ? [description] : [];
   for (const i of items) {
     const exercise = data.exercises.find(e => e.id === i.exercise_id);
     const machine = data.machines.find(m => m.id === i.machine_id);
+    const advanced = parseWorkoutAdvanced(i.advanced_json);
+    const block = advanced?.block;
     const line = [
       exercise?.name || 'Esercizio', machine?.name, i.sets + ' × ' + i.reps,
       i.target_weight != null ? i.target_weight.toLocaleString('it-IT') + ' kg' : 'Carico libero',
+      block && (block.kind==='superset'?'Superset':'Circuito') + ' · ' + block.rounds + ' giri',
       i.description, i.notes,
     ].filter(Boolean).join(' · ');
     lines.push(line);
+    for (const set of advanced?.series??[]) {
+      for (const [step,current] of [set,...set.drops??[]].entries()) {
+        const load=current.load?('kg' in current.load?current.load.kg+' kg':current.load.percent+'%'):null;
+        lines.push([`Serie ${set.series}${step?' · Drop '+step:''}`,current.reps,load,
+          current.rest===undefined?null:current.rest+' s di recupero'].filter(Boolean).join(' · '));
+      }
+    }
   }
   return lines;
+}
+
+const calendarConflictCode='calendar_occurrence_conflict';
+function calendarException(data:GymData,body:CalendarChange){
+  return data.workoutCalendar?.exceptions.find(ex=>ex.workoutId===body.workoutId&&ex.sourceDate===body.sourceDate);
+}
+function calendarDetails(value:CalendarChange|CalendarException){
+  return [value.targetDate===null?'Allenamento saltato':formatMemberExpiryDate(value.targetDate),
+    value.reminder===null?'Orario predefinito':value.reminder===''?'Promemoria disattivato':value.reminder];
+}
+export function matchesOccurrenceReceipt(body:CalendarChange,receipt?:CalendarException):receipt is CalendarException{
+  return Boolean(receipt&&receipt.workoutId===body.workoutId&&receipt.sourceDate===body.sourceDate&&
+    receipt.targetDate===body.targetDate&&receipt.reminder===body.reminder&&receipt.revision===(body.expectedRevision??0)+1);
 }
 
 export function deviceState(account: Account) {
@@ -268,21 +397,34 @@ export function deviceState(account: Account) {
     const schedule = isScheduleConflict(op) || op.body.action === 'workout-schedule' ? scheduleChange(op.body) : undefined;
     const exercise = op.body.action === 'entry' || op.body.action === 'annotation' ? op.body.exerciseId : null;
     const remoteNote = note && account.snapshot.annotations.find(a => a.item_id === note.itemId);
+    const occurrence=op.body.action==='workout-occurrence'?op.body:undefined;
+    const remoteOccurrence=occurrence&&calendarException(account.snapshot,occurrence);
+    const goalChange=isPersonalGoalChange(op.body)?op.body:undefined;
+    const localGoal=goalChange&&data.personalGoals?.find(goal=>goal.id===goalChange.id);
+    const onlineGoal=goalChange&&account.snapshot.personalGoals?.find(goal=>goal.id===goalChange.id);
+    const goalDetails=(goal:PersonalGoal|undefined)=>goal ? [
+      `${goal.target.toLocaleString('it-IT')} ${goalLabels[goal.kind].unit} · ${goal.archivedOn?'Archiviato':'Attivo'}`,
+      goal.deadline?`Scadenza ${formatMemberExpiryDate(goal.deadline)}`:'Nessuna scadenza',
+    ] : [];
+    const isSessionStart = op.body.action === 'session-start';
     return {
-      operationId: op.operationId, message: op.error!.message, isAnnotation: !!note, isSchedule: !!schedule,
-      localTitle: op.body.action === 'workout' ? op.body.title : op.body.action === 'rename-time' ? op.body.name :
-        schedule ? current?.title ?? data.workouts.find(w => w.id === workoutId(op))?.title ?? 'Giorni di allenamento' :
+      operationId: op.operationId, message: op.error!.message, isAnnotation: !!note, isSchedule: !!schedule, isOccurrence:!!occurrence,
+      isGoal:!!goalChange, isSessionStart,
+      localTitle: localGoal ? goalLabels[localGoal.kind].label : op.body.action === 'workout' ? op.body.title : op.body.action === 'rename-time' ? op.body.name :
+        (schedule||occurrence||isSessionStart) ? current?.title ?? data.workouts.find(w => w.id === workoutId(op))?.title ??
+         (isSessionStart ? 'Sessione di allenamento' : 'Giorni di allenamento') :
           data.exercises.find(e => e.id === exercise)?.name || 'Registrazione',
       serverTitle: current?.title,
-      localDetails: schedule ? scheduleDetails(schedule.days) : note ? noteDetails(note) : op.body.action === 'workout' ? workoutDetails(data, op.body.description, op.body.items.map(i => ({
+      localDetails: goalChange?goalDetails(localGoal):occurrence?calendarDetails(occurrence):schedule ? scheduleDetails(schedule.days) : note ? noteDetails(note) : op.body.action === 'workout' ? workoutDetails(data, op.body.description, op.body.items.map(i => ({
         exercise_id: i.exerciseId, machine_id: i.machineId, sets: i.sets, reps: i.reps, target_weight: i.weight,
-        description: i.description, notes: i.notes,
+        description: i.description, notes: i.notes, advanced_json:i.advanced?JSON.stringify(i.advanced):null,
       }))) : [],
-      serverDetails: schedule ? scheduleDetails(current?.schedule?.days) : note ? noteDetails(remoteNote) : current ? workoutDetails(account.snapshot, current.description, account.snapshot.items
+      serverDetails: goalChange?goalDetails(onlineGoal):occurrence?calendarDetails(remoteOccurrence??{...occurrence,targetDate:occurrence.sourceDate,reminder:null}):schedule ? scheduleDetails(current?.schedule?.days) : note ? noteDetails(remoteNote) : current ? workoutDetails(account.snapshot, current.description, account.snapshot.items
         .filter(i => i.workout_id === current.id).sort((a, b) => a.position - b.position)) : [],
-      canDetach: op.body.action === 'entry' && op.body.kind !== 'timed_set' && !!op.body.workoutId && data.exercises.some(e => e.id === exercise),
+      canDetach: op.body.action === 'entry' && (op.body.kind !== 'timed_set' || !!op.body.sessionId) &&
+       !!op.body.workoutId && data.exercises.some(e => e.id === exercise),
       canKeepCopy: !schedule && op.body.action === 'workout' && op.error!.status === 409,
-      canReapply: op.error!.status === 409 && (schedule ? !!activePersonalWorkout(account.snapshot, workoutId(op)) : note ? activeAnnotationItem(account.snapshot, note) :
+      canReapply: op.error!.status === 409 && (goalChange?!!onlineGoal && goalChange.revision!==null:occurrence?op.error!.code===calendarConflictCode&&!!current&&!current.archived:schedule ? !!activePersonalWorkout(account.snapshot, workoutId(op)) : note ? activeAnnotationItem(account.snapshot, note) :
         op.body.action === 'workout' && !!current && !current.archived),
     };
   });
@@ -290,12 +432,35 @@ export function deviceState(account: Account) {
   const pendingAnnotationItems = [...new Set(account.queue.flatMap(({body}) => body.action === 'annotation' ? [body.itemId] : []))];
   const pendingScheduleWorkoutIds = [...new Set(account.queue.flatMap(op => scheduleChange(op.body) ? [workoutId(op)!] : []))];
   const conflictedScheduleWorkoutIds = [...new Set(account.queue.flatMap(op => isScheduleConflict(op) ? [workoutId(op)!] : []))];
-  return { ownerId: account.ownerId, savedAt: account.savedAt, data, pending: account.queue.length, pendingAnnotationItems,
+  const pendingOperations=account.queue.map(operation=>({
+    id:operation.operationId,action:operation.body.action,at:operation.createdAt,error:operation.error?.message,
+  }));
+  return { ownerId: account.ownerId, savedAt: account.savedAt, lastSyncAt:account.lastSyncAt, data, pending: account.queue.length, pendingOperations, pendingAnnotationItems,
     pendingScheduleWorkoutIds, conflictedScheduleWorkoutIds, issues, itemAliases };
 }
 export type OfflineState = ReturnType<typeof deviceState>;
 
 export function validateOwnership(data: GymData, body: Mutation) {
+  if (isPersonalGoalChange(body)) {
+    const stored=data.personalGoals?.find(goal=>goal.id===body.id);
+    if (stored?.pending || (stored?.revision??null)!==body.revision) {
+      throw new Error('L’obiettivo è già cambiato. Controlla la sincronizzazione prima di salvarlo.');
+    }
+    if (body.action==='goal' && body.goal.exerciseId &&
+      !data.exercises.some(exercise=>exercise.id===body.goal.exerciseId && (!exercise.archived || !!stored))) {
+      throw new Error('Esercizio non disponibile per questo obiettivo.');
+    }
+    return;
+  }
+  if (body.action === 'session-finish' || body.action === 'entry' && body.sessionId) {
+    const session = data.trainingSessions?.find(value => value.id === body.sessionId);
+    if (!session || session.finishedAt) throw new Error('Riapri una tua sessione in corso.');
+    if (body.action === 'entry' && (body.workoutId !== session.workoutId || !body.itemId || !body.seriesNumber ||
+      !data.exercises.some(exercise => exercise.id === body.exerciseId))) {
+      throw new WorkoutAssignmentRemoved('L’esercizio non è disponibile nella sessione.');
+    }
+    return;
+  }
   if (body.action === 'rename-time') {
     const id = workoutLapEntryId(data.member!.id, body.lapId);
     if (!data.entries.some(entry => entry.id === id && entry.kind === 'timed_set' && entry.member_id === data.member!.id)) {
@@ -308,9 +473,17 @@ export function validateOwnership(data: GymData, body: Mutation) {
   if (id && (!w || w.archived || w.member_id !== data.member?.id)) {
     throw new Error('Seleziona una tua scheda attiva.');
   }
+  if (body.action === 'session-start') {
+    if (!w || w.version !== body.workoutVersion) throw new Error('La scheda è cambiata. Riaprila per iniziare.');
+    return;
+  }
   const schedule = scheduleChange(body);
   if (schedule && (w?.official || schedule.expectedRevision !== (w?.schedule?.revision ?? null))) {
     throw new Error('I giorni di allenamento sono cambiati. Riapri la scheda prima di salvarli.');
+  }
+  if(body.action==='workout-occurrence'){
+    if(body.expectedRevision!==(calendarException(data,body)?.revision??null))throw new Error('La data è già cambiata. Riapri il calendario.');
+    return;
   }
   if (body.action === 'workout-schedule') return;
   if (body.action === 'annotation') {
@@ -325,6 +498,8 @@ export function validateOwnership(data: GymData, body: Mutation) {
     if (body.items.some(i => !data.exercises.some(e => e.id === i.exerciseId))) {
       throw new Error('Seleziona gli esercizi dal catalogo disponibile sul dispositivo.');
     }
+    const invalidProgram=validateWorkoutProgram(body.items,WARMUP_EXERCISE_ID);
+    if(invalidProgram) throw new Error(invalidProgram);
     if (body.items.some(i => i.exerciseId === WARMUP_EXERCISE_ID &&
       (!warmupMinutes(i.reps) || i.sets !== 1 || i.weight !== null || i.machineId))) {
       throw new Error('Per Riscaldamento indica solo la durata in minuti.');
@@ -337,11 +512,11 @@ export function validateOwnership(data: GymData, body: Mutation) {
     throw new Error('La serie non è disponibile in questa scheda.');
   } else if (body.kind !== 'timed_set' && body.seriesNumber !== undefined &&
     (!isWorkoutSeriesRegistration(body) || !id || !body.itemId || body.sets !== 1 || !data.items.some(i =>
-      i.id === body.itemId && i.workout_id === id && i.exercise_id === body.exerciseId && i.sets >= body.seriesNumber!))) {
+      i.workout_id === id && matchesWorkoutEntry(data,i,body.exerciseId,body.itemId) && i.sets >= body.seriesNumber!))) {
     throw new WorkoutAssignmentRemoved('L’esercizio o la serie non è più nella scheda.');
   } else if (!data.exercises.some(e => e.id === body.exerciseId)
     || ((id || body.itemId) && !data.items.some(i =>
-      i.workout_id === id && i.exercise_id === body.exerciseId && (!body.itemId || i.id === body.itemId)))) {
+      i.workout_id === id && matchesWorkoutEntry(data,i,body.exerciseId,body.itemId)))) {
     throw new Error('L’esercizio non è disponibile in questa scheda.');
   }
 }
@@ -361,11 +536,21 @@ export function nextOperation(account: Account): Operation | undefined {
   const blockedSchedules = new Set<string>();
   const blockedDrafts = new Set<string>();
   const blockedNotes = new Set<string>();
+  const blockedSessions = new Set<string>();
+  const blockedOccurrences = new Set<string>();
   const pendingLaps = new Set(account.queue.filter(op => op.body.action === 'entry' && op.body.kind === 'timed_set')
     .map(op => op.operationId));
   for (const op of account.queue) {
     const id = workoutId(op);
     const schedule = scheduleChange(op.body);
+    const sessionId = 'sessionId' in op.body ? op.body.sessionId : undefined;
+    if (sessionId && (op.error || id && (blockedWorkouts.has(id) || blockedDrafts.has(id)))) blockedSessions.add(sessionId);
+    if (sessionId && blockedSessions.has(sessionId)) continue;
+    if(op.body.action==='workout-occurrence'){
+      const key=occurrenceKey(op.body.workoutId,op.body.sourceDate);
+      if(op.error)blockedOccurrences.add(key);
+      if(blockedOccurrences.has(key))continue;
+    }
     if (id && op.error) {
       if (op.body.action === 'workout-schedule' || isScheduleConflict(op)) blockedSchedules.add(id);
       else if (op.body.action === 'workout') blockedWorkouts.add(id);
@@ -395,6 +580,9 @@ function remapItems(queue: Operation[], sheet: string, oldIds: string[], newIds:
     if ((body.action === 'annotation' || body.action === 'entry') && body.itemId) body.itemId = ids.get(body.itemId) ?? body.itemId;
     if (body.action === 'workout') {
       for (const i of body.items) if (i.id) i.id = ids.get(i.id) ?? i.id;
+    }
+    if (body.action === 'session-start' && body.equipmentChoices) {
+      for (const item of body.equipmentChoices) item.itemId = ids.get(item.itemId) ?? item.itemId;
     }
   }
 }
@@ -435,6 +623,44 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   const index = account.queue.findIndex(op => op.operationId === operationId && op.error);
   if (index < 0) throw new Error('Questa modifica è già stata gestita.');
   const op = account.queue[index];
+  if (op.body.action === 'session-start') {
+    if (choice !== 'server') throw new Error('Scelta non disponibile.');
+    const sessionId = op.body.sessionId;
+    account.queue = account.queue.filter(candidate => candidate !== op &&
+      !(candidate.body.action === 'session-finish' && candidate.body.sessionId === sessionId));
+    for (const candidate of account.queue) {
+      if (candidate.body.action !== 'entry' || candidate.body.sessionId !== sessionId) continue;
+      candidate.error = {
+        status: 409, code: 'session_start_discarded',
+        message: 'Registrazione ancora sul dispositivo. Puoi conservarla nello storico senza collegarla alla scheda.',
+      };
+    }
+    return deviceState(account);
+  }
+  if (isPersonalGoalChange(op.body)) {
+    const body=op.body;
+    const current=account.snapshot.personalGoals?.find(goal=>goal.id===body.id);
+    if (choice==='server') account.queue.splice(index,1);
+    else if (choice==='local' && op.error?.status===409 && current && body.revision!==null) {
+      account.queue.splice(index,1,{...op,operationId:crypto.randomUUID(),error:undefined,body:{...body,revision:current.revision}});
+    } else throw new Error('Scelta non disponibile.');
+    return deviceState(account);
+  }
+  if(op.body.action==='workout-occurrence'){
+    const change=op.body;
+    const matching=(candidate:Operation)=>candidate.body.action==='workout-occurrence'&&
+      candidate.body.workoutId===change.workoutId&&candidate.body.sourceDate===change.sourceDate;
+    if(choice==='server'){
+      account.queue=account.queue.filter(candidate=>!matching(candidate));
+    }else if(choice==='local'&&op.error?.code===calendarConflictCode){
+      const latest=account.queue.findLast(matching)!;
+      const body=latest.body as CalendarChange;
+      account.queue=account.queue.filter(candidate=>!matching(candidate));
+      account.queue.splice(index,0,{...latest,operationId:crypto.randomUUID(),error:undefined,
+        body:{...body,expectedRevision:calendarException(account.snapshot,change)?.revision??null}});
+    }else throw new Error('Scelta non disponibile.');
+    return deviceState(account);
+  }
   if (op.body.action === 'workout-schedule' || isScheduleConflict(op)) {
     const id = workoutId(op)!;
     const active = activePersonalWorkout(account.snapshot, id);
@@ -475,9 +701,24 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
     return deviceState(account);
   }
   if (choice === 'detach') {
-    if (op.body.action !== 'entry' || op.body.kind === 'timed_set' || !op.body.workoutId) throw new Error('Scelta non disponibile.');
+    if (op.body.action !== 'entry' || !op.body.workoutId ||
+      (op.body.kind === 'timed_set' && !op.body.sessionId)) throw new Error('Scelta non disponibile.');
+    const previousOperationId = op.operationId;
     op.operationId = crypto.randomUUID();
+    if (op.body.sessionId) {
+      op.body.recoveredWorkoutId = op.body.workoutId;
+      if (op.body.kind === 'timed_set') {
+        for (const {body} of account.queue) {
+          if (body.action === 'rename-time' && body.lapId === previousOperationId) body.lapId = op.operationId;
+        }
+      }
+    } else {
+      delete op.body.rpe;
+      delete op.body.rir;
+    }
     op.body.workoutId = null;
+    delete op.body.sessionId;
+    delete op.body.step;
     op.body.itemId = undefined;
     op.body.seriesNumber = undefined;
     op.error = undefined;
@@ -536,6 +777,17 @@ export function matchesAnnotationReceipt(owner: string, body: {itemId: string; w
 
 export function acknowledge(account: Account, op: Operation, result: OfflineReceipt) {
   if (!account.queue.some(o => o.operationId === op.operationId)) return;
+  if (isPersonalGoalChange(op.body)) {
+    if (result.id!==op.body.id || !matchesPersonalGoalReceipt(op.body,result.goal)) {
+      throw new Error('La conferma dell’obiettivo non corrisponde. La modifica resta in attesa.');
+    }
+    applyOperation(account.snapshot,op,result);
+    account.queue=account.queue.filter(other=>other.operationId!==op.operationId);
+    return;
+  }
+  if ((op.body.action === 'session-start' || op.body.action === 'session-finish') && result.id !== op.body.sessionId) {
+    throw new Error('La conferma della sessione non corrisponde. Il salvataggio resta in attesa.');
+  }
   const oldIds = itemIds(op);
   if (op.body.action === 'workout' && (result.id !== workoutId(op) || result.itemIds?.length !== oldIds.length)) {
     throw new Error('La conferma non corrisponde alla scheda. La modifica resta in attesa.');
@@ -552,6 +804,10 @@ export function acknowledge(account: Account, op: Operation, result: OfflineRece
       result.id !== workoutSeriesEntryId(account.ownerId, op.operationId)) {
     throw new Error('La conferma non corrisponde alla serie. La registrazione resta in attesa.');
   }
+  if (op.body.action === 'entry' && op.body.recoveredWorkoutId && result.id !==
+      (op.body.kind === 'timed_set' ? workoutLapEntryId(account.ownerId, op.operationId) : workoutSeriesEntryId(account.ownerId, op.operationId))) {
+    throw new Error('La conferma non corrisponde alla registrazione recuperata. Il salvataggio resta in attesa.');
+  }
   if (op.body.action === 'annotation') {
     const saved = result.annotation;
     const body = op.body;
@@ -566,6 +822,13 @@ export function acknowledge(account: Account, op: Operation, result: OfflineRece
         account.snapshot.annotations = [...account.snapshot.annotations.filter(a => a.item_id !== body.itemId), saved];
       }
     }
+    return;
+  }
+  if(op.body.action==='workout-occurrence'){
+    if(result.id!==op.body.workoutId||!matchesOccurrenceReceipt(op.body,result.occurrence))
+      throw new Error('La conferma della data resta in attesa.');
+    account.queue=account.queue.filter(o=>o.operationId!==op.operationId);
+    applyOperation(account.snapshot,op,result);
     return;
   }
   account.queue = account.queue.filter(o => o.operationId !== op.operationId);

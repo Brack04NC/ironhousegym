@@ -184,6 +184,20 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
 .csv-file { display: flex; flex-wrap: wrap; align-items: center; gap: 8px 12px; }
 .csv-file [role=status] { min-width: 0; overflow-wrap: anywhere; }
 
+.advanced-series-editor,
+.advanced-blocks-editor,
+.advanced-program { margin-block: 12px; }
+.advanced-series-editor summary,
+.advanced-blocks-editor summary,
+.advanced-program summary { cursor: pointer; color: #d7d9e3; font-weight: 600; }
+.advanced-program ul,
+.advanced-program ol { padding-inline-start: 1.4rem; margin-block: 6px; list-style: disc; }
+.advanced-program ol { list-style: decimal; }
+.advanced-series-editor fieldset,
+.advanced-blocks-editor fieldset { min-width: 0; margin-block: 12px; }
+.advanced-series-editor legend,
+.advanced-blocks-editor legend { margin-bottom: 8px; font-size: .9rem; font-weight: 600; }
+
 .workout-dialog .field select {
   max-width: 100%;
   min-width: 0;
@@ -580,3 +594,22 @@ input.sr-only { width: 1px; height: 1px; padding: 0; border: 0; }
   .training-countdown span { animation: none; }
 }
 .nav-invite-count { min-width: 1.5rem; border-radius: 999px; padding: 1px 5px; background: #d33b41; color: #fff; font-size: .75rem; text-align: center; }
+
+.training-recovery {
+  grid-column: 1 / -1;
+  max-width: 100%;
+  margin: .5rem auto;
+  padding: .5rem .75rem;
+  border: 1px solid #ffffff36;
+  border-radius: .75rem;
+  background: #232027;
+}
+.training-recovery p {
+  margin: 0;
+  color: #ffd5cd;
+  font-variant-numeric: tabular-nums;
+  font-weight: 700;
+}
+.training-recovery .settings-actions { justify-content: center; gap: .25rem .5rem; }
+.training-recovery button { min-height: 44px; padding: 0 .45rem; }
+.training-recovery button:focus-visible { outline: 2px solid #ffaba2; outline-offset: 2px; }

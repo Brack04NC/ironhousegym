@@ -31,7 +31,9 @@ from warmup_browser import check_warmup
 from single_window_browser import check_single_window
 from workout_audit_browser import check_workout_audit
 from workout_csv_browser import check_workout_csv_import
+from workout_calendar_browser import check_workout_calendar
 from workout_schedule_browser import check_workout_schedule
+from workout_session_history_browser import check_workout_session_history
 from workout_variants_browser import check_workout_variants
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -52,7 +54,7 @@ def seed_local_db(directory, env):
               ("Atleta cronometro", "user"), ("Atleta calendario", "user")]
     passwords = [secrets.token_urlsafe(24) for _ in people]
     sql = ["INSERT INTO gym(id,owner_auth_id,machine_catalog_version,created_at)"
-           " VALUES ('main','fixture-owner',1,CURRENT_TIMESTAMP);",
+           " VALUES ('main','standalone:athlete-2',1,CURRENT_TIMESTAMP);",
            "INSERT INTO exercises(id,name,muscle,archived) VALUES ('bench','Panca di prova','Petto',0),"
            "('bike','Spinning di prova','Cardio',0),('archived-press','Panca archiviata','Petto',1);"]
     for i, (name, role) in enumerate(people):
@@ -1402,10 +1404,14 @@ def check_workout_sharing(playwright, origin, passwords):
 
 
 def main():
-    if not (ROOT / "dist/server/wrangler.json").exists():
+    dist_path = Path(os.environ.get("PWA_TEST_DIST", ROOT / "dist")).resolve()
+    dist_config = dist_path / "server/wrangler.json"
+    if not dist_config.exists():
         raise SystemExit("Esegui prima la build di produzione.")
     smoke_engines = os.environ.get("PWA_SMOKE_ENGINES", "")
     schedule_only = os.environ.get("PWA_WORKOUT_SCHEDULE_ONLY") == "1"
+    calendar_only = os.environ.get("PWA_WORKOUT_CALENDAR_ONLY") == "1"
+    sessions_only = os.environ.get("PWA_SESSIONS_ONLY") == "1"
     with tempfile.TemporaryDirectory(prefix="iron-pwa-e2e-") as tmp:
         directory = Path(tmp)
         previous_config = None
@@ -1442,7 +1448,7 @@ def main():
                     os.killpg(server.pid, signal.SIGTERM)
                     server.wait(timeout=10)
 
-            def start_server(config="dist/server/wrangler.json"):
+            def start_server(config=dist_config):
                 nonlocal server
                 server = subprocess.Popen(WRANGLER + ["dev", "--config", str(config)] + args, cwd=ROOT, env=env, stdout=log,
                                           stderr=subprocess.STDOUT, start_new_session=True)
@@ -1464,9 +1470,17 @@ def main():
                         check_pwa_smoke(playwright, smoke_engines.split(","), origin, directory, passwords[3],
                                         start_server, stop_server, login, enable_personal_copy, server_data)
                         return
+                    if calendar_only:
+                        check_workout_calendar(playwright, origin, passwords, login, api_headers, enable_personal_copy)
+                        print("OK: calendario, spostamento ufficiale offline, sincronizzazione e ripristino")
+                        return
                     if schedule_only:
                         check_workout_schedule(playwright, origin, passwords, login, api_headers, enable_personal_copy)
                         print("OK: pianificazione settimanale, proposta del giorno e sincronizzazione")
+                        return
+                    if sessions_only:
+                        check_workout_session_history(playwright, origin, passwords[4], login, api_headers, enable_personal_copy)
+                        print("OK: sessioni, ripresa offline, risposta persa, RPE e RIR e confronto")
                         return
                     check_activation_username(playwright, origin)
                     check_sidebar_after_login(playwright, origin, passwords)
@@ -1513,6 +1527,10 @@ def main():
                     print("OK: appunti e peso offline, replay senza duplicati, conflitti e rimozione della copia")
                     check_workout_schedule(playwright, origin, passwords, login, api_headers, enable_personal_copy)
                     print("OK: pianificazione settimanale, proposta del giorno e sincronizzazione")
+                    check_workout_session_history(playwright, origin, passwords[4], login, api_headers, enable_personal_copy)
+                    print("OK: sessioni, ripresa offline, risposta persa, RPE e RIR e confronto")
+                    check_workout_calendar(playwright, origin, passwords, login, api_headers, enable_personal_copy)
+                    print("OK: calendario, spostamento ufficiale offline, sincronizzazione e ripristino")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

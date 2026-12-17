@@ -4,6 +4,7 @@ import {requireInvitationAdmin,confirmInvitationAdmin,createPasswordLink,invitat
 import {buildInvitationEmail,deliverInvitationEmail,invitationEmailStatus} from './invitation-email';
 import type {InvitationStatus} from './gym-types';
 import {memberInvitationStatus} from './member-invitation-sql';
+import {activeStaffSql,hasStaffCapability,staffRoleSql} from './staff-roles';
 
 type InvitationHistoryRow = {
  id:string; email:string; purpose:string; delivery:string; created_at:string;
@@ -11,10 +12,11 @@ type InvitationHistoryRow = {
 };
 
 export async function getMemberInvitations(headers:Headers,memberId:string){
- await requireInvitationAdmin(headers);
+ const {account}=await requireInvitationAdmin(headers);
  const db=database();
  const member=await invitationMember(db,memberId);
  if(!member)throw new AuthError(404,'Iscritto non trovato.');
+ if(member.role==='admin'&&!hasStaffCapability(account,'staff'))throw new AuthError(403,'Solo il proprietario può gestire gli inviti dello staff.');
  const history=await rows<InvitationHistoryRow>(db,`SELECT i.id,i.email,i.purpose,i.delivery,i.created_at,i.expires_at,i.accepted_at,i.revoked_at,
   ${memberInvitationStatus} AS status
   FROM member_invitations i JOIN members m ON m.id=i.member_id
@@ -43,11 +45,15 @@ export async function createMemberInvitation(req:Request,input:{memberId:string;
  return {...result,delivery:'queued'};
 }
 export async function revokeMemberInvitation(req:Request,input:{memberId:string;invitationId:string;currentPassword:string}){
- await confirmInvitationAdmin(req,input.currentPassword);
+ const actor=await confirmInvitationAdmin(req,input.currentPassword);
  const db=database(),date=new Date().toISOString();
+ const authority=`EXISTS (SELECT 1 FROM members a JOIN members target ON target.id=?
+  WHERE a.id=? AND ${activeStaffSql('a','members')} AND (target.role='user' OR ${staffRoleSql('a','staff')}))`;
  const result=await db.batch([
-  db.prepare('DELETE FROM password_setup_tokens WHERE token_hash IN (SELECT token_hash FROM member_invitations WHERE id=? AND member_id=? AND accepted_at IS NULL AND revoked_at IS NULL)').bind(input.invitationId,input.memberId),
-  db.prepare('UPDATE member_invitations SET revoked_at=? WHERE id=? AND member_id=? AND accepted_at IS NULL AND revoked_at IS NULL').bind(date,input.invitationId,input.memberId),
+  db.prepare(`DELETE FROM password_setup_tokens WHERE token_hash IN (SELECT token_hash FROM member_invitations WHERE id=? AND member_id=? AND accepted_at IS NULL AND revoked_at IS NULL AND ${authority})`)
+   .bind(input.invitationId,input.memberId,input.memberId,actor.id),
+  db.prepare(`UPDATE member_invitations SET revoked_at=? WHERE id=? AND member_id=? AND accepted_at IS NULL AND revoked_at IS NULL AND ${authority}`)
+   .bind(date,input.invitationId,input.memberId,input.memberId,actor.id),
  ]);
  if(!result[1].meta.changes)throw new AuthError(409,'L’invito è già stato utilizzato o annullato. Aggiorna l’elenco.');
  return {ok:true};

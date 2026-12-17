@@ -1,4 +1,8 @@
+import type { WorkoutCalendarState } from './workout-calendar';
 import type { WorkoutSchedule } from './workout-schedule';
+import type { WorkoutSessionSummary } from './workout-session-history';
+import type { StaffRole } from './staff-roles';
+import type { PersonalGoal } from './training-insights';
 
 export const INVITATION_STATUS_LABELS = {
  pending: 'In attesa di attivazione',
@@ -9,17 +13,18 @@ export const INVITATION_STATUS_LABELS = {
 export type InvitationStatus = keyof typeof INVITATION_STATUS_LABELS;
 
 export type Member={
- id:string;name:string;email:string;role:'admin'|'user';status:'active'|'suspended';created_at:string;
+ id:string;name:string;email:string;role:'admin'|'user';staff_role?:StaffRole|null;status:'active'|'suspended';created_at:string;
  subscription_type?:string|null;subscription_expires_on?:string|null;medical_certificate_expires_on?:string|null;
+ membership_managed?:number;
  badge_code?:string|null;badge_active?:number;app_access_blocked?:number;
  has_profile_photo?:number;workout_count?:number;entry_count?:number;last_entry?:string|null;last_invitation_status?:InvitationStatus|null;
 };
 export type Exercise={equipment?:'free'|'machine';archived?:number;id:string;owner_id:string|null;name:string;muscle:string;description:string};
-export type Workout={id:string;member_id:string;creator_id:string;title:string;description:string;official:number;archived:number;version:number;created_at:string;updated_at:string;member_name?:string;variant_of_workout_id?:string|null;variant_number?:number|null;schedule?:WorkoutSchedule};
-export type WorkoutItem={machine_id?:string|null;machine_name?:string;id:string;workout_id:string;exercise_id:string;position:number;sets:number;reps:string;target_weight:number|null;notes:string;description:string};
+export type Workout={id:string;member_id:string;creator_id:string;title:string;description:string;official:number;archived:number;version:number;created_at:string;updated_at:string;member_name?:string;variant_of_workout_id?:string|null;variant_number?:number|null;expires_on?:string|null;schedule?:WorkoutSchedule};
+export type WorkoutItem={machine_id?:string|null;machine_name?:string;advanced_json?:string|null;id:string;workout_id:string;exercise_id:string;position:number;sets:number;reps:string;target_weight:number|null;notes:string;description:string};
 export type Annotation={member_id:string;item_id:string;weight:number|null;note:string;updated_at:string;revision?:string|null;source_entry_id?:string|null;weight_updated_at?:string|null};
-export type Entry={speed?:number|null;kind?:string;duration?:number|null;distance?:number|null;id:string;member_id:string;exercise_id:string;workout_id:string|null;weight:number;reps:number;sets:number;workout_item_id?:string|null;series_number?:number|null;note:string;performed_at:string;created_at:string};
-export type GymData={initialized:boolean;identity:{name:string;email:string};member?:Member;selectedMember?:Member;members:Member[];exercises:Exercise[];workouts:Workout[];items:WorkoutItem[];annotations:Annotation[];entries:Entry[];adminWorkouts:Workout[];machines:Machine[];machineSettings:MachineSettings[];historySummary?:HistorySummary;adminSummary?:AdminSummary};
+export type Entry={speed?:number|null;kind?:string;duration?:number|null;distance?:number|null;id:string;member_id:string;exercise_id:string;workout_id:string|null;weight:number;reps:number;sets:number;workout_item_id?:string|null;series_number?:number|null;session_id?:string|null;series_step?:number|null;rpe?:number|null;rir?:number|null;note:string;performed_at:string;created_at:string};
+export type GymData={initialized:boolean;identity:{name:string;email:string};member?:Member;selectedMember?:Member;members:Member[];exercises:Exercise[];workouts:Workout[];items:WorkoutItem[];annotations:Annotation[];entries:Entry[];adminWorkouts:Workout[];machines:Machine[];machineSettings:MachineSettings[];historySummary?:HistorySummary;workoutCalendar?:WorkoutCalendarState;adminSummary?:AdminSummary;trainingSessions?:WorkoutSessionSummary[];personalGoals?:PersonalGoal[];progressionReferences?:Record<string,number>};
 export type AdminSummary={activeMembers:number;activeOfficialWorkouts:number;entries:number};
 export type AdminListCursor={time:string;id:string};
 export type AdminList<T>={items:T[];next:AdminListCursor|null;total?:number};
@@ -64,7 +69,12 @@ export function matchesMuscle(category:string,selected:string){
 }
 
 export type MachineField={id:string;label:string;type:'text'|'number'|'boolean';value:string};
-export type Machine={id:string;exercise_id:string|null;name:string;muscle:string;description:string;status:'available'|'maintenance';settings:MachineField[]};
+export type MachineStatus = 'available' | 'maintenance' | 'out_of_service' | 'retired';
+export type Machine={
+ id:string;exercise_id:string|null;name:string;muscle:string;description:string;status:MachineStatus;settings:MachineField[];
+ availability_revision?:number;alternative_exercise_id?:string|null;alternative_machine_id?:string|null;
+ maintenance_started_on?:string|null;maintenance_expected_on?:string|null;
+};
 export type MachineSettings={member_id:string;machine_id:string;fields:MachineField[];version:number;updated_at:string};
 
 export const WARMUP_EXERCISE_ID = 'cardio-warmup';

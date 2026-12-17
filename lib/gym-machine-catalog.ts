@@ -3,8 +3,12 @@ import {exerciseIdentity} from './gym-progress';
 import {CARDIO_EXERCISES,warmupExercise,type Exercise,type Machine,type MachineField} from './gym-types';
 import {defaultMachineFields} from './machine-settings';
 
-export type MachineRow=Omit<Machine,'settings'>&{settings_json:string};
-export const machineFromRow=(m:MachineRow):Machine=>{const {settings_json,...machine}=m;return {...machine,settings:JSON.parse(settings_json) as MachineField[]};};
+export type MachineRow=Omit<Machine,'settings'>&{settings_json:string;availability_mutation_id?:string|null};
+export const machineFromRow=(m:MachineRow):Machine=>{
+ const {settings_json,availability_mutation_id:mutationId,...machine}=m;
+ void mutationId;
+ return {...machine,settings:JSON.parse(settings_json) as MachineField[]};
+};
 
 const currentCatalogVersion = 2;
 const seedCardioExercise = (db:D1Database, exercise:{id:string;name:string}) =>

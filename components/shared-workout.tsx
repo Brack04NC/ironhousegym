@@ -4,12 +4,14 @@ import Link from 'next/link';
 import {useEffect, useRef, useState, type FormEvent} from 'react';
 import {ArrowDown, ArrowRight, Plus} from 'lucide-react';
 import {GymBrand} from '@/components/gym-brand';
+import {WorkoutProgramDetails} from '@/components/workout-program-details';
+import type {WorkoutItemAdvanced} from '@/lib/workout-advanced';
 import styles from './workout-share.module.css';
 
 type SharedProgram = {
   title: string;
   authorName: string;
-  items: {name: string; sets: number; reps: string; weight: number | null; machineName: string | null; durationOnly?: boolean}[];
+  items: {name: string; sets: number; reps: string; weight: number | null; machineName: string | null; durationOnly?: boolean;advanced?:WorkoutItemAdvanced|null}[];
 };
 type PageState =
   | {kind: 'loading'}
@@ -130,6 +132,7 @@ export function SharedWorkout({token}: {token: string}) {
                   {item.weight != null && <div><dt>Carico</dt><dd>{kg.format(item.weight)} kg</dd></div>}
                   </>}
                 </dl>
+                <WorkoutProgramDetails value={item.advanced}/>
               </li>
             )}</ol> : <p>La scheda è ancora senza esercizi.</p>}
           </section>

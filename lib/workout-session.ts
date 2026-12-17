@@ -1,4 +1,20 @@
+import type {WorkoutItemAdvanced} from './workout-advanced';
+
 export class WorkoutAssignmentRemoved extends Error {}
+
+export type TrainingExercise = {
+  id: string;
+  exerciseId: string;
+  name: string;
+  sets: number;
+  reps: string;
+  weight: number | null;
+  logWeight: boolean;
+  advanced?: WorkoutItemAdvanced | null;
+  originalName?: string;
+  alternative?: {exerciseId: string; name: string; startingWeight?: number | null};
+  unavailable?: boolean;
+};
 
 export type WorkoutLap = {
   id: string;
@@ -11,6 +27,8 @@ export type WorkoutLap = {
   label?: string;
   series: number;
   date: string;
+  sessionId?: string;
+  step?: number;
 };
 
 export type WorkoutSeriesLog = {
@@ -20,6 +38,10 @@ export type WorkoutSeriesLog = {
   name: string;
   series: number;
   date: string;
+  sessionId?: string;
+  step?: number;
+  rpe?: number;
+  rir?: number;
 } & ({weight: number; reps: number; duration?: never} | {duration: number; weight?: never; reps?: never});
 
 export type WorkoutSession = {
@@ -34,8 +56,16 @@ export type WorkoutSession = {
   laps: WorkoutLap[];
   pending?: WorkoutLap;
   pendingSeries?: WorkoutSeriesLog;
-  loggedSeries?: Pick<WorkoutSeriesLog, 'itemId' | 'series'>[];
+  loggedSeries?: (Pick<WorkoutSeriesLog, 'itemId' | 'series' | 'step'> & Partial<WorkoutSeriesLog>)[];
   notifications: boolean;
+  startedAt?: string;
+  workoutVersion?: number;
+  occurrenceDate?: string;
+  registered?: boolean;
+  finish?: {at: string; operationId: string; interrupted: boolean};
+  planIndex?: number;
+  planItems?: TrainingExercise[];
+  recovery?: {until?: number; remaining?: number};
 };
 
 export function workoutLapEntryId(owner: string, operationId: string) {
@@ -50,6 +80,7 @@ export function workoutSeriesMutation(series: WorkoutSeriesLog, workoutId: strin
   const entry = {
     action: 'entry', workoutId, exerciseId: series.exerciseId, itemId,
     seriesNumber: series.series, sets: 1, note: '', date: series.date,
+    sessionId: series.sessionId, step: series.step, rpe: series.rpe, rir: series.rir,
   } as const;
   return series.duration === undefined ? {...entry, kind: 'weight', weight: series.weight, reps: series.reps} as const
     : {...entry, kind: 'cardio', duration: series.duration, weight: 0, reps: 1, distance: null, speed: null} as const;

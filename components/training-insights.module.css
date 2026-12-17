@@ -1,0 +1,104 @@
+.panel {
+  margin-block: 1.25rem;
+  padding: 1rem;
+}
+.panel h2,
+.panel h3 {
+  margin: 0;
+  line-height: 1.25;
+}
+.panel p {
+  margin-block: .5rem;
+}
+.heading,
+.actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: .6rem 1rem;
+  align-items: center;
+}
+.heading {
+  justify-content: space-between;
+}
+.actions {
+  margin-block-start: .75rem;
+}
+.form {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(13rem,100%),1fr));
+  align-items: end;
+  gap: .75rem;
+  margin-block: 1rem;
+}
+.form label {
+  display: grid;
+  gap: .35rem;
+}
+.form input,
+.form select,
+.toolbar select {
+  width: 100%;
+  min-height: 2.75rem;
+  border: 1px solid var(--border);
+  border-radius: .55rem;
+  background: var(--background);
+  color: var(--foreground);
+  padding: .5rem .65rem;
+}
+.cards {
+  display: grid;
+  grid-template-columns: repeat(auto-fit,minmax(min(17rem,100%),1fr));
+  gap: .75rem;
+  margin-block-start: 1rem;
+}
+.card {
+  border: 1px solid var(--border);
+  border-radius: .7rem;
+  padding: .9rem;
+}
+.card progress {
+  width: 100%;
+  height: .75rem;
+  accent-color: var(--primary);
+}
+.chart {
+  width: 100%;
+  height: 15rem;
+  margin-block: .75rem;
+  aspect-ratio: auto;
+}
+.measurements {
+  display: grid;
+  gap: .45rem;
+  padding: 0;
+  list-style: none;
+}
+.measurements li {
+  display: flex;
+  gap: .65rem;
+  flex-wrap: wrap;
+  align-items: baseline;
+  justify-content: space-between;
+  border-block-end: 1px solid var(--border);
+  padding-block-end: .4rem;
+}
+.toolbar {
+  display: grid;
+  gap: .2rem;
+}
+.callout {
+  margin-block: 1rem;
+  border-inline-start: 3px solid var(--primary);
+  padding-inline-start: .75rem;
+}
+.notice {
+  font-size: .9rem;
+  color: var(--muted-foreground);
+}
+.error {
+  color: var(--destructive);
+}
+
+@media (min-width: 720px) {
+  .panel { padding: 1.35rem; }
+}

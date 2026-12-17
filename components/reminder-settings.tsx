@@ -5,9 +5,10 @@ import {Bell} from 'lucide-react';
 import {Checkbox} from '@/components/ui/checkbox';
 import {pushApi, pushKey, workerSupports} from '@/lib/push-browser';
 
-type Choices = {morning: boolean; evening: boolean; inviteRequests: boolean};
-type Ready = {key: string; registration: ServiceWorkerRegistration; subscription: PushSubscription | null; inviteApi: boolean; inviteReady: boolean};
-const empty: Choices = {morning: false, evening: false, inviteRequests: false};
+type Choices = {morning:boolean;evening:boolean;inviteRequests:boolean;workoutReminders:boolean;gymAnnouncements:boolean};
+type Ready = {key:string;registration:ServiceWorkerRegistration;subscription:PushSubscription|null;inviteApi:boolean;inviteReady:boolean;workoutReady:boolean;announcementsReady:boolean};
+const empty:Choices={morning:false,evening:false,inviteRequests:false,workoutReminders:false,gymAnnouncements:false};
+const anyChoice=(choices:Choices)=>Object.values(choices).some(Boolean);
 
 export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin: boolean}) {
   const [choices, setChoices] = useState(empty);
@@ -21,7 +22,9 @@ export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin:
     if (offline) return;
     let disposed = false;
     async function prepare() {
-      const {publicKey, inviteRequestsSupported} = await pushApi<{publicKey: string | null; inviteRequestsSupported?: boolean}>();
+      const {publicKey, inviteRequestsSupported,workoutRemindersSupported} = await pushApi<{
+        publicKey:string|null;inviteRequestsSupported?:boolean;workoutRemindersSupported?:boolean;
+      }>();
       if (!publicKey) throw new Error('La palestra deve ancora configurare le notifiche programmate.');
       if (!('serviceWorker' in navigator && 'Notification' in window && 'PushManager' in window)) {
         throw new Error('Apri la PWA installata. Su iPhone e iPad aggiungila prima alla schermata Home.');
@@ -30,16 +33,19 @@ export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin:
       if (!registration?.active || !await workerSupports(registration.active,'CHECK_REMINDER_PUSH')) {
         throw new Error('Attendi l’aggiornamento della PWA, poi chiudila e riaprila.');
       }
-      const [subscription, inviteReady] = await Promise.all([
+      const [subscription, inviteReady,workoutReady,announcementsReady] = await Promise.all([
         registration.pushManager.getSubscription(),
         isAdmin && !!inviteRequestsSupported && workerSupports(registration.active,'CHECK_INVITE_REQUEST_PUSH'),
+        !!workoutRemindersSupported && workerSupports(registration.active,'CHECK_WORKOUT_REMINDER_PUSH'),
+        workerSupports(registration.active,'CHECK_GYM_ANNOUNCEMENT_PUSH'),
       ]);
       const saved = subscription ? await pushApi<Partial<Choices>>({action: 'status', endpoint: subscription.endpoint}) : empty;
       if (disposed) return;
-      setReady({registration, key: publicKey, subscription, inviteApi: !!inviteRequestsSupported, inviteReady});
-      const choices = {morning: !!saved.morning, evening: !!saved.evening, inviteRequests: isAdmin && !!saved.inviteRequests};
+      setReady({registration,key:publicKey,subscription,inviteApi:!!inviteRequestsSupported,inviteReady,workoutReady,announcementsReady});
+      const choices = {morning:!!saved.morning,evening:!!saved.evening,inviteRequests:isAdmin&&!!saved.inviteRequests,
+        workoutReminders:!!saved.workoutReminders,gymAnnouncements:!!saved.gymAnnouncements};
       setChoices(choices);
-      setActive(choices.morning || choices.evening || choices.inviteRequests);
+      setActive(anyChoice(choices));
       setUnavailable('');
     }
     void prepare().catch(error => {
@@ -58,7 +64,7 @@ export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin:
     setBusy(true);
     setResult(undefined);
     try {
-      if (!choices.morning && !choices.evening && !choices.inviteRequests) {
+      if (!anyChoice(choices)) {
         if (ready.subscription) {
           await pushApi({action: 'disable', endpoint: ready.subscription.endpoint});
           const removed = await ready.subscription.unsubscribe().catch(() => false);
@@ -88,7 +94,10 @@ export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin:
       setReady({...ready, subscription});
       const {keys} = subscription.toJSON();
       await pushApi({action: 'enable', endpoint: subscription.endpoint, auth: keys?.auth, p256dh: keys?.p256dh,
-        morning: choices.morning, evening: choices.evening, ...(isAdmin && ready.inviteApi ? {inviteRequests: choices.inviteRequests} : {})});
+        morning:choices.morning,evening:choices.evening,
+        ...(ready.announcementsReady?{gymAnnouncements:choices.gymAnnouncements}:{}),
+        ...(ready.workoutReady?{workoutReminders:choices.workoutReminders}:{}),
+        ...(isAdmin&&ready.inviteApi?{inviteRequests:choices.inviteRequests}:{})});
       setActive(true);
       setResult({text: choices.inviteRequests ? 'Preferenze di notifica salvate su questo dispositivo.' : 'Promemoria attivi su questo dispositivo.'});
     } catch (error) {
@@ -133,8 +142,16 @@ export function ReminderSettings({offline, isAdmin}: {offline: boolean; isAdmin:
           ? 'Ricevi un avviso quando arriva una richiesta. I dati della persona sono visibili nell’area amministratore.'
           : 'Per usare questi avvisi aggiorna la PWA, poi chiudila e riaprila.'}</small></span>
       </label>}
+      <label className="check-field"><Checkbox checked={choices.workoutReminders} disabled={busy||!ready.workoutReady}
+        onCheckedChange={value=>setChoices(previous=>({...previous,workoutReminders:value===true}))}/>
+        <span>Allenamenti in programma<small>{ready.workoutReady?'Segue il calendario e gli spostamenti confermati.':'Disponibile dopo l’aggiornamento della PWA.'}</small></span>
+      </label>
+      <label className="check-field"><Checkbox checked={choices.gymAnnouncements} disabled={busy||!ready.announcementsReady}
+        onCheckedChange={value=>setChoices(previous=>({...previous,gymAnnouncements:value===true}))}/>
+        <span>Comunicazioni della palestra<small>{ready.announcementsReady?'Ricevi gli avvisi che la palestra sceglie di inviare.':'Disponibile dopo l’aggiornamento della PWA.'}</small></span>
+      </label>
       <div className="settings-actions">
-        <button type="button" className="btn btn-primary" disabled={busy || (!active && !choices.morning && !choices.evening && !choices.inviteRequests)}
+        <button type="button" className="btn btn-primary" disabled={busy || (!active && !anyChoice(choices))}
           onClick={() => void save()}>{busy ? 'Attendi…' : active ? 'Salva preferenze' : 'Attiva su questo dispositivo'}</button>
         {active && <button type="button" className="btn btn-outline" disabled={busy} onClick={() => void test()}>Invia notifica di prova</button>}
       </div>

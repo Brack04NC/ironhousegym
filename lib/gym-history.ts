@@ -98,6 +98,7 @@ export async function variantLoadHistory(db: D1Database, memberId: string, worko
       ) AS position
       FROM entries e JOIN workouts w ON w.id=e.workout_id
       WHERE e.member_id=? AND e.workout_id=? AND e.kind='weight'
+        AND COALESCE(e.series_step,0)=0
         AND w.member_id=e.member_id AND w.official=1 AND w.archived=0
         AND (coalesce(e.workout_item_id,'')='' OR EXISTS (
           SELECT 1 FROM workout_items i WHERE i.id=e.workout_item_id

@@ -1,14 +1,18 @@
 'use client';
 import {useCallback,useEffect,useLayoutEffect,useRef,useState} from 'react';
 import type {GymData} from '@/lib/gym-types';
+import {hasStaffCapability,type StaffCapability} from '@/lib/staff-roles';
 import {saveNotesBeforeNavigation,unsavedNoteCards} from '@/lib/personal-notes-autosave';
 
 type Route = {view:string;mode:string;memberId:string;detailId:string};
-type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean;fromToday?:boolean};
+type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean;fromToday?:boolean;fromCalendar?:boolean};
 type ViewPosition = {scrollY:number;focusId?:string};
 const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
-const adminViews = ['members','machines','official','notifications'];
-const sharedViews = ['home','workouts','statistics','catalog','exercises','records','workout','training','exercise','record','settings'];
+const adminViewCapabilities:Record<string,StaffCapability> = {
+ members:'members',machines:'catalog',official:'workouts',notifications:'members',communications:'communications',catalog:'catalog',
+};
+const adminViews=['members','machines','official','notifications','communications'];
+const sharedViews = ['home','workouts','calendar','statistics','catalog','exercises','records','workout','training','exercise','record','settings'];
 
 function hasUnsavedWork(savedNotes?: ReadonlySet<Element>){
  return unsavedNoteCards().some(card=>!savedNotes?.has(card)) || !!document.querySelector('[data-unsaved-workout="true"]');
@@ -57,6 +61,12 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   if(!snapshot?.member || next.account!==snapshot.member.id)return false;
   let target=next.route;
   if(snapshot.member.role!=='admin' && (target.mode==='admin' || target.memberId || adminViews.includes(target.view)))target=home;
+  if(target.mode==='admin'){
+   const capability=adminViewCapabilities[target.view];
+   if((capability&&!hasStaffCapability(snapshot.member,capability))||(target.memberId&&!hasStaffCapability(snapshot.member,'workouts'))){
+    target={...home,mode:'admin'};
+   }
+  }
   if(target.mode!=='admin' && (target.memberId || adminViews.includes(target.view)))target=home;
   const change=!old || !sameRoute(old.route,target);
   const intent=++navigation.current.serial;
@@ -147,7 +157,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   };
  },[account,visit]);
 
- const navigate=useCallback((patch:Partial<Route>,replace=false,trainingOrigin?:'today')=>{
+ const navigate=useCallback((patch:Partial<Route>,replace=false,trainingOrigin?:'today'|'calendar')=>{
   const old=current.current;
   if(!old)return Promise.resolve(false);
   const target={...old.route,detailId:'',...patch};
@@ -157,12 +167,14 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
    : old.route.view==='workout' && old.route.detailId===target.detailId);
   const fromToday=target.view==='training' && (sameRoute(old.route,target)
    ? old.fromToday : trainingOrigin==='today'&&old.route.view==='home');
-  return visit({account:old.account,position:old.position+(replace?0:1),route:target,fromWorkout,fromToday},replace?'replace':'push');
+  const fromCalendar=target.view==='training'&&(sameRoute(old.route,target)
+   ?old.fromCalendar:trainingOrigin==='calendar'&&old.route.view==='calendar');
+  return visit({account:old.account,position:old.position+(replace?0:1),route:target,fromWorkout,fromToday,fromCalendar},replace?'replace':'push');
  },[visit]);
  const closeTraining=useCallback(()=>{
   const entry=current.current;
   if(entry?.route.view!=='training')return;
-  if(entry.fromWorkout||entry.fromToday)window.history.back();
+  if(entry.fromWorkout||entry.fromToday||entry.fromCalendar)window.history.back();
   else void navigate({view:'workout',detailId:entry.route.detailId},true);
  },[navigate]);
  return {route,navigate,closeTraining,heading};

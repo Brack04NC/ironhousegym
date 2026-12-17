@@ -1,0 +1,28 @@
+.calendar { display: grid; gap: 1rem; }
+.actions, .toolbar, .overview { display: flex; flex-wrap: wrap; align-items: center; gap: .5rem; }
+.toolbar, .overview { justify-content: space-between; }
+.overview { padding: 1rem; margin-block: 0 1rem; }
+.overview h2 { display: flex; align-items: center; gap: .45rem; font-size: 1.05rem; font-weight: 700; }
+.overview p, .rest { color: var(--muted-foreground); }
+.actions button[aria-pressed=true], .date[aria-pressed=true] { border-color: var(--primary); }
+.grid { display: grid; grid-template-columns: repeat(7,minmax(0,1fr)); gap: .25rem; margin-block-start: .9rem; }
+.weekday { text-align: center; font-size: .78rem; color: var(--muted-foreground); }
+.date { min-height: 2.75rem; border: 1px solid var(--border); border-radius: .4rem; display: grid; place-content: center; }
+.date[data-outside=true] { color: var(--muted-foreground); }
+.date[aria-current=date] { font-weight: 750; }
+.date small { font-size: .7rem; }
+.day { display: grid; gap: .45rem; grid-template-columns: minmax(7rem, 11rem) 1fr; border-block-end: 1px solid var(--border); padding-block-end: .75rem; }
+.day h3 { font-weight: 700; text-transform: capitalize; }
+.day h3 small { display: block; color: var(--muted-foreground); }
+.occurrences, .form, .form label { display: grid; gap: .5rem; min-width: 0; }
+.occurrence { display: flex; flex-wrap: wrap; align-items: center; justify-content: space-between; gap: .5rem; padding: .5rem 0; }
+.occurrence h4 { margin: 0; font-weight: 700; }
+.occurrence p, .state { font-size: .85rem; }
+.state { display: inline-flex; align-items: center; border: 1px solid currentColor; padding-inline: .5rem; border-radius: 999px; }
+.state[data-state=completed] { color: light-dark(#176338,#7ee3ab); }
+.state[data-state=partial], .state[data-state=moved] { color: light-dark(#705000,#f1c768); }
+.state[data-state=missed], .state[data-state=skipped] { color: light-dark(#9d2432,#ff9bab); }
+.state[data-state=planned], .state[data-state=in-progress] { color: light-dark(#2858a1,#a6c3ff); }
+.form { margin-block: .5rem; }
+.form input, .form select { padding: .5rem; border: 1px solid var(--border); border-radius: .35rem; background: var(--background); }
+@media (max-width: 680px) { .day { grid-template-columns: 1fr; } }

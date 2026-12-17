@@ -1,9 +1,12 @@
+import type { CalendarException } from './workout-calendar';
 import type { WorkoutSchedule } from './workout-schedule';
 
-type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]; schedule?: WorkoutSchedule};
+type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]; schedule?: WorkoutSchedule; occurrence?: CalendarException};
 type GuardedWrite = (
   | {workoutId: string; mutationId: string}
   | {scheduleWorkoutId: string; mutationId: string}
+  | {occurrenceWorkoutId: string; sourceDate: string; mutationId: string}
+  | {sessionId: string; mutationId: string}
   | {entryId: string; rename?: true; assignment?: true}
 ) & {onConflict?: () => Promise<Response | undefined>};
 type Commit = (
@@ -21,7 +24,8 @@ function response(body: unknown, status: number) {
 // even when the client serializes the original JSON with a different key order.
 export async function saveGymOperation(
   db: D1Database, memberId: string, operationId: string | undefined,
-  action: 'entry' | 'workout' | 'rename-time' | 'workout-schedule', payload: unknown, save: (commit: Commit) => Promise<Response>
+  action: 'entry' | 'workout' | 'rename-time' | 'workout-schedule' | 'workout-occurrence' | 'session-start' | 'session-finish',
+  payload: unknown, save: (commit: Commit) => Promise<Response>
 ) {
   let hash = '';
   if (operationId) {
@@ -51,9 +55,15 @@ export async function saveGymOperation(
         if (write && 'entryId' in write) {
           guard = ' WHERE EXISTS (SELECT 1 FROM entries WHERE id=? AND member_id=?' + (write.rename ? " AND kind='timed_set'" : '') + ')';
           params = [write.entryId, memberId];
+        } else if (write && 'occurrenceWorkoutId' in write) {
+          guard = ' WHERE EXISTS (SELECT 1 FROM workout_calendar_exceptions WHERE workout_id=? AND source_date=? AND mutation_id=?)';
+          params = [write.occurrenceWorkoutId, write.sourceDate, write.mutationId];
         } else if (write && 'scheduleWorkoutId' in write) {
           guard = ' WHERE EXISTS (SELECT 1 FROM workout_schedule WHERE workout_id=? AND mutation_id=?)';
           params = [write.scheduleWorkoutId, write.mutationId];
+        } else if (write && 'sessionId' in write) {
+          guard = ' WHERE EXISTS (SELECT 1 FROM workout_sessions WHERE id=? AND member_id=? AND mutation_id=?)';
+          params = [write.sessionId, memberId, write.mutationId];
         } else if (write) {
           guard = ' WHERE EXISTS (SELECT 1 FROM workouts WHERE id=? AND mutation_id=?)';
           params = [write.workoutId, write.mutationId];
@@ -70,6 +80,7 @@ export async function saveGymOperation(
           ? write.rename ? 'Il tempo non è più disponibile.'
             : write.assignment ? 'La scheda, l’esercizio o l’accesso sono cambiati. Ricarica prima di riprovare.'
             : 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
+          : 'sessionId' in write ? 'La sessione non è disponibile o è già conclusa.'
           : 'La scheda è stata aggiornata. Ricarica prima di modificarla.';
         return response({error}, 409);
       }

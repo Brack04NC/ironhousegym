@@ -162,6 +162,69 @@
       "when": 1797501789060,
       "tag": "0022_workout_schedule",
       "breakpoints": true
+    },
+    {
+      "idx": 23,
+      "version": "6",
+      "when": 1797530593907,
+      "tag": "0023_workout_sessions",
+      "breakpoints": true
+    },
+    {
+      "idx": 24,
+      "version": "6",
+      "when": 1797530593908,
+      "tag": "0024_advanced_workouts",
+      "breakpoints": true
+    },
+    {
+      "idx": 25,
+      "version": "6",
+      "when": 1797530593909,
+      "tag": "0025_workout_calendar",
+      "breakpoints": true
+    },
+    {
+      "idx": 26,
+      "version": "6",
+      "when": 1797530593910,
+      "tag": "0026_training_insights",
+      "breakpoints": true
+    },
+    {
+      "idx": 27,
+      "version": "6",
+      "when": 1797530593911,
+      "tag": "0027_staff_roles",
+      "breakpoints": true
+    },
+    {
+      "idx": 28,
+      "version": "6",
+      "when": 1797530593912,
+      "tag": "0028_machine_availability",
+      "breakpoints": true
+    },
+    {
+      "idx": 29,
+      "version": "6",
+      "when": 1797530593913,
+      "tag": "0029_membership_periods",
+      "breakpoints": true
+    },
+    {
+      "idx": 30,
+      "version": "6",
+      "when": 1797530593914,
+      "tag": "0030_gym_announcements",
+      "breakpoints": true
+    },
+    {
+      "idx": 32,
+      "version": "6",
+      "when": 1797530593915,
+      "tag": "0032_workout_library",
+      "breakpoints": true
     }
   ]
 }

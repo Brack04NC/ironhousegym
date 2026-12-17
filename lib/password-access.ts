@@ -5,10 +5,11 @@ import {passwordHash,passwordMatches} from './password-hash';
 import {deliverRecoveryEmailVerification,invitationEmailStatus} from './invitation-email';
 import {memberHasAccess} from './member-invitation-sql';
 import {env} from 'cloudflare:workers';
+import {activeStaffSql,effectiveStaffRoleSql,hasStaffCapability,staffRoleSql,type StaffRole} from './staff-roles';
 
-type Account={id:string;email:string;recovery_email:string|null;name:string;role:string;status:string;app_access_blocked:number;username:string|null;password_hash:string|null};
+type Account={id:string;email:string;recovery_email:string|null;name:string;role:string;staff_role:StaffRole|null;status:string;app_access_blocked:number;username:string|null;password_hash:string|null};
 const now=()=>Math.floor(Date.now()/1000);
-const accountSql=`SELECT m.id,m.email,m.recovery_email,m.name,m.role,m.status,m.app_access_blocked,c.username,c.password_hash
+const accountSql=`SELECT m.id,m.email,m.recovery_email,m.name,m.role,${effectiveStaffRoleSql('m')} AS staff_role,m.status,m.app_access_blocked,c.username,c.password_hash
  FROM members m LEFT JOIN member_credentials c ON c.member_id=m.id`;
 export const newPassword=z.string().min(15,'Usa almeno 15 caratteri.').max(128,'Usa al massimo 128 caratteri.');
 export const usernameInput=z.string().trim().toLowerCase().max(32).refine(v=>!v||/^[a-z0-9][a-z0-9._-]{2,31}$/.test(v),'Usa 3–32 caratteri: lettere, numeri, punto, trattino o underscore.');
@@ -48,7 +49,7 @@ export async function credentialStatus(headers:Headers){
 }
 export async function requireInvitationAdmin(headers:Headers){
  const who=await requireGymIdentity(headers),account=await accountFor(who);
- if(account.role!=='admin')throw new AuthError(403,'Questa operazione è riservata all’amministratore.');
+ if(!hasStaffCapability(account,'members'))throw new AuthError(403,'Il tuo ruolo non consente di gestire gli inviti.');
  return {who,account};
 }
 export async function confirmInvitationAdmin(req:Request,currentPassword:string){
@@ -56,7 +57,7 @@ export async function confirmInvitationAdmin(req:Request,currentPassword:string)
 }
 export async function confirmMemberAccessChange(req:Request,who:GymIdentity,currentPassword:string):Promise<void>{
  const account=await accountFor(who);
- if(account.role!=='admin')throw new AuthError(403,'Questa operazione è riservata all’amministratore.');
+ if(!hasStaffCapability(account,'members'))throw new AuthError(403,'Il tuo ruolo non consente di aggiornare gli accessi.');
  if(who.provider==='google'&&recentGoogle(who))return;
  if(!account.password_hash)throw new AuthError(403,'Accedi nuovamente con Google per confermare il cambio di ruolo o accesso.');
  if(!currentPassword)throw new AuthError(403,'Conferma con la tua password per cambiare il ruolo o l’accesso.');
@@ -99,8 +100,8 @@ export async function saveCredentials(req:Request,username:string,password:strin
  return token;
 }
 export async function invitationMember(db:D1Database,memberId:string){
- return first<{id:string;status:string;email:string;name:string;activated:number;recovery_email:string|null;app_access_blocked:number}>(db,
-  `SELECT m.id,m.status,m.email,m.name,${memberHasAccess} AS activated,m.recovery_email,m.app_access_blocked FROM members m WHERE m.id=?`,memberId);
+ return first<{id:string;status:string;role:string;email:string;name:string;activated:number;recovery_email:string|null;app_access_blocked:number}>(db,
+  `SELECT m.id,m.status,m.role,m.email,m.name,${memberHasAccess} AS activated,m.recovery_email,m.app_access_blocked FROM members m WHERE m.id=?`,memberId);
 }
 
 export async function requestRecoveryEmailVerification(req:Request,currentPassword:string){
@@ -147,6 +148,7 @@ export async function createPasswordLink(req:Request,memberId:string,currentPass
  const admin=await confirmInvitationAdmin(req,currentPassword);
  const db=database(),member=await invitationMember(db,memberId);
  if(!member||member.status!=='active')throw new AuthError(400,'Scegli un iscritto attivo.');
+ if(member.role==='admin'&&!hasStaffCapability(admin,'staff'))throw new AuthError(403,'Solo il proprietario può gestire gli inviti dello staff.');
  if(member.app_access_blocked)throw new AuthError(409,'Riabilita l’accesso alla WebApp dell’iscritto prima di generare un link.');
  if(expectedEmail&&expectedEmail!==member.email)throw new AuthError(409,'L’email dell’iscritto è cambiata. Riapri la finestra prima di inviare.');
  const automatic=delivery==='unconfirmed';
@@ -160,7 +162,8 @@ export async function createPasswordLink(req:Request,memberId:string,currentPass
  const token=secret(),tokenHash=await hash(token),expiry=now()+(member.activated?1800:86400),date=new Date().toISOString(),invitationId=crypto.randomUUID();
  const eligibleMember=`SELECT m.id FROM members m WHERE m.id=? AND m.email=? AND m.status='active' AND m.app_access_blocked=0
   AND ${memberHasAccess}=? AND (?=0 OR m.recovery_email=m.email)
-  AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND a.role='admin' AND a.status='active' AND a.app_access_blocked=0)`;
+  AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND ${activeStaffSql('a','members')}
+    AND (m.role='user' OR ${staffRoleSql('a','staff')}))`;
  const eligibleParams=[memberId,member.email,member.activated,member.activated,admin.id];
  const results=await db.batch([
   db.prepare(`UPDATE member_invitations SET revoked_at=? WHERE member_id IN (${eligibleMember}) AND accepted_at IS NULL AND revoked_at IS NULL`).bind(date,...eligibleParams),

@@ -1,0 +1,31 @@
+.interventions {
+  border-top: 1px solid #394353;
+  padding-top: 1rem;
+}
+
+.interventions h3 {
+  font-weight: 650;
+  margin-bottom: .65rem;
+}
+
+.interventions ul {
+  display: grid;
+  gap: .75rem;
+  list-style: none;
+  padding: 0;
+}
+
+.interventions li {
+  display: grid;
+  gap: .2rem;
+  border: 1px solid #394353;
+  border-radius: .5rem;
+  background: #1a1e27;
+  padding: .75rem;
+  overflow-wrap: anywhere;
+}
+
+.interventions li span {
+  color: #b7c3d6;
+  font-size: .875rem;
+}
