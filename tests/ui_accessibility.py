@@ -172,7 +172,7 @@ def check_ui_accessibility(playwright, origin, passwords):
 
         athlete.get_by_role("button", name="Importa scheda", exact=True).click()
         importer = athlete.get_by_role("dialog", name="Importa scheda", exact=True)
-        file_input = importer.get_by_label("File CSV", exact=True)
+        file_input = importer.get_by_label("File CSV o JSON", exact=True)
         file_input.set_input_files({"name": "errore.csv", "mimeType": "text/csv", "buffer": b"errore"})
         expect(importer.get_by_role("alert").get_by_role("list")).to_be_visible()
         csv = ("titolo;descrizione_scheda;tipo;nome;serie;ripetizioni;carico_kg;note;descrizione_esercizio\n"
