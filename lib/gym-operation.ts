@@ -1,5 +1,11 @@
-type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]};
-type GuardedWrite = {workoutId: string; mutationId: string} | {entryId: string; rename?: true; assignment?: true};
+import type { WorkoutSchedule } from './workout-schedule';
+
+type SavedResult = {ok: true; id: string; version?: number; itemIds?: string[]; schedule?: WorkoutSchedule};
+type GuardedWrite = (
+  | {workoutId: string; mutationId: string}
+  | {scheduleWorkoutId: string; mutationId: string}
+  | {entryId: string; rename?: true; assignment?: true}
+) & {onConflict?: () => Promise<Response | undefined>};
 type Commit = (
   statements: D1PreparedStatement[],
   result: SavedResult,
@@ -15,7 +21,7 @@ function response(body: unknown, status: number) {
 // even when the client serializes the original JSON with a different key order.
 export async function saveGymOperation(
   db: D1Database, memberId: string, operationId: string | undefined,
-  action: 'entry' | 'workout' | 'rename-time', payload: unknown, save: (commit: Commit) => Promise<Response>
+  action: 'entry' | 'workout' | 'rename-time' | 'workout-schedule', payload: unknown, save: (commit: Commit) => Promise<Response>
 ) {
   let hash = '';
   if (operationId) {
@@ -45,6 +51,9 @@ export async function saveGymOperation(
         if (write && 'entryId' in write) {
           guard = ' WHERE EXISTS (SELECT 1 FROM entries WHERE id=? AND member_id=?' + (write.rename ? " AND kind='timed_set'" : '') + ')';
           params = [write.entryId, memberId];
+        } else if (write && 'scheduleWorkoutId' in write) {
+          guard = ' WHERE EXISTS (SELECT 1 FROM workout_schedule WHERE workout_id=? AND mutation_id=?)';
+          params = [write.scheduleWorkoutId, write.mutationId];
         } else if (write) {
           guard = ' WHERE EXISTS (SELECT 1 FROM workouts WHERE id=? AND mutation_id=?)';
           params = [write.workoutId, write.mutationId];
@@ -55,13 +64,14 @@ export async function saveGymOperation(
       }
       const results = await db.batch(statements);
       if (write && !results[0].meta.changes) {
-        const concurrent = await replay();
+        const explained = await replay() || await write.onConflict?.();
+        if (explained) return explained;
         const error = 'entryId' in write
           ? write.rename ? 'Il tempo non è più disponibile.'
             : write.assignment ? 'La scheda, l’esercizio o l’accesso sono cambiati. Ricarica prima di riprovare.'
             : 'La scheda o la serie non è più disponibile. Il tempo resta sul dispositivo se salvato offline.'
           : 'La scheda è stata aggiornata. Ricarica prima di modificarla.';
-        return concurrent || response({error}, 409);
+        return response({error}, 409);
       }
       return response(result, status);
     });

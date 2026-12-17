@@ -1,8 +1,9 @@
 import {z} from 'zod';
 import {first, rows} from './gym-db';
-import type {AdminList, AdminSummary, Member, Workout, WorkoutRecipient} from './gym-types';
+import type {AdminList, AdminSummary, Member, WorkoutRecipient} from './gym-types';
 import {memberInvitationStatus} from './member-invitation-sql';
 import {addCalendarDays,MEMBER_EXPIRY_SOON_DAYS,romeDate} from './member-expiry';
+import {scheduleColumns,workoutFromScheduleRow,type WorkoutScheduleRow} from './workout-schedule-db';
 
 const pageSize = 40;
 const memberFields = 'm.id,m.name,m.email,m.role,m.status,m.created_at,m.subscription_type';
@@ -15,7 +16,8 @@ const memberRows = `SELECT ${memberFields},${memberLifecycleFields},
    FROM member_invitations i WHERE i.member_id=m.id
    ORDER BY i.created_at DESC,i.rowid DESC LIMIT 1) last_invitation_status
   FROM members m`;
-const officialRows = 'SELECT w.*,m.name member_name FROM workouts w JOIN members m ON m.id=w.member_id WHERE w.official=1';
+const officialRows = `SELECT w.*,m.name member_name,${scheduleColumns} FROM workouts w JOIN members m ON m.id=w.member_id
+  LEFT JOIN workout_schedule s ON s.workout_id=w.id WHERE w.official=1`;
 const memberOrder = ' ORDER BY m.created_at DESC,m.id DESC';
 const officialOrder = ' ORDER BY w.updated_at DESC,w.id DESC';
 
@@ -30,17 +32,17 @@ export async function readAdminDashboard(db: D1Database) {
   ]);
   return {
     members: roster.results as Member[],
-    adminWorkouts: official.results as Workout[],
+    adminWorkouts: (official.results as WorkoutScheduleRow[]).map(row=>workoutFromScheduleRow(row)),
     adminSummary: summary.results[0] as AdminSummary,
   };
 }
 
 export async function readLegacyAdminLists(db: D1Database) {
-  const [members, adminWorkouts] = await Promise.all([
+  const [members, official] = await Promise.all([
     rows<Member>(db, memberRows + memberOrder),
-    rows<Workout>(db, officialRows + ' ORDER BY w.archived,w.updated_at DESC,w.id DESC'),
+    rows<WorkoutScheduleRow>(db, officialRows + ' ORDER BY w.archived,w.updated_at DESC,w.id DESC'),
   ]);
-  return {members, adminWorkouts};
+  return {members, adminWorkouts:official.map(row=>workoutFromScheduleRow(row))};
 }
 
 const cursorPart = z.string().min(1).max(200);
@@ -138,5 +140,6 @@ export async function readAdminList(db: D1Database, params: URLSearchParams) {
     db.prepare(officialRows+scope+cursor+officialOrder+' LIMIT ?').bind(...args,...(after?[after.time,after.id]:[]),limit),
     ...(!after?[db.prepare('SELECT COUNT(*) total FROM workouts w JOIN members m ON m.id=w.member_id WHERE w.official=1'+scope).bind(...args)]:[]),
   ]);
-  return listPage(page.results as Workout[],(count?.results[0] as {total:number}|undefined)?.total,row=>row.updated_at);
+  return listPage((page.results as WorkoutScheduleRow[]).map(row=>workoutFromScheduleRow(row)),
+    (count?.results[0] as {total:number}|undefined)?.total,row=>row.updated_at);
 }

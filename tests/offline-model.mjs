@@ -7,7 +7,7 @@ const packages = await readdir('node_modules/.pnpm');
 const folder = packages.find(name => name.startsWith('esbuild@'));
 const {build} = await import(pathToFileURL(resolve('node_modules/.pnpm', folder, 'node_modules/esbuild/lib/main.js')).href);
 const compiled = await build({entryPoints: ['lib/offline-model.ts'], bundle: true, write: false, format: 'esm', platform: 'node'});
-const {acknowledge, deviceState, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
+const {acknowledge, deviceState, mutationSchema, nextOperation, personalSnapshot, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
   await import('data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].text).toString('base64'));
 
 const owner = 'athlete';
@@ -62,6 +62,120 @@ first.error = {status:409,message:'Versione cambiata'};
 const later = draft('later','Modifica successiva',4);
 later.body.items[0].id = 'device-first-0';
 const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later,log]});
+
+const scheduledSnapshot = () => structuredClone({...snapshot,
+  workouts:[{...saved,schedule:{days:[1],revision:2}},{...official,schedule:{days:[5],revision:4}}],
+  items:snapshot.items.map(row=>({...row,sets:3})),
+});
+const changeSchedule = (operationId, days, expectedRevision, workoutId = 'w') => ({
+  operationId,createdAt:'2026-01-03T08:00:00Z',
+  body:mutationSchema.parse({action:'workout-schedule',workoutId,days,expectedRevision}),
+});
+const scheduleConflict = {status:409,code:'workout_schedule_conflict',message:'Giorni cambiati altrove'};
+
+{
+  const cached = personalSnapshot(scheduledSnapshot());
+  assert.deepEqual(cached.workouts[1].schedule,{days:[5],revision:4},'offline snapshots retain trainer days for assigned sheets');
+  const firstSchedule = changeSchedule('schedule-1',[5,3],2);
+  validateOwnership(cached,firstSchedule.body);
+  assert.throws(()=>validateOwnership(cached,changeSchedule('official-schedule',[2],4,'official').body));
+  assert.throws(()=>validateOwnership(cached,changeSchedule('stale-schedule',[2],1).body));
+  const local = {ownerId:owner,snapshot:cached,queue:[firstSchedule]};
+  let state = deviceState(local);
+  assert.deepEqual(state.pendingScheduleWorkoutIds,['w']);
+  assert.deepEqual(state.data.workouts[0].schedule,{days:[3,5],revision:3});
+  const clear = changeSchedule('schedule-2',[],3);
+  validateOwnership(state.data,clear.body);
+  local.queue.push(clear);
+  assert.deepEqual(deviceState(local).data.workouts[0].schedule,{days:[],revision:4});
+  assert.throws(()=>acknowledge(local,firstSchedule,{id:'different-sheet',schedule:{days:[3,5],revision:3}}));
+  assert.throws(()=>acknowledge(local,firstSchedule,{id:'w',schedule:{days:[3,5],revision:2}}));
+  assert.equal(local.queue.length,2,'invalid receipts leave all writes queued');
+  acknowledge(local,firstSchedule,{id:'w',schedule:{days:[3,5],revision:3}});
+  assert.equal(nextOperation(local),clear);
+  acknowledge(local,clear,{id:'w',schedule:{days:[],revision:4}});
+  assert.deepEqual(local.snapshot.workouts[0].schedule,{days:[],revision:4},'clearing retains a revision');
+  local.queue.push(firstSchedule);
+  acknowledge(local,firstSchedule,{id:'w',schedule:{days:[3,5],revision:3}});
+  assert.deepEqual(local.snapshot.workouts[0].schedule,{days:[],revision:4},'a replay cannot replace the newer clear');
+  const edit = draft('old-editor-replay','Titolo nuovo',saved.version);
+  local.queue.push(edit);
+  acknowledge(local,edit,{id:'w',version:saved.version+1,itemIds:['server-item']});
+  assert.deepEqual(local.snapshot.workouts[0].schedule,{days:[],revision:4},'program-only saves leave days and revision alone');
+
+  const creation = draft('new-workout','Nuova scheda');
+  delete creation.body.id;
+  creation.body.schedule = {days:[6],expectedRevision:null};
+  local.queue.push(creation,changeSchedule('after-creation',[7],1,creation.operationId));
+  const creationState = deviceState(local);
+  assert.deepEqual(creationState.data.workouts[0].schedule,{days:[7],revision:2});
+  acknowledge(local,creation,{id:creation.operationId,version:1,itemIds:['new-item'],schedule:{days:[6],revision:1}});
+  assert.deepEqual(local.snapshot.workouts[0].schedule,{days:[6],revision:1});
+  assert.equal(nextOperation(local).operationId,'after-creation');
+
+  const archived = scheduledSnapshot();
+  archived.workouts[0].archived = 1;
+  const awaitingEdit = draft('archived-edit','Nome modificato offline',saved.version);
+  awaitingEdit.body.schedule = {days:[6],expectedRevision:2};
+  const awaiting = deviceState({ownerId:owner,snapshot:archived,queue:[awaitingEdit]});
+  assert.equal(awaiting.data.workouts.find(w=>w.id==='w').archived,1,'an offline draft cannot make an archived sheet active again');
+}
+
+{
+  const composite = draft('schedule-composite','Esercizi e giorni',saved.version);
+  composite.body.items = [{...item,id:'server-item'},{...item}];
+  composite.body.schedule = {days:[2],expectedRevision:1};
+  composite.error = scheduleConflict;
+  const pendingLog = structuredClone(log);
+  pendingLog.body.itemId = 'device-schedule-composite-1';
+  const existingLog = {...structuredClone(log),operationId:'confirmed-log'};
+  existingLog.body.itemId = 'server-item';
+  const existingNote = {operationId:'confirmed-note',createdAt:'2026-01-03',body:{action:'annotation',
+    workoutId:'w',itemId:'server-item',exerciseId:'bench',annotationRevision:null,weight:19,note:'Serie completata'}};
+  const local = {ownerId:owner,snapshot:scheduledSnapshot(),queue:[composite,pendingLog,existingLog,existingNote]};
+  assert.equal(nextOperation(local),existingLog,'the conflict permits a log on a confirmed workout item');
+  acknowledge(local,existingLog,{id:'synced-confirmed-log'});
+  assert.equal(nextOperation(local),existingNote);
+  acknowledge(local,existingNote,{id:'server-item',annotation:{member_id:owner,item_id:'server-item',weight:19,
+    note:'Serie completata',revision:'note-saved',updated_at:'2026-01-03'}});
+  assert.equal(nextOperation(local),undefined,'a log on an unsaved workout item waits for the draft');
+  const state = deviceState(local);
+  assert.deepEqual(state.conflictedScheduleWorkoutIds,['w']);
+  assert.deepEqual(state.issues[0].localDetails,['Martedì']);
+  assert.deepEqual(state.issues[0].serverDetails,['Lunedì']);
+  assert.equal(state.issues[0].canKeepCopy,false);
+  const originalOperationId = composite.operationId;
+  resolveIssue(local,originalOperationId,'server');
+  assert.notEqual(composite.operationId,originalOperationId);
+  assert.equal(composite.body.schedule,undefined,'keeping the online days retains the local program save');
+  assert.equal(composite.body.version,saved.version,'changing the choice of days cannot force stale program edits');
+  assert.equal(pendingLog.body.itemId,'device-'+composite.operationId+'-1');
+  assert.equal(nextOperation(local),composite);
+  acknowledge(local,composite,{id:'w',version:saved.version+1,itemIds:['server-item','server-new-item']});
+  assert.equal(nextOperation(local),pendingLog);
+  assert.equal(pendingLog.body.itemId,'server-new-item');
+  assert.deepEqual(local.snapshot.workouts[0].schedule,{days:[1],revision:2});
+}
+
+{
+  const earlier = changeSchedule('schedule-conflict',[2],1);
+  earlier.error = scheduleConflict;
+  const later = changeSchedule('later-schedule',[4],2);
+  const confirmedLog = {...structuredClone(log),operationId:'confirmed-log'};
+  confirmedLog.body.itemId = 'server-item';
+  const local = {ownerId:owner,snapshot:scheduledSnapshot(),queue:[earlier,later,confirmedLog]};
+  assert.equal(nextOperation(local),confirmedLog,'a later schedule cannot overtake the conflicting local change');
+  const server = structuredClone(local);
+  resolveIssue(server,earlier.operationId,'server');
+  assert.equal(server.queue[0].error.code,scheduleConflict.code,'choosing online never silently applies the following change');
+  assert.equal(nextOperation(server).operationId,confirmedLog.operationId);
+  resolveIssue(local,earlier.operationId,'local');
+  assert.equal(earlier.body.expectedRevision,2);
+  assert.equal(later.body.expectedRevision,3,'reapplying days updates the base of the next local edit');
+  assert.equal(nextOperation(local),earlier);
+  acknowledge(local,earlier,{id:'w',schedule:{days:[2],revision:3}});
+  assert.equal(nextOperation(local),later);
+}
 
 {
   const provenance = {variant_of_workout_id: official.id, variant_number: 2};

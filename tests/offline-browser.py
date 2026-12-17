@@ -3,6 +3,7 @@
 Only a freshly created, local Wrangler database and browser profile are used.
 Set CHROMIUM_EXECUTABLE for a system browser, or install Playwright's Chromium.
 """
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -30,6 +31,7 @@ from warmup_browser import check_warmup
 from single_window_browser import check_single_window
 from workout_audit_browser import check_workout_audit
 from workout_csv_browser import check_workout_csv_import
+from workout_schedule_browser import check_workout_schedule
 from workout_variants_browser import check_workout_variants
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +48,8 @@ def seed_local_db(directory, env):
     shared = ["DB", "--local", "--persist-to", str(directory / "state"), "--config", "wrangler.json"]
     run = dict(cwd=ROOT, env=env, check=True, stdin=subprocess.DEVNULL)
     subprocess.run(WRANGLER + ["d1", "migrations", "apply"] + shared, **run)
-    people = [(ATHLETE_NAME, "user"), ("Secondo atleta", "user"), ("Trainer di prova", "admin"), ("Atleta cronometro", "user")]
+    people = [(ATHLETE_NAME, "user"), ("Secondo atleta", "user"), ("Trainer di prova", "admin"),
+              ("Atleta cronometro", "user"), ("Atleta calendario", "user")]
     passwords = [secrets.token_urlsafe(24) for _ in people]
     sql = ["INSERT INTO gym(id,owner_auth_id,machine_catalog_version,created_at)"
            " VALUES ('main','fixture-owner',1,CURRENT_TIMESTAMP);",
@@ -549,7 +552,9 @@ def check_release_update(playwright, origin, directory, password, start_server, 
             expect(copy).to_contain_text("1 modifica da recuperare da una copia precedente.")
             copy.get_by_role("button", name="Sincronizza modifiche precedenti").click()
             expect(copy.get_by_role("button", name="Sincronizza modifiche precedenti")).to_have_count(0, timeout=20000)
-        assert sum(w["title"] == stored_title for w in server_data(context, origin)["workouts"]) == 1
+        recovered = [workout for workout in server_data(context, origin)["workouts"] if workout["title"] == stored_title]
+        assert len(recovered) == 1
+        assert (recovered[0].get("schedule") or {}).get("days", []) == []
 
 
 def check_device_choice(playwright, origin, passwords):
@@ -643,8 +648,9 @@ def check_device_choice(playwright, origin, passwords):
         expect(copy.get_by_role("button", name="Scarica modifiche in JSON")).to_have_count(0)
         page.goto(origin)
         enable_personal_copy(page)
-        page.clock.set_fixed_time(page.evaluate("Date.now()") + 8 * 24 * 60 * 60 * 1000)
         context.set_offline(True)
+        device_time = datetime.fromtimestamp(page.evaluate("Date.now()") / 1000, tz=timezone.utc)
+        page.clock.set_fixed_time(device_time + timedelta(days=8))
         page.goto(origin)
         expect(page.get_by_role("heading", name="Schede offline non disponibili")).to_be_visible()
 
@@ -1399,6 +1405,7 @@ def main():
     if not (ROOT / "dist/server/wrangler.json").exists():
         raise SystemExit("Esegui prima la build di produzione.")
     smoke_engines = os.environ.get("PWA_SMOKE_ENGINES", "")
+    schedule_only = os.environ.get("PWA_WORKOUT_SCHEDULE_ONLY") == "1"
     with tempfile.TemporaryDirectory(prefix="iron-pwa-e2e-") as tmp:
         directory = Path(tmp)
         previous_config = None
@@ -1457,6 +1464,10 @@ def main():
                         check_pwa_smoke(playwright, smoke_engines.split(","), origin, directory, passwords[3],
                                         start_server, stop_server, login, enable_personal_copy, server_data)
                         return
+                    if schedule_only:
+                        check_workout_schedule(playwright, origin, passwords, login, api_headers, enable_personal_copy)
+                        print("OK: pianificazione settimanale, proposta del giorno e sincronizzazione")
+                        return
                     check_activation_username(playwright, origin)
                     check_sidebar_after_login(playwright, origin, passwords)
                     browser_scenario(playwright, origin, directory, passwords, start_server, stop_server)
@@ -1500,6 +1511,8 @@ def main():
                     print("OK: riscaldamento a durata singola da catalogo, scheda, cronometro e copia offline")
                     check_annotation_offline(playwright, origin, passwords[0], enable_personal_copy, open_settings)
                     print("OK: appunti e peso offline, replay senza duplicati, conflitti e rimozione della copia")
+                    check_workout_schedule(playwright, origin, passwords, login, api_headers, enable_personal_copy)
+                    print("OK: pianificazione settimanale, proposta del giorno e sincronizzazione")
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

@@ -11,6 +11,8 @@ import {saveGymOperation} from '@/lib/gym-operation';
 import {workoutLapEntryId,workoutSeriesEntryId,workoutTimeNameLimit} from '@/lib/workout-session';
 import {warmupMinutes} from '@/lib/workout-duration';
 import {workoutVariantSourceTitle} from '@/lib/workout-variant-title';
+import {workoutScheduleChangeSchema,type WorkoutScheduleChange} from '@/lib/workout-schedule';
+import {scheduleColumns,scheduleFromColumns,weekdayMask,workoutFromScheduleRow,type WorkoutScheduleColumns,type WorkoutScheduleRow} from '@/lib/workout-schedule-db';
 import {bestExerciseEntry,entriesForMember,exerciseChartSeries,legacyAnnotationMatchesEntry,newestEntryOrder,parseHistoryFilter,readHistoryPage,recentHistorySize,summarizeHistory,variantLoadHistory} from '@/lib/gym-history';
 import {confirmMemberAccessChange} from '@/lib/password-access';
 import {readAdminDashboard,readAdminList,readLegacyAdminLists} from '@/lib/gym-admin-lists';
@@ -114,6 +116,24 @@ async function permittedWorkout(db:D1Database,m:Member,wid:string,edit=false){
  if(edit){if(w.official)admin(m);else if(w.member_id!==m.id)throw new Problem(403,'Puoi modificare soltanto le tue schede personali.');}
  else if(w.member_id!==m.id&&m.role!=='admin')throw new Problem(403,'Scheda non accessibile.');return w;
 }
+const activeScheduleActor=`actor.status='active' AND actor.app_access_blocked=0`;
+const canWriteSchedule=`${activeScheduleActor} AND ((w.official=0 AND w.member_id=actor.id) OR (w.official=1 AND actor.role='admin'))`;
+const currentScheduleRevision='(SELECT s.revision FROM workout_schedule s WHERE s.workout_id=w.id) IS ?';
+// Keep the revision even when every day is cleared so a stale edit cannot match an empty schedule again.
+const updateSchedule=`ON CONFLICT(workout_id) DO UPDATE SET
+ weekday_mask=excluded.weekday_mask,revision=excluded.revision,mutation_id=excluded.mutation_id`;
+const scheduleUnavailable=()=>reply({error:'La scheda è archiviata. Ripristinala prima di cambiare i giorni.',code:'workout_schedule_unavailable'},409);
+async function workoutScheduleConflict(db:D1Database,actorId:string,workoutId:string,expectedRevision:WorkoutScheduleChange['expectedRevision']){
+ const row=await first<WorkoutScheduleColumns&{archived:number}>(db,`SELECT w.archived,${scheduleColumns}
+  FROM workouts w LEFT JOIN workout_schedule s ON s.workout_id=w.id JOIN members actor ON actor.id=?
+  WHERE w.id=? AND ${canWriteSchedule}`,actorId,workoutId);
+ if(!row)return reply({error:'I permessi per modificare la pianificazione sono cambiati.'},403);
+ if(row.archived)return scheduleUnavailable();
+ if(row.schedule_revision!==expectedRevision){
+  return reply({error:'I giorni di allenamento sono stati modificati su un altro dispositivo.',code:'workout_schedule_conflict',
+   currentSchedule:scheduleFromColumns(row)},409);
+ }
+}
 const catalog=[['bench','Panca piana con bilanciere','Petto'],['incline','Panca inclinata con manubri','Petto'],['chest','Chest press','Petto'],['fly','Croci ai cavi','Petto'],['lat','Lat machine','Dorso'],['row','Rematore con bilanciere','Dorso'],['pulley','Pulley basso','Dorso'],['pullup','Trazioni','Dorso'],['squat','Squat con bilanciere','Gambe'],['legpress','Pressa','Gambe'],['legcurl','Leg curl','Gambe'],['legext','Leg extension','Gambe'],['rdl','Stacco rumeno','Gambe'],['deadlift','Stacco da terra','Full body'],['ohp','Military press','Spalle'],['lateral','Alzate laterali','Spalle'],['curl','Curl con manubri','Bicipiti'],['pushdown','Pushdown ai cavi','Tricipiti'],['crunch','Crunch','Core']];
 export async function GET(req:Request){try{
  const who=await requireGymIdentity(req.headers),db=database();const initialized=!!await first(db,'SELECT id FROM gym WHERE id=?','main');
@@ -154,7 +174,9 @@ export async function GET(req:Request){try{
  const entryQuery=`${entriesForMember(ownData)} ORDER BY ${newestEntryOrder}${compact?' LIMIT '+recentHistorySize:''}`;
  const [exercises,workouts,items,entries,annotations,machineSettings]=await db.batch([
   db.prepare('SELECT * FROM exercises WHERE owner_id IS NULL OR owner_id=? ORDER BY name').bind(selected),
-  db.prepare('SELECT * FROM workouts WHERE member_id=? ORDER BY archived,updated_at DESC').bind(selected),
+  db.prepare(`SELECT w.*,${scheduleColumns} FROM workouts w
+   LEFT JOIN workout_schedule s ON s.workout_id=w.id AND (?=1 OR w.official=1)
+   WHERE w.member_id=? ORDER BY w.archived,w.updated_at DESC`).bind(ownData?1:0,selected),
   db.prepare(`SELECT ${workoutItemFields} FROM workout_items i JOIN workouts w ON w.id=i.workout_id WHERE w.member_id=? ORDER BY i.position`).bind(selected),
   db.prepare(entryQuery).bind(selected),
   ...(ownData?[
@@ -166,7 +188,9 @@ export async function GET(req:Request){try{
   m.role==='admin'?compact?(params.get('admin')==='1'?readAdminDashboard(db):undefined):readLegacyAdminLists(db):undefined,
   compact&&params.get('snapshot')!=='1'?summarizeHistory(db,selected,ownData):undefined,
  ]);
- return reply({...base,...adminData,member:m,selectedMember:target,machines:(await rows<MachineRow>(db,'SELECT * FROM machines ORDER BY name')).map(machineFromRow),exercises:exercises.results,workouts:workouts.results,items:items.results,annotations:annotations?.results??[],entries:entries.results,machineSettings:((machineSettings?.results??[]) as (Omit<MachineSettings,'fields'>&{fields_json:string})[]).map(s=>({...s,fields:JSON.parse(s.fields_json)})),historySummary});
+ return reply({...base,...adminData,member:m,selectedMember:target,machines:(await rows<MachineRow>(db,'SELECT * FROM machines ORDER BY name')).map(machineFromRow),exercises:exercises.results,
+  workouts:(workouts.results as WorkoutScheduleRow[]).map(row=>workoutFromScheduleRow(row,ownData||row.official===1)),
+  items:items.results,annotations:annotations?.results??[],entries:entries.results,machineSettings:((machineSettings?.results??[]) as (Omit<MachineSettings,'fields'>&{fields_json:string})[]).map(s=>({...s,fields:JSON.parse(s.fields_json)})),historySummary});
 }catch(e){return failure(e);}}
 export async function POST(req:Request){
  let syncing=false;
@@ -214,7 +238,7 @@ export async function POST(req:Request){
   }
   return reply({ok:true,count:updated.meta.changes});
  }
- const offlineAction=action==='workout'||action==='entry'||action==='rename-time'||action==='annotation';
+ const offlineAction=action==='workout'||action==='entry'||action==='rename-time'||action==='annotation'||action==='workout-schedule';
  syncing=offlineAction&&body.operationId!==undefined&&body.interactiveSave!==true;
  if(offlineAction&&body.operationId!==undefined&&body.expectedMemberId===undefined)throw new Problem(400,'Per sincronizzare occorre identificare l’iscritto attivo.');
  if(offlineAction&&body.expectedMemberId!==undefined&&body.expectedMemberId!==m.id)return reply({error:'L’account attivo è cambiato. Riapri la sessione corretta per salvare.',code:'account_changed'},403);
@@ -422,15 +446,34 @@ export async function POST(req:Request){
   }catch(e){if(/unique constraint.*exercises|idx_exercises_identity/i.test(e instanceof Error?e.message:''))throw new Problem(409,'Esiste già un esercizio con lo stesso nome, gruppo e descrizione.');throw e;}
   return reply({ok:true,id:eid},p.id?200:201);
  }
+ if(action==='workout-schedule'){
+  if(!operationId)throw new Problem(400,'Identifica l’operazione di pianificazione.');
+  const workoutId=clean.min(1).max(200).parse(body.workoutId);
+  const p={workoutId,...workoutScheduleChangeSchema.parse({days:body.days,expectedRevision:body.expectedRevision})};
+  const workout=await permittedWorkout(db,m,workoutId,true);
+  return saveGymOperation(db,m.id,operationId,'workout-schedule',p,async commit=>{
+   if(workout.archived)return scheduleUnavailable();
+   const mutationId=id(),schedule={days:p.days,revision:(p.expectedRevision??0)+1};
+   const statement=db.prepare(`INSERT INTO workout_schedule (workout_id,weekday_mask,revision,mutation_id)
+    SELECT w.id,?,?,? FROM workouts w JOIN members actor ON actor.id=?
+    WHERE w.id=? AND w.archived=0 AND ${canWriteSchedule} AND ${currentScheduleRevision}
+    ${updateSchedule}`).bind(weekdayMask(p.days),schedule.revision,mutationId,m.id,workoutId,p.expectedRevision);
+   return commit([statement],{ok:true,id:workoutId,schedule},200,{scheduleWorkoutId:workoutId,mutationId,
+    onConflict:()=>workoutScheduleConflict(db,m.id,workoutId,p.expectedRevision)});
+  });
+ }
  if(action==='workout'){
   const p=z.object({id:clean.optional(),version:z.number().int().optional(),memberId:clean,official:z.boolean(),title:clean.min(2).max(100),description:text.default(''),
    variantOfWorkoutId:clean.min(1).max(100).optional(),useDefaultVariantTitle:z.boolean().optional(),
-   items:z.array(z.object({id:clean.optional(),sourceItemId:clean.min(1).optional(),exerciseId:clean,machineId:clean.min(1).nullable().optional(),sets:z.number().int().min(1).max(100),reps:clean.min(1).max(40),weight:weight.nullable(),notes:text.default(''),description:text.default('')})).min(1,'Aggiungi almeno un esercizio.').max(60)}).parse(body);
+   items:z.array(z.object({id:clean.optional(),sourceItemId:clean.min(1).optional(),exerciseId:clean,machineId:clean.min(1).nullable().optional(),sets:z.number().int().min(1).max(100),reps:clean.min(1).max(40),weight:weight.nullable(),notes:text.default(''),description:text.default('')})).min(1,'Aggiungi almeno un esercizio.').max(60),
+   schedule:workoutScheduleChangeSchema.optional(),
+  }).parse(body);
   if(p.official)admin(m);if(!p.official&&p.memberId!==m.id)throw new Problem(403,'Le schede personali possono essere create solo per te.');
   if(p.variantOfWorkoutId&&(p.id||p.official||p.version!==undefined||!operationId)){
    throw new Problem(400,'Una variante deve essere una nuova scheda personale con un identificativo di operazione.');
   }
   if(p.useDefaultVariantTitle&&!p.variantOfWorkoutId)throw new Problem(400,'Seleziona la scheda ufficiale di origine.');
+  if(!p.id&&p.schedule?.expectedRevision!=null)throw new Problem(400,'Una nuova scheda può indicare i giorni senza una revisione precedente.');
   return await saveGymOperation(db,m.id,operationId,'workout',p,async commit=>{
    const recipient=await first<{status:string}>(db,'SELECT status FROM members WHERE id=?',p.memberId);
    if(!recipient)throw new Problem(404,'Iscritto non trovato.');
@@ -439,7 +482,7 @@ export async function POST(req:Request){
     ? await first<{title:string;version:number}>(db,'SELECT title,version FROM workouts WHERE id=? AND member_id=? AND official=1 AND archived=0',p.variantOfWorkoutId,m.id)
     : null;
    if(p.variantOfWorkoutId&&!variantSource)throw new Problem(404,'Scheda ufficiale attiva non disponibile.');
-   let version=1;if(p.id){const w=await permittedWorkout(db,m,p.id,true);if(w.member_id!==p.memberId||Boolean(w.official)!==p.official)throw new Problem(400,'Non è possibile cambiare proprietario o tipo di una scheda.');if(w.archived)throw new Problem(400,'Ripristina la scheda prima di modificarla.');if(p.version!==w.version)throw new Problem(409,'La scheda è stata aggiornata. Ricarica prima di modificarla.');version=w.version+1;}
+   let version=1;if(p.id){const w=await permittedWorkout(db,m,p.id,true);if(w.member_id!==p.memberId||Boolean(w.official)!==p.official)throw new Problem(400,'Non è possibile cambiare proprietario o tipo di una scheda.');if(w.archived){if(p.schedule)return scheduleUnavailable();throw new Problem(400,'Ripristina la scheda prima di modificarla.');}if(p.version!==w.version)throw new Problem(409,'La scheda è stata aggiornata. Ricarica prima di modificarla.');version=w.version+1;}
    const allowed=await rows<Exercise>(db,'SELECT * FROM exercises WHERE owner_id IS NULL OR owner_id=?',p.memberId);
    const exerciseMap=new Map(allowed.map(e=>[e.id,e]));
    const wid=p.id||operationId||id(),date=now(),mutationId=id();
@@ -483,8 +526,12 @@ export async function POST(req:Request){
       OR (row.value->>'$.machineId' IS NOT NULL AND m.id IS NULL)
    )`;
    const statements:D1PreparedStatement[]=[];
-   if(p.id)statements.push(db.prepare(`UPDATE workouts SET title=?,description=?,version=?,updated_at=?,mutation_id=?
-    WHERE id=? AND version=? AND ${catalogCurrent}`).bind(p.title,p.description,version,date,mutationId,wid,p.version!,catalogRows));
+   // The workout's mutation ID gates both the exercise updates and the schedule write.
+   const editorScheduleGuard=p.schedule?` AND w.archived=0 AND ${currentScheduleRevision}
+    AND EXISTS (SELECT 1 FROM members actor WHERE actor.id=? AND ${canWriteSchedule})`:'';
+   if(p.id)statements.push(db.prepare(`UPDATE workouts AS w SET title=?,description=?,version=?,updated_at=?,mutation_id=?
+    WHERE w.id=? AND w.version=? AND ${catalogCurrent}${editorScheduleGuard}`).bind(
+    p.title,p.description,version,date,mutationId,wid,p.version!,catalogRows,...(p.schedule?[p.schedule.expectedRevision,m.id]:[])));
    else if(variantSource)statements.push(db.prepare(`
     INSERT INTO workouts (id,member_id,creator_id,title,description,official,archived,version,created_at,updated_at,mutation_id,variant_of_workout_id,variant_number)
     SELECT ?,source.member_id,?,
@@ -497,18 +544,29 @@ export async function POST(req:Request){
     ON CONFLICT(id) DO NOTHING
    `).bind(wid,m.id,p.useDefaultVariantTitle?1:0,workoutVariantSourceTitle(variantSource.title),p.title,p.description,date,date,mutationId,
     p.variantOfWorkoutId,p.variantOfWorkoutId,m.id,variantSource.version,catalogRows));
-   else statements.push(db.prepare(`
+   else {
+    const creationActorGuard=p.schedule?` AND EXISTS (SELECT 1 FROM members actor WHERE actor.id=? AND ${activeScheduleActor}
+     AND (?=0 OR actor.role='admin'))`:'';
+    statements.push(db.prepare(`
     INSERT INTO workouts (id,member_id,creator_id,title,description,official,archived,version,created_at,updated_at,mutation_id)
     SELECT ?,recipient.id,?,?,?,?,0,1,?,?,? FROM members recipient
-    WHERE recipient.id=? AND (recipient.status='active' OR ?=0) AND ${catalogCurrent} ON CONFLICT(id) DO NOTHING
-   `).bind(wid,m.id,p.title,p.description,p.official?1:0,date,date,mutationId,p.memberId,p.official?1:0,catalogRows));
+    WHERE recipient.id=? AND (recipient.status='active' OR ?=0) AND ${catalogCurrent}${creationActorGuard} ON CONFLICT(id) DO NOTHING
+   `).bind(wid,m.id,p.title,p.description,p.official?1:0,date,date,mutationId,p.memberId,p.official?1:0,catalogRows,
+     ...(p.schedule?[m.id,p.official?1:0]:[])));
+   }
+   const scheduleChange=p.schedule;
+   const schedule=scheduleChange?{days:scheduleChange.days,revision:(scheduleChange.expectedRevision??0)+1}:undefined;
+   if(schedule)statements.push(db.prepare(`INSERT INTO workout_schedule (workout_id,weekday_mask,revision,mutation_id)
+    SELECT id,?,?,? FROM workouts WHERE id=? AND mutation_id=? ${updateSchedule}
+   `).bind(weekdayMask(schedule.days),schedule.revision,mutationId,wid,mutationId));
    for(const o of old)if(!p.items.some(i=>i.id===o.id))statements.push(db.prepare('DELETE FROM workout_items WHERE id=? AND EXISTS (SELECT id FROM workouts WHERE id=? AND version=? AND updated_at=? AND mutation_id=?)').bind(o.id,wid,version,date,mutationId));
    const itemIds=itemsWithMachines.map(i=>i.id||id());
    itemsWithMachines.forEach((i,index)=>{
     if(i.id&&oldMap.get(i.id)!==i.exerciseId)statements.push(db.prepare('DELETE FROM annotations WHERE item_id=? AND EXISTS (SELECT id FROM workouts WHERE id=? AND version=? AND updated_at=? AND mutation_id=?)').bind(i.id,wid,version,date,mutationId));
     statements.push(db.prepare('INSERT INTO workout_items (id,workout_id,exercise_id,position,sets,reps,target_weight,notes,description,machine_id,machine_name) SELECT ?,?,?,?,?,?,?,?,?,?,? WHERE EXISTS (SELECT id FROM workouts WHERE id=? AND version=? AND updated_at=? AND mutation_id=?) ON CONFLICT(id) DO UPDATE SET exercise_id=excluded.exercise_id,position=excluded.position,sets=excluded.sets,reps=excluded.reps,target_weight=excluded.target_weight,notes=excluded.notes,description=excluded.description,machine_id=excluded.machine_id,machine_name=excluded.machine_name').bind(itemIds[index],wid,i.exerciseId,index,i.sets,i.reps,i.weight,i.notes,i.description,i.machineId,i.machineName,wid,version,date,mutationId));
    });
-   return commit(statements,{ok:true,id:wid,version,itemIds},p.id?200:201,{workoutId:wid,mutationId});
+   return commit(statements,{ok:true,id:wid,version,itemIds,...(schedule?{schedule}:{})},p.id?200:201,{workoutId:wid,mutationId,
+    onConflict:p.id&&scheduleChange ? ()=>workoutScheduleConflict(db,m.id,wid,scheduleChange.expectedRevision) : undefined});
   });
  }
  if(action==='archive'){

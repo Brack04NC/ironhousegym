@@ -2,7 +2,8 @@ import { z } from 'zod';
 import {isWorkoutSeriesRegistration} from './gym-types';
 import type { GymData } from './gym-types';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutSeriesMutation, type WorkoutSession} from './workout-session';
-import { acknowledge, deviceState, itemIds, matchesAnnotationReceipt, mutationSchema, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
+import { acknowledge, deviceState, itemIds, matchesAnnotationReceipt, mutationSchema, nextOperation, personalSnapshot, resolveIssue, validateOwnership, workoutId } from './offline-model';
+import {workoutScheduleSchema} from './workout-schedule';
 import type { Account, ConflictChoice, Operation, OfflineState } from './offline-model';
 export type { OfflineState } from './offline-model';
 
@@ -327,7 +328,10 @@ export async function saveOfflineSnapshot(data: GymData, verifiedAt?: number): P
       return {copyEnabled: false, state: saved ? deviceState({...saved, snapshot}) : null, pendingRecovery: saved?.queue.length ?? 0};
     }
     const saved = await request<StoredAccount | undefined>(store.get(accountKey(owner)));
-    const account: Account = { ownerId: owner, snapshot, queue: saved?.queue ?? [], itemAliases: saved?.itemAliases, savedAt: new Date().toISOString() };
+    const account: Account = {
+      ownerId: owner, snapshot, queue: saved?.queue ?? [], itemAliases: saved?.itemAliases,
+      savedAt: new Date(verifiedAt ?? Date.now()).toISOString(),
+    };
     store.put(account, accountKey(owner));
     store.put(owner, activeKey);
     store.delete(recoveryOwnerKey);
@@ -406,7 +410,7 @@ export function queueOffline(owner: string, input: Record<string, unknown>, oper
     validateOwnership(deviceState(account).data, op.body);
     account.queue.push(op);
     if (op.body.action === 'rename-time') return {id: workoutLapEntryId(owner, op.body.lapId), state: deviceState(account)};
-    return { id: op.body.action === 'workout' ? workoutId(op)! : seriesId ?? op.operationId, state: deviceState(account) };
+    return { id: op.body.action === 'workout' || op.body.action === 'workout-schedule' ? workoutId(op)! : seriesId ?? op.operationId, state: deviceState(account) };
   }, undefined, true);
 }
 
@@ -431,36 +435,18 @@ async function serverSnapshot(owner: string) {
   return snapshot;
 }
 
-function nextOperation(account: StoredAccount): Operation | undefined {
-  // Keep dependent operations behind their rejected workout. Unrelated
-  // workouts and standalone logs can still advance.
-  const blocked = new Set<string>();
-  const blockedNotes = new Set<string>();
-  const pendingLaps = new Set(account.queue.filter(op => op.body.action === 'entry' && op.body.kind === 'timed_set')
-    .map(op => op.operationId));
-  for (const op of account.queue) {
-    const id = workoutId(op);
-    if (op.error && op.body.action === 'workout' && id) blocked.add(id);
-    if (op.body.action === 'annotation') {
-      if (op.error) blockedNotes.add(op.body.itemId);
-      if (blockedNotes.has(op.body.itemId)) continue;
-    }
-    if (op.body.action === 'rename-time' && pendingLaps.has(op.body.lapId)) continue;
-    if (!op.error && (!id || !blocked.has(id))) return op;
-  }
-}
-
 async function drain(owner: string): Promise<OfflineState | null> {
+  const verifiedAt = new Date().toISOString();
   let snapshot = await serverSnapshot(owner);
   let result: OfflineState | null = null;
   await update(owner, account => {
     account.snapshot = snapshot;
-    account.savedAt = new Date().toISOString();
+    account.savedAt = verifiedAt;
   }, snapshot);
   for (;;) {
     const op = await transaction('readonly', async store => {
       const account = await current(store, owner);
-      return account ? nextOperation(account) : undefined;
+      return account ? nextOperation({...account, snapshot: account.snapshot ?? snapshot}) : undefined;
     });
     if (!op) return transaction('readonly', async store => {
       const account = await current(store, owner);
@@ -491,13 +477,14 @@ async function drain(owner: string): Promise<OfflineState | null> {
         if (latest) account.snapshot = latest;
         snapshot = account.snapshot;
         const pending = account.queue.find(o => o.operationId === op.operationId);
-        if (pending) pending.error = { message: failure.data?.error || 'Il server ha rifiutato la modifica.', status: response.status };
+        if (pending) pending.error = { message: failure.data?.error || 'Il server ha rifiutato la modifica.', status: response.status, code: failure.data?.code };
       }, snapshot);
       continue;
     }
     const ids = itemIds(op);
     const receipt = z.object({
       ok: z.literal(true), id: z.string(), version: z.number().int().positive().optional(), itemIds: z.array(z.string()).optional(),
+      schedule: workoutScheduleSchema.optional(),
       annotation: z.object({
         member_id: z.string(), item_id: z.string(), note: z.string(), weight: z.number().nullable(), updated_at: z.string(),
         revision: z.string().nullable().optional(), source_entry_id: z.string().nullable().optional(), weight_updated_at: z.string().nullable().optional(),

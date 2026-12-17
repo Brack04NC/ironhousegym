@@ -868,6 +868,89 @@ try{
  }
  assert.deepEqual(await expiryPreview(adminStepUp),{count:0});
  db.prepare("DELETE FROM members WHERE id LIKE 'expiry-%'").run();
+
+ // Schedule permissions, versioning and receipts are independent from athlete progress and workout edits.
+ const personalScheduleFixture={...official,official:false,title:'Dorso del lunedì'};
+ const legacyOperation=crypto.randomUUID();
+ const legacyWrite={...personalScheduleFixture,operationId:legacyOperation,expectedMemberId:al.member.id};
+ const personalScheduled=await request(alice,legacyWrite,201);
+ const legacyHash=Buffer.from(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(JSON.stringify(['workout',{
+  memberId:al.member.id,official:false,title:personalScheduleFixture.title,description:personalScheduleFixture.description,items:personalScheduleFixture.items,
+ }])))).toString('hex');
+ assert.equal(db.prepare('SELECT payload_hash FROM gym_operations WHERE member_id=? AND operation_id=?').get(al.member.id,legacyOperation).payload_hash,legacyHash);
+ assert.deepEqual(await request(alice,legacyWrite,201),personalScheduled);
+ const getScheduledWorkout=async(user,workoutId,target='')=>(await request(user,null,200,target)).workouts.find(workout=>workout.id===workoutId);
+ const originalPersonal=await getScheduledWorkout(alice,personalScheduled.id);
+ assert.deepEqual(originalPersonal.schedule,{days:[],revision:null});
+ const scheduleWrite={action:'workout-schedule',workoutId:personalScheduled.id,days:[5,1],expectedRevision:null,
+  operationId:crypto.randomUUID(),expectedMemberId:al.member.id};
+ await request(null,scheduleWrite,401);
+ await request(alice,{...scheduleWrite,expectedMemberId:undefined},400);
+ await request(alice,{...scheduleWrite,days:[0]},400);
+ await request(alice,{...scheduleWrite,days:[1,1]},400);
+ await request(admin,{...scheduleWrite,expectedMemberId:a.member.id},403);
+ const personalSave=await request(alice,scheduleWrite);
+ assert.deepEqual(personalSave,{ok:true,id:personalScheduled.id,schedule:{days:[1,5],revision:1}});
+ assert.deepEqual(await request(alice,{...scheduleWrite,days:[1,5]}),personalSave);
+ const savedPersonal=await getScheduledWorkout(alice,personalScheduled.id);
+ assert.deepEqual(savedPersonal,{...originalPersonal,schedule:personalSave.schedule});
+ assert.equal((await getScheduledWorkout(admin,personalScheduled.id,al.member.id)).schedule,undefined);
+ assert.deepEqual((await request(alice,{...scheduleWrite,days:[3],operationId:crypto.randomUUID()},409)).currentSchedule,personalSave.schedule);
+
+ const combinedEdit={...personalScheduleFixture,id:personalScheduled.id,version:originalPersonal.version,title:'Dorso aggiornato',
+  items:[{...personalScheduleFixture.items[0],id:personalScheduled.itemIds[0],sets:4}],
+  expectedMemberId:al.member.id,operationId:crypto.randomUUID(),schedule:{days:[7],expectedRevision:null}};
+ const staleEditor=await request(alice,combinedEdit,409);
+ assert.equal(staleEditor.code,'workout_schedule_conflict');
+ assert.deepEqual(staleEditor.currentSchedule,personalSave.schedule);
+ assert.deepEqual(await getScheduledWorkout(alice,personalScheduled.id),savedPersonal);
+ assert.equal(db.prepare('SELECT sets FROM workout_items WHERE id=?').get(personalScheduled.itemIds[0]).sets,3);
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM gym_operations WHERE operation_id=?').get(combinedEdit.operationId).n,0);
+ const editorRequest={...combinedEdit,schedule:{days:[7],expectedRevision:1}};
+ const editedSchedule=await request(alice,editorRequest);
+ assert.deepEqual(editedSchedule.schedule,{days:[7],revision:2});
+ assert.deepEqual(await request(alice,editorRequest),editedSchedule);
+ assert.equal((await getScheduledWorkout(alice,personalScheduled.id)).title,combinedEdit.title);
+ assert.equal(db.prepare('SELECT sets FROM workout_items WHERE id=?').get(personalScheduled.itemIds[0]).sets,4);
+ const cleared=await request(alice,{...scheduleWrite,days:[],expectedRevision:2,operationId:crypto.randomUUID()});
+ assert.deepEqual(cleared.schedule,{days:[],revision:3});
+ assert.deepEqual(await request(alice,scheduleWrite),personalSave,'the original receipt survives newer writes');
+ assert.deepEqual((await getScheduledWorkout(alice,personalScheduled.id)).schedule,cleared.schedule);
+
+ const officialScheduled=await request(admin,{...official,title:'Gambe del venerdì',schedule:{days:[5],expectedRevision:null}},201);
+ assert.deepEqual(officialScheduled.schedule,{days:[5],revision:1});
+ assert.deepEqual((await getScheduledWorkout(alice,officialScheduled.id)).schedule,officialScheduled.schedule);
+ const officialListResponse=await api.GET(new Request('https://gym.test/api/gym?adminList=official&query=gambe+del+venerd%C3%AC',
+  {headers:{'oai-authenticated-user-id':admin.id,'oai-authenticated-user-email':admin.email}}));
+ const officialList=await officialListResponse.json();
+ assert.equal(officialListResponse.status,200);
+ assert.deepEqual(officialList.items[0].schedule,officialScheduled.schedule);
+ const officialScheduleWrite={...scheduleWrite,workoutId:officialScheduled.id,days:[6],expectedRevision:1,operationId:crypto.randomUUID()};
+ await request(alice,officialScheduleWrite,403);
+ const adminScheduleWrite={...officialScheduleWrite,expectedMemberId:a.member.id};
+ const adminScheduleSave=await request(admin,adminScheduleWrite);
+ assert.deepEqual(adminScheduleSave.schedule,{days:[6],revision:2});
+ const guardedSchedule={...adminScheduleWrite,days:[2],expectedRevision:2,operationId:crypto.randomUUID()};
+ binding.batch=async statements=>{
+  if(statements[0]?.sql.includes('INSERT INTO workout_schedule'))db.prepare("UPDATE members SET role='user' WHERE id=?").run(a.member.id);
+  return originalBatch(statements);
+ };
+ try{
+  await request(admin,guardedSchedule,403);
+ }finally{
+  binding.batch=originalBatch;
+  db.prepare("UPDATE members SET role='admin' WHERE id=?").run(a.member.id);
+ }
+ assert.deepEqual((await getScheduledWorkout(alice,officialScheduled.id)).schedule,adminScheduleSave.schedule);
+ assert.equal(db.prepare('SELECT COUNT(*) AS n FROM gym_operations WHERE operation_id=?').get(guardedSchedule.operationId).n,0);
+ const scheduleVariant=await request(alice,{...personalScheduleFixture,title:'Variante pianificabile',variantOfWorkoutId:officialScheduled.id,
+  operationId:crypto.randomUUID(),expectedMemberId:al.member.id},201);
+ assert.deepEqual((await getScheduledWorkout(alice,scheduleVariant.id)).schedule,{days:[],revision:null});
+ await request(admin,{action:'archive',id:officialScheduled.id,archived:true});
+ assert.equal((await request(admin,{...adminScheduleWrite,expectedRevision:2,operationId:crypto.randomUUID()},409)).code,'workout_schedule_unavailable');
+ await request(admin,{action:'archive',id:officialScheduled.id,archived:false});
+ assert.deepEqual((await getScheduledWorkout(alice,officialScheduled.id)).schedule,adminScheduleSave.schedule);
+
  const demote=(headers,id,name,email)=>api.POST(new Request('https://gym.test/api/gym',{method:'POST',
   headers:{...headers,'Content-Type':'application/json'},body:JSON.stringify({action:'member',id,name,email,role:'user',status:'active'})}));
  let commits=0,release;
@@ -893,5 +976,5 @@ try{
   {previous_role:'admin',new_role:'user'});
  await request(admin,{action:'member',id:a.member.id,name:'Admin',email:admin.email,role:'user',status:'active'},400);
  await request(admin,{action:'exercise',name:'Origine esterna',muscle:'Core'},403,'',{Origin:'https://attacker.test'});
- console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi e scadenze di abbonamento','scadenze certificati','filtri iscritti','badge univoci','blocco manuale WebApp','blocco cumulativo per scadenze','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti e correggibili','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente']}));
+ console.log(JSON.stringify({passed:checks,verified:['isolamento account','ruoli lato server','tipi e scadenze di abbonamento','scadenze certificati','filtri iscritti','badge univoci','blocco manuale WebApp','blocco cumulativo per scadenze','assegnazione e modifica schede','conflitti aggiornamenti','note separate dal trainer','progressioni persistenti e correggibili','archiviazione','record ricalcolati','esercizi personali','accessi sospesi','validazione dati','origini richieste','sincronizzazione e replay idempotente','varianti personali con numerazione concorrente','pianificazione settimanale con permessi, revisione e ricevute']}));
 }finally{db.close();await rm(compiled,{force:true});}

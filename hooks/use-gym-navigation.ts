@@ -4,7 +4,7 @@ import type {GymData} from '@/lib/gym-types';
 import {saveNotesBeforeNavigation,unsavedNoteCards} from '@/lib/personal-notes-autosave';
 
 type Route = {view:string;mode:string;memberId:string;detailId:string};
-type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean};
+type Visit = {account:string;position:number;route:Route;fromWorkout?:boolean;fromToday?:boolean};
 type ViewPosition = {scrollY:number;focusId?:string};
 const home:Route = {view:'home',mode:'user',memberId:'',detailId:''};
 const adminViews = ['members','machines','official','notifications'];
@@ -47,7 +47,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   nextPosition.current=undefined;
   window.scrollTo({top:position.scrollY,behavior:'instant'});
   const origin=position.focusId?document.getElementById(position.focusId):null;
-  const focus=origin??(position.scrollY===0?heading.current:null);
+  const focus=origin??(position.focusId?.startsWith('today-launch-')||position.scrollY===0?heading.current:null);
   focus?.focus({preventScroll:true});
  },[route]);
 
@@ -71,7 +71,9 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
    snapshot=latest.current;
    if(snapshot?.member?.id!==next.account)return false;
   }
-  const priorPosition={scrollY:window.scrollY,focusId:document.activeElement?.id||undefined};
+  const focusId=operation==='push'&&next.fromToday&&old?.route.view==='home'
+   ? 'today-launch-'+target.detailId : document.activeElement?.id||undefined;
+  const priorPosition={scrollY:window.scrollY,focusId};
 
   const serial=++revision.current;
   if(fetching.current || snapshot.selectedMember?.id!==(target.memberId || next.account)){
@@ -145,7 +147,7 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   };
  },[account,visit]);
 
- const navigate=useCallback((patch:Partial<Route>,replace=false)=>{
+ const navigate=useCallback((patch:Partial<Route>,replace=false,trainingOrigin?:'today')=>{
   const old=current.current;
   if(!old)return Promise.resolve(false);
   const target={...old.route,detailId:'',...patch};
@@ -153,12 +155,14 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
   const fromWorkout=target.view==='training' && (sameRoute(old.route,target)
    ? old.fromWorkout
    : old.route.view==='workout' && old.route.detailId===target.detailId);
-  return visit({account:old.account,position:old.position+(replace?0:1),route:target,fromWorkout},replace?'replace':'push');
+  const fromToday=target.view==='training' && (sameRoute(old.route,target)
+   ? old.fromToday : trainingOrigin==='today'&&old.route.view==='home');
+  return visit({account:old.account,position:old.position+(replace?0:1),route:target,fromWorkout,fromToday},replace?'replace':'push');
  },[visit]);
  const closeTraining=useCallback(()=>{
   const entry=current.current;
   if(entry?.route.view!=='training')return;
-  if(entry.fromWorkout)window.history.back();
+  if(entry.fromWorkout||entry.fromToday)window.history.back();
   else void navigate({view:'workout',detailId:entry.route.detailId},true);
  },[navigate]);
  return {route,navigate,closeTraining,heading};

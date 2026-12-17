@@ -4,6 +4,7 @@ import {compareEntriesNewest} from './gym-progress';
 import {isWarmupRegistration,isWorkoutSeriesRegistration,WARMUP_EXERCISE_ID} from './gym-types';
 import type { Annotation, Entry, GymData, Workout, WorkoutItem } from './gym-types';
 import {warmupMinutes} from './workout-duration';
+import {workoutScheduleChangeSchema, workoutWeekdayLabels, type WorkoutSchedule, type WorkoutScheduleChange} from './workout-schedule';
 
 const title = z.string().trim().min(2).max(100);
 const description = z.string().trim().max(3000).default('');
@@ -17,6 +18,10 @@ const workout = z.object({
   action: z.literal('workout'), id: z.string().optional(), memberId: z.string().min(1), official: z.literal(false),
   title, description, version: z.number().int().min(1).optional(), items: z.array(item).min(1).max(60),
   variantOfWorkoutId: z.never().optional(), useDefaultVariantTitle: z.never().optional(),
+  schedule: workoutScheduleChangeSchema.optional(),
+});
+const workoutSchedule = workoutScheduleChangeSchema.extend({
+  action: z.literal('workout-schedule'), workoutId: z.string().min(1),
 });
 const entry = z.object({
   action: z.literal('entry'), kind: z.enum(['weight','cardio','stretch','contraction','timed_set']),
@@ -37,16 +42,17 @@ const annotation = z.object({
   action: z.literal('annotation'), workoutId: z.string().min(1), itemId: z.string().min(1), exerciseId: z.string().min(1),
   weight: weight.nullable(), note: description, annotationRevision: z.string().min(1).max(100).nullable(),
 });
-export const mutationSchema = z.discriminatedUnion('action', [workout, entry, renameTime, annotation]);
+export const mutationSchema = z.discriminatedUnion('action', [workout, workoutSchedule, entry, renameTime, annotation]);
 export type Mutation = z.infer<typeof mutationSchema>;
 export type Operation = {
   operationId: string; createdAt: string; body: Mutation;
-  error?: { message: string; status: number };
+  error?: { message: string; status: number; code?: string };
 };
 export type ItemAliases = Record<string, {workoutId: string; itemId: string}>;
 export type Account = { ownerId: string; savedAt?: string; snapshot: GymData; queue: Operation[]; itemAliases?: ItemAliases };
 
 export const OFFLINE_HISTORY_LIMIT = 100;
+const scheduleConflictCode = 'workout_schedule_conflict';
 // Ten full 60-row sheets. An older unresolved selection needs explicit reselection.
 const ITEM_ALIAS_LIMIT = 600;
 
@@ -63,9 +69,9 @@ export function personalSnapshot(data: GymData): GymData | null {
   };
   const workouts = data.workouts.filter(w => w.member_id === self.id && (!w.official || !w.archived)).map(
     ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
-      variant_of_workout_id, variant_number }) =>
+      variant_of_workout_id, variant_number, schedule }) =>
       ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
-        variant_of_workout_id, variant_number }),
+        variant_of_workout_id, variant_number, schedule }),
   );
   const ids = new Set(workouts.map(w => w.id));
   const items = data.items.filter(i => ids.has(i.workout_id));
@@ -101,6 +107,54 @@ function activeAnnotationItem(data: GymData, body: z.infer<typeof annotation>) {
     data.items.some(i => i.id === body.itemId && i.workout_id === body.workoutId && i.exercise_id === body.exerciseId);
 }
 
+function scheduleChange(body: Mutation): WorkoutScheduleChange | undefined {
+  if (body.action === 'workout-schedule') return body;
+  if (body.action === 'workout') return body.schedule;
+}
+
+function isScheduleConflict(op: Operation) {
+  return op.error?.status === 409 && op.error.code === scheduleConflictCode && !!scheduleChange(op.body);
+}
+
+function activePersonalWorkout(data: GymData, id: string | null) {
+  return data.workouts.find(w => w.id === id && w.member_id === data.member?.id && !w.archived && !w.official);
+}
+
+function projectedSchedule(change: WorkoutScheduleChange): WorkoutSchedule {
+  return {days: change.days, revision: (change.expectedRevision ?? 0) + 1};
+}
+
+function setSchedule(data: GymData, id: string, schedule: WorkoutSchedule, confirmed = false) {
+  const workout = activePersonalWorkout(data, id);
+  if (workout && (!confirmed || (workout.schedule?.revision ?? 0) < (schedule.revision ?? 0))) {
+    workout.schedule = schedule;
+  }
+}
+
+function remapScheduleRevision(queue: Operation[], id: string, previous: number | null, next: number | null) {
+  for (const op of queue) {
+    if (workoutId(op) !== id) continue;
+    const change = scheduleChange(op.body);
+    if (!change || change.expectedRevision !== previous) continue;
+    change.expectedRevision = next;
+    previous = (previous ?? 0) + 1;
+    next = (next ?? 0) + 1;
+  }
+}
+
+function flagLaterSchedule(queue: Operation[], id: string) {
+  const later = queue.find(op => workoutId(op) === id && scheduleChange(op.body));
+  if (later && !later.error) {
+    later.error = {status: 409, code: scheduleConflictCode, message: 'Controlla questa modifica ai giorni di allenamento.'};
+  }
+}
+
+function scheduleDetails(days: WorkoutSchedule['days'] = []) {
+  return [days.length ? days.map(day => workoutWeekdayLabels[day]).join(', ') : 'Nessun giorno pianificato'];
+}
+
+type OfflineReceipt = {id:string; itemIds?:string[]; version?:number; annotation?:Annotation; schedule?:WorkoutSchedule};
+
 function remapAnnotationRevision(queue: Operation[], itemId: string, previous: string, next: string) {
   for (const {body} of queue) {
     if ((body.action === 'annotation' || body.action === 'entry') && body.itemId === itemId && body.annotationRevision === previous) {
@@ -113,8 +167,12 @@ function noteDetails(value?: Pick<Annotation,'weight'|'note'>) {
   return [value?.note || 'Nessuna nota', value?.weight == null ? 'Peso di riferimento non indicato' : value.weight.toLocaleString('it-IT') + ' kg'];
 }
 
-export function applyOperation(data: GymData, op: Operation, receipt?: {id:string; itemIds?:string[]; version?:number}) {
+export function applyOperation(data: GymData, op: Operation, receipt?: OfflineReceipt) {
   const body = op.body;
+  if (body.action === 'workout-schedule') {
+    setSchedule(data, body.workoutId, receipt?.schedule ?? projectedSchedule(body), !!receipt);
+    return;
+  }
   if (body.action === 'annotation') {
     if (!activeAnnotationItem(data, body)) return;
     const previous = data.annotations.find(a => a.item_id === body.itemId);
@@ -162,11 +220,13 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
   }
   const id = receipt?.id ?? workoutId(op)!;
   const previous = data.workouts.find(w => w.id === id);
+  if (!receipt && body.id && previous?.archived) return;
   const w: Workout = {
     id, member_id: body.memberId, creator_id: body.memberId, title: body.title, description: body.description,
     official: 0, archived: 0, version: receipt?.version ?? (body.version ?? 0) + 1,
     created_at: previous?.created_at || op.createdAt, updated_at: op.createdAt,
     variant_of_workout_id: previous?.variant_of_workout_id, variant_number: previous?.variant_number,
+    schedule: !receipt && body.schedule ? projectedSchedule(body.schedule) : previous?.schedule,
   };
   data.workouts = [w, ...data.workouts.filter(other => other.id !== id)];
   const ids = receipt?.itemIds ?? itemIds(op);
@@ -180,6 +240,7 @@ export function applyOperation(data: GymData, op: Operation, receipt?: {id:strin
     i.workout_id === id && updatedExercises.get(i.id) !== i.exercise_id).map(i => i.id));
   data.annotations = data.annotations.filter(a => !removedItems.has(a.item_id));
   data.items = [...data.items.filter(i => i.workout_id !== id), ...items];
+  if (receipt?.schedule) setSchedule(data, id, receipt.schedule, true);
 }
 
 function workoutDetails(data: GymData, description: string, items: Pick<WorkoutItem, 'exercise_id' | 'sets' | 'reps' | 'target_weight' | 'machine_id' | 'description' | 'notes'>[]) {
@@ -204,28 +265,33 @@ export function deviceState(account: Account) {
   const issues = account.queue.filter(op => !!op.error).map(op => {
     const current = account.snapshot.workouts.find(w => w.id === workoutId(op));
     const note = op.body.action === 'annotation' ? op.body : undefined;
+    const schedule = isScheduleConflict(op) || op.body.action === 'workout-schedule' ? scheduleChange(op.body) : undefined;
     const exercise = op.body.action === 'entry' || op.body.action === 'annotation' ? op.body.exerciseId : null;
     const remoteNote = note && account.snapshot.annotations.find(a => a.item_id === note.itemId);
     return {
-      operationId: op.operationId, message: op.error!.message, isAnnotation: !!note,
+      operationId: op.operationId, message: op.error!.message, isAnnotation: !!note, isSchedule: !!schedule,
       localTitle: op.body.action === 'workout' ? op.body.title : op.body.action === 'rename-time' ? op.body.name :
-        data.exercises.find(e => e.id === exercise)?.name || 'Registrazione',
+        schedule ? current?.title ?? data.workouts.find(w => w.id === workoutId(op))?.title ?? 'Giorni di allenamento' :
+          data.exercises.find(e => e.id === exercise)?.name || 'Registrazione',
       serverTitle: current?.title,
-      localDetails: note ? noteDetails(note) : op.body.action === 'workout' ? workoutDetails(data, op.body.description, op.body.items.map(i => ({
+      localDetails: schedule ? scheduleDetails(schedule.days) : note ? noteDetails(note) : op.body.action === 'workout' ? workoutDetails(data, op.body.description, op.body.items.map(i => ({
         exercise_id: i.exerciseId, machine_id: i.machineId, sets: i.sets, reps: i.reps, target_weight: i.weight,
         description: i.description, notes: i.notes,
       }))) : [],
-      serverDetails: note ? noteDetails(remoteNote) : current ? workoutDetails(account.snapshot, current.description, account.snapshot.items
+      serverDetails: schedule ? scheduleDetails(current?.schedule?.days) : note ? noteDetails(remoteNote) : current ? workoutDetails(account.snapshot, current.description, account.snapshot.items
         .filter(i => i.workout_id === current.id).sort((a, b) => a.position - b.position)) : [],
       canDetach: op.body.action === 'entry' && op.body.kind !== 'timed_set' && !!op.body.workoutId && data.exercises.some(e => e.id === exercise),
-      canKeepCopy: op.body.action === 'workout' && op.error!.status === 409,
-      canReapply: op.error!.status === 409 && (note ? activeAnnotationItem(account.snapshot, note) :
+      canKeepCopy: !schedule && op.body.action === 'workout' && op.error!.status === 409,
+      canReapply: op.error!.status === 409 && (schedule ? !!activePersonalWorkout(account.snapshot, workoutId(op)) : note ? activeAnnotationItem(account.snapshot, note) :
         op.body.action === 'workout' && !!current && !current.archived),
     };
   });
   const itemAliases: ItemAliases = account.itemAliases ?? {};
   const pendingAnnotationItems = [...new Set(account.queue.flatMap(({body}) => body.action === 'annotation' ? [body.itemId] : []))];
-  return { ownerId: account.ownerId, savedAt: account.savedAt, data, pending: account.queue.length, pendingAnnotationItems, issues, itemAliases };
+  const pendingScheduleWorkoutIds = [...new Set(account.queue.flatMap(op => scheduleChange(op.body) ? [workoutId(op)!] : []))];
+  const conflictedScheduleWorkoutIds = [...new Set(account.queue.flatMap(op => isScheduleConflict(op) ? [workoutId(op)!] : []))];
+  return { ownerId: account.ownerId, savedAt: account.savedAt, data, pending: account.queue.length, pendingAnnotationItems,
+    pendingScheduleWorkoutIds, conflictedScheduleWorkoutIds, issues, itemAliases };
 }
 export type OfflineState = ReturnType<typeof deviceState>;
 
@@ -242,6 +308,11 @@ export function validateOwnership(data: GymData, body: Mutation) {
   if (id && (!w || w.archived || w.member_id !== data.member?.id)) {
     throw new Error('Seleziona una tua scheda attiva.');
   }
+  const schedule = scheduleChange(body);
+  if (schedule && (w?.official || schedule.expectedRevision !== (w?.schedule?.revision ?? null))) {
+    throw new Error('I giorni di allenamento sono cambiati. Riapri la scheda prima di salvarli.');
+  }
+  if (body.action === 'workout-schedule') return;
   if (body.action === 'annotation') {
     if (!activeAnnotationItem(data, body) || body.exerciseId === WARMUP_EXERCISE_ID && body.weight !== null) {
       throw new Error('La riga degli appunti non è disponibile nella tua scheda.');
@@ -272,6 +343,47 @@ export function validateOwnership(data: GymData, body: Mutation) {
     || ((id || body.itemId) && !data.items.some(i =>
       i.workout_id === id && i.exercise_id === body.exerciseId && (!body.itemId || i.id === body.itemId)))) {
     throw new Error('L’esercizio non è disponibile in questa scheda.');
+  }
+}
+
+function fitsConfirmedWorkout(data: GymData, body: Mutation) {
+  if (body.action !== 'entry' && body.action !== 'annotation') return false;
+  try {
+    validateOwnership(data, body);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+export function nextOperation(account: Account): Operation | undefined {
+  const blockedWorkouts = new Set<string>();
+  const blockedSchedules = new Set<string>();
+  const blockedDrafts = new Set<string>();
+  const blockedNotes = new Set<string>();
+  const pendingLaps = new Set(account.queue.filter(op => op.body.action === 'entry' && op.body.kind === 'timed_set')
+    .map(op => op.operationId));
+  for (const op of account.queue) {
+    const id = workoutId(op);
+    const schedule = scheduleChange(op.body);
+    if (id && op.error) {
+      if (op.body.action === 'workout-schedule' || isScheduleConflict(op)) blockedSchedules.add(id);
+      else if (op.body.action === 'workout') blockedWorkouts.add(id);
+    }
+    if (op.body.action === 'annotation') {
+      if (op.error) blockedNotes.add(op.body.itemId);
+      if (blockedNotes.has(op.body.itemId)) continue;
+    }
+    if (op.body.action === 'rename-time' && pendingLaps.has(op.body.lapId)) continue;
+    if (id && blockedWorkouts.has(id)) continue;
+    if (id && schedule && blockedSchedules.has(id)) {
+      if (op.body.action === 'workout') blockedDrafts.add(id);
+      continue;
+    }
+    // A schedule conflict withholds the accompanying program edit. Existing
+    // rows can still accept registrations and notes against the server copy.
+    if (id && blockedDrafts.has(id) && !fitsConfirmedWorkout(account.snapshot, op.body)) continue;
+    if (!op.error) return op;
   }
 }
 
@@ -323,9 +435,40 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   const index = account.queue.findIndex(op => op.operationId === operationId && op.error);
   if (index < 0) throw new Error('Questa modifica è già stata gestita.');
   const op = account.queue[index];
+  if (op.body.action === 'workout-schedule' || isScheduleConflict(op)) {
+    const id = workoutId(op)!;
+    const active = activePersonalWorkout(account.snapshot, id);
+    const change = scheduleChange(op.body)!;
+    const later = account.queue.slice(index + 1);
+    if (choice === 'server') {
+      if (op.body.action === 'workout-schedule') account.queue.splice(index, 1);
+      else if (op.body.action === 'workout') {
+        const previousItems = itemIds(op);
+        op.body.schedule = undefined;
+        op.operationId = crypto.randomUUID();
+        op.error = undefined;
+        remapItems(later, id, previousItems, itemIds(op));
+      }
+      flagLaterSchedule(later, id);
+      return deviceState(account);
+    }
+    if (choice !== 'local' || !isScheduleConflict(op) || !active) throw new Error('Scelta non disponibile.');
+    const previousItems = itemIds(op);
+    const previousRevision = projectedSchedule(change).revision;
+    change.expectedRevision = active.schedule?.revision ?? null;
+    op.operationId = crypto.randomUUID();
+    op.error = undefined;
+    remapItems(later, id, previousItems, itemIds(op));
+    remapScheduleRevision(later, id, previousRevision, projectedSchedule(change).revision);
+    return deviceState(account);
+  }
   if (choice === 'server') {
     account.queue.splice(index, 1);
-    if (op.body.action === 'workout') reconcileLater(account, index, workoutId(op)!);
+    if (op.body.action === 'workout') {
+      const id = workoutId(op)!;
+      reconcileLater(account, index, id);
+      if (op.body.schedule) flagLaterSchedule(account.queue.slice(index), id);
+    }
     if (op.body.action === 'entry' && op.body.kind === 'timed_set') {
       account.queue = account.queue.filter(queued => queued.body.action !== 'rename-time' || queued.body.lapId !== op.operationId);
     }
@@ -358,6 +501,8 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   if (choice === 'local' && (!server || server.archived)) throw new Error('La scheda sul server non è modificabile.');
   const create = choice === 'copy';
   const version = op.body.version ?? 0;
+  const formerScheduleRevision = op.body.schedule ? projectedSchedule(op.body.schedule).revision : undefined;
+  if (op.body.schedule) op.body.schedule.expectedRevision = create ? null : server?.schedule?.revision ?? null;
   op.operationId = crypto.randomUUID();
   op.error = undefined;
   op.body.id = create ? undefined : originalId;
@@ -366,8 +511,14 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   for (const i of op.body.items) if (create || !serverItems.has(i.id ?? '')) i.id = undefined;
   const later = account.queue.slice(index + 1);
   remapItems(later, originalId, previousIds, itemIds(op));
+  const laterSchedule = later.find(operation => workoutId(operation) === originalId && scheduleChange(operation.body));
+  if (op.body.schedule) {
+    remapScheduleRevision(later, originalId, formerScheduleRevision!, projectedSchedule(op.body.schedule).revision);
+  } else if (create && laterSchedule) {
+    remapScheduleRevision(later, originalId, scheduleChange(laterSchedule.body)!.expectedRevision, null);
+  }
   for (const dependency of later.filter(o => workoutId(o) === originalId)) {
-    if (dependency.body.action === 'entry' || dependency.body.action === 'annotation') {
+    if (dependency.body.action === 'entry' || dependency.body.action === 'annotation' || dependency.body.action === 'workout-schedule') {
       if (create) dependency.body.workoutId = op.operationId;
     } else if (dependency.body.action === 'workout') {
       if (create) dependency.body.id = op.operationId;
@@ -383,11 +534,16 @@ export function matchesAnnotationReceipt(owner: string, body: {itemId: string; w
     saved.weight === body.weight && saved.note === body.note && typeof saved.updated_at === 'string' && saved.updated_at.length > 0;
 }
 
-export function acknowledge(account: Account, op: Operation, result: {id: string; version?: number; itemIds?: string[]; annotation?: Annotation}) {
+export function acknowledge(account: Account, op: Operation, result: OfflineReceipt) {
   if (!account.queue.some(o => o.operationId === op.operationId)) return;
   const oldIds = itemIds(op);
   if (op.body.action === 'workout' && (result.id !== workoutId(op) || result.itemIds?.length !== oldIds.length)) {
     throw new Error('La conferma non corrisponde alla scheda. La modifica resta in attesa.');
+  }
+  const schedule = scheduleChange(op.body);
+  if (schedule && (result.id !== workoutId(op) || !result.schedule || result.schedule.revision !== projectedSchedule(schedule).revision ||
+      result.schedule.days.length !== schedule.days.length || result.schedule.days.some((day, i) => day !== schedule.days[i]))) {
+    throw new Error('La conferma non corrisponde ai giorni di allenamento. La modifica resta in attesa.');
   }
   if (op.body.action === 'rename-time' && result.id !== workoutLapEntryId(account.ownerId, op.body.lapId)) {
     throw new Error('La conferma non corrisponde al tempo. Il nome resta in attesa.');
@@ -413,6 +569,10 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
     return;
   }
   account.queue = account.queue.filter(o => o.operationId !== op.operationId);
+  if (op.body.action === 'workout-schedule') {
+    applyOperation(account.snapshot, op, result);
+    return;
+  }
   if (op.body.action === 'workout') {
     // A lost acknowledgement can be replayed after another device has
     // edited the same workout. The original receipt still identifies the
@@ -421,6 +581,7 @@ export function acknowledge(account: Account, op: Operation, result: {id: string
     if (currentVersion === undefined || currentVersion < result.version!) {
       applyOperation(account.snapshot, op, result);
     }
+    if (schedule && result.schedule) setSchedule(account.snapshot, result.id, result.schedule, true);
     const newIds = result.itemIds!;
     const aliases: ItemAliases = {...account.itemAliases};
     oldIds.forEach((previous, index) => {

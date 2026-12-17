@@ -2,6 +2,8 @@
 
 from playwright.sync_api import expect
 
+from workout_schedule_browser import MONDAY_IN_ROME, schedule_smoke_workout
+
 
 def check_pwa_smoke(playwright, engines, origin, directory, password, start_server, stop_server,
                     login, enable_personal_copy, server_data):
@@ -10,8 +12,10 @@ def check_pwa_smoke(playwright, engines, origin, directory, password, start_serv
         print(f"Collaudo PWA su {engine_name}")
         with engine.launch_persistent_context(directory / f"smoke-{engine_name}",
                                               viewport={"width": 390, "height": 844},
+                                              reduced_motion="reduce",
                                               ignore_https_errors=True) as context:
             page = context.pages[0] if context.pages else context.new_page()
+            page.clock.set_fixed_time(MONDAY_IN_ROME)
             page.goto(origin)
             help_button = page.get_by_role("button", name="Prima volta o password dimenticata?")
             help_button.click()
@@ -29,6 +33,7 @@ def check_pwa_smoke(playwright, engines, origin, directory, password, start_serv
             })"""), f"Service worker non attivato su {engine_name}"
             login(page, 3, password)
             expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
+            today = schedule_smoke_workout(page)
             enable_personal_copy(page)
             expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible(timeout=20000)
 
@@ -38,7 +43,7 @@ def check_pwa_smoke(playwright, engines, origin, directory, password, start_serv
                 # for service-worker fetches. Stop our local origin itself.
                 page.goto(origin)
                 expect(page.get_by_role("button", name="Torna all’app online")).to_be_visible()
-                page.get_by_role("heading", name="Cronometro di prova", exact=True).click()
+                today.get_by_role("button", name="Apri scheda Cronometro di prova", exact=True).click()
                 expect(page.get_by_role("button", name="Avvia scheda", exact=True)).to_be_visible()
                 page.get_by_role("button", name="Registra allenamento", exact=True).first.click()
                 dialog = page.get_by_role("dialog")
@@ -55,4 +60,4 @@ def check_pwa_smoke(playwright, engines, origin, directory, password, start_serv
             expect(page.get_by_text("Sincronizzato", exact=True)).to_be_visible(timeout=20000)
             entries = [entry for entry in server_data(context, origin)["entries"] if entry["note"] == note]
             assert len(entries) == 1 and entries[0]["weight"] == 42.5
-            print(f"OK ({engine_name}): copia personale, apertura offline e sincronizzazione unica")
+            print(f"OK ({engine_name}): scheda di oggi, apertura offline e sincronizzazione unica")

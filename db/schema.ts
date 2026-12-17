@@ -1,5 +1,5 @@
 import { sql } from 'drizzle-orm';
-import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey } from 'drizzle-orm/sqlite-core';
+import { sqliteTable, text, integer, real, blob, index, uniqueIndex, primaryKey, check } from 'drizzle-orm/sqlite-core';
 import type { AnySQLiteColumn } from 'drizzle-orm/sqlite-core';
 export const gym = sqliteTable('gym', { id:text('id').primaryKey(), ownerAuthId:text('owner_auth_id').notNull(), machineCatalogVersion:integer('machine_catalog_version').notNull().default(0), createdAt:text('created_at').notNull() });
 export const members = sqliteTable('members', {
@@ -66,6 +66,15 @@ export const workouts = sqliteTable('workouts', {
  variantOfWorkoutId:text('variant_of_workout_id').references(():AnySQLiteColumn=>workouts.id),
  variantNumber:integer('variant_number'),
 },t=>[index('idx_workouts_member').on(t.memberId,t.archived),uniqueIndex('idx_workouts_variant').on(t.variantOfWorkoutId,t.variantNumber),index('idx_workouts_official_listing').on(t.archived,t.updatedAt,t.id).where(sql`${t.official}=1`)]);
+export const workoutSchedule = sqliteTable('workout_schedule', {
+ workoutId:text('workout_id').primaryKey().notNull().references(()=>workouts.id,{onDelete:'cascade'}),
+ weekdayMask:integer('weekday_mask').notNull(),
+ revision:integer('revision').notNull(),
+ mutationId:text('mutation_id').notNull(),
+},t=>[
+ check('workout_schedule_valid_weekdays',sql`${t.weekdayMask} BETWEEN 0 AND 127`),
+ check('workout_schedule_positive_revision',sql`${t.revision} > 0`),
+]);
 export const workoutItems = sqliteTable('workout_items', {
  id:text('id').primaryKey(), workoutId:text('workout_id').notNull().references(()=>workouts.id), exerciseId:text('exercise_id').notNull().references(()=>exercises.id),machineId:text('machine_id').references(()=>machines.id,{onDelete:'set null'}),machineName:text('machine_name').notNull().default(''), position:integer('position').notNull(), sets:integer('sets').notNull(), reps:text('reps').notNull(), targetWeight:real('target_weight'), notes:text('notes').notNull().default(''), description:text('description').notNull().default(''),
 },t=>[index('idx_items_workout').on(t.workoutId,t.position),index('idx_items_exercise').on(t.exerciseId)]);

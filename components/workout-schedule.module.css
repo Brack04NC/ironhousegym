@@ -1,0 +1,206 @@
+.days {
+  min-width: 0;
+  margin: 0;
+  padding: 0;
+  border: 0;
+}
+
+.days legend {
+  padding: 0;
+  margin-bottom: 8px;
+  color: #e8e9ef;
+  font-size: .875rem;
+  font-weight: 650;
+}
+
+.dayOptions {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(44px, 1fr));
+  gap: 6px;
+  max-width: 30rem;
+}
+
+.day {
+  min-height: 44px;
+  padding: 0 .25rem;
+  border: 1px solid #525560;
+  border-radius: 6px;
+  background: #202127;
+  color: #eeeff4;
+  font-size: .875rem;
+  font-weight: 600;
+}
+
+.day[aria-pressed='true'] {
+  background: #932a2c;
+  border: 2px solid #ff918c;
+  color: #fff;
+  font-weight: 750;
+}
+
+.day:focus-visible,
+.todayActions button:focus-visible {
+  outline: 2px solid #f4ba86;
+  outline-offset: 3px;
+}
+
+@media (hover: hover) {
+  .day:not(:disabled):hover { border-color: #eaeaf0; }
+}
+
+.day:disabled { opacity: .7; }
+
+.badges {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  flex-wrap: wrap;
+  min-width: 0;
+  color: #b7bac5;
+  font-size: .78rem;
+  font-weight: 600;
+  line-height: 1.4;
+}
+
+.badge {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+}
+
+.badge svg { flex: 0 0 auto; }
+
+.todayBadge,
+.syncBadge {
+  padding: 2px 6px;
+  border: 1px solid currentColor;
+  border-radius: 4px;
+}
+
+.todayBadge { color: #ffaba5; }
+.syncBadge { color: #f0cca4; }
+
+.dialog {
+  overflow: auto;
+  max-height: calc(100dvh - 2rem);
+}
+
+.dialogHeader { text-align: left; }
+.dialogHeader p { overflow-wrap: anywhere; }
+.form { display: grid; gap: 16px; }
+.error { color: #ffada6; font-size: .875rem; }
+
+.dialogActions {
+  display: flex;
+  gap: 8px;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+}
+
+.conflict {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid #9a6d44;
+  border-radius: 6px;
+  background: #2a211e;
+}
+
+.conflict > p { color: #ffe0be; font-weight: 650; }
+.conflict dl { display: grid; gap: 8px; font-size: .875rem; }
+.conflict dt { font-weight: 650; }
+.conflict dd { color: #d3c7c1; overflow-wrap: anywhere; }
+.conflictActions { display: flex; flex-wrap: wrap; gap: 8px; }
+.conflictActions button { white-space: normal; }
+
+.today {
+  margin-bottom: 20px;
+  min-width: 0;
+  overflow: hidden;
+  border: 1px solid #6f3a3b;
+  border-left: 3px solid #e63333;
+  border-radius: 9px;
+  background: #211a1d;
+}
+
+.todayHeader {
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 10px;
+  padding: 14px clamp(14px, 2vw, 22px);
+  background: #291c1f;
+  border-bottom: 1px solid #543336;
+}
+
+.todayIcon {
+  display: inline-grid;
+  place-items: center;
+  width: 36px;
+  height: 36px;
+  flex-shrink: 0;
+  border: 1px solid #7c4243;
+  border-radius: 6px;
+  color: #ffaba5;
+}
+
+.todayHeader h2 {
+  flex: 1 1 auto;
+  color: #fff;
+  font-size: clamp(1.05rem, 3vw, 1.3rem);
+  line-height: 1.2;
+  font-weight: 750;
+}
+
+.todayDay {
+  color: #ffc0ba;
+  font-size: .875rem;
+  font-weight: 650;
+}
+
+.todayList {
+  margin: 0;
+  padding: 0 clamp(14px, 2vw, 22px);
+  list-style: none;
+}
+
+.todayWorkout {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 14px 20px;
+  min-width: 0;
+  padding-block: 16px;
+}
+
+.todayWorkout + .todayWorkout { border-top: 1px solid #543336; }
+
+.todayWorkoutText { min-width: 0; overflow-wrap: anywhere; }
+.todayWorkoutText h3 {
+  margin: 0 0 3px;
+  color: #fff;
+  font-size: clamp(1.15rem, 3vw, 1.5rem);
+  line-height: 1.2;
+  font-weight: 750;
+}
+
+.todayWorkoutText p { color: #c9bec2; font-size: .875rem; }
+
+.todayActions {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  gap: 8px;
+  flex-shrink: 0;
+}
+
+.todayActions button { white-space: normal; }
+
+@media (max-width: 50rem) {
+  .todayWorkout { flex-direction: column; align-items: stretch; }
+  .todayActions { justify-content: flex-start; }
+}
+
+@media (max-width: 26rem) {
+  .todayActions > button { flex: 1 1 100%; }
+}
