@@ -771,17 +771,37 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
   const elapsed = session ? elapsedWorkout(session, now) : 0;
   const plannedMinutes = warmup ? warmupMinutes(item.reps) : '';
   const remaining = recoverUntil === undefined ? recoverRemaining : Math.max(0, recoverUntil - now);
-  function changeRecovery(action: 'add' | 'subtract' | 'pause' | 'skip') {
+  async function changeRecovery(action: 'add' | 'subtract' | 'pause' | 'skip') {
     const state = current.current;
-    if (!state?.recovery || busy.current || state.finish) return;
+    if (!state?.recovery || busy.current || stale.current || state.finish) return;
     const time = workoutClockNow();
     const left = state.recovery.until === undefined ? state.recovery.remaining ?? 0 : Math.max(0, state.recovery.until - time);
-    const next = action === 'skip' ? undefined
-      : action === 'pause' ? state.recovery.until === undefined ? {until: time + left} : {remaining: left}
-        : state.recovery.until === undefined ? {remaining: Math.max(0, left + (action === 'add' ? 15000 : -15000))}
-          : {until: time + Math.max(0, left + (action === 'add' ? 15000 : -15000))};
-    setNow(time);
-    void saveCheckpoint({...state, recovery: next});
+    const remaining = Math.max(0, left + (action === 'add' ? 15000 : action === 'subtract' ? -15000 : 0));
+    const paused = action === 'pause' ? state.recovery.until !== undefined : state.recovery.until === undefined;
+    const recovery = action === 'skip' || remaining === 0 ? undefined : paused ? {remaining} : {until: time + remaining};
+    const updated = {...state, recovery};
+    busy.current = true;
+    editing.current = true;
+    // Keep pagehide on the new state while the checkpoint is being written.
+    // Show the pause or resume only once that write has completed.
+    current.current = updated;
+    setSaving(true);
+    setError('');
+    try {
+      await checkpoint(updated);
+      if (mounted.current) {
+        setNow(workoutClockNow());
+        setSession(updated);
+      }
+    } catch (reason) {
+      current.current = state;
+      if (mounted.current && !(reason instanceof ChangedWorkoutSession)) {
+        setError('Impossibile salvare il recupero su questo dispositivo. Riprova.');
+      }
+    } finally {
+      busy.current = false;
+      if (mounted.current) setSaving(false);
+    }
   }
   const effectiveExerciseId=item?.alternative?.exerciseId??item?.exerciseId;
   const referenceKg=effectiveExerciseId && Object.hasOwn(progressionReferences??{},effectiveExerciseId)
@@ -858,10 +878,10 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
           {remaining !== undefined && <div className="training-recovery">
             <p>Recupero · <span role="timer">{formatWorkoutTime(Math.ceil(remaining / 1000) * 1000)}</span></p>
             <div className="settings-actions">
-              <button type="button" onClick={() => changeRecovery('subtract')}>−15 sec</button>
-              <button type="button" onClick={() => changeRecovery('add')}>+15 sec</button>
-              <button type="button" onClick={() => changeRecovery('pause')}>{recoverUntil === undefined ? 'Riprendi recupero' : 'Pausa recupero'}</button>
-              <button type="button" onClick={() => changeRecovery('skip')}>Salta recupero</button>
+              <button type="button" disabled={saving} onClick={() => void changeRecovery('subtract')}>−15 sec</button>
+              <button type="button" disabled={saving} onClick={() => void changeRecovery('add')}>+15 sec</button>
+              <button type="button" disabled={saving} onClick={() => void changeRecovery('pause')}>{recoverUntil === undefined ? 'Riprendi recupero' : 'Pausa recupero'}</button>
+              <button type="button" disabled={saving} onClick={() => void changeRecovery('skip')}>Salta recupero</button>
             </div>
           </div>}
           <div className="training-feedback" role="status">

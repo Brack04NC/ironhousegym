@@ -86,6 +86,7 @@ def check_workout_session_history(playwright, origin, password, login, api_heade
             open_workout()
             log_series(25, "rpe", 8.5)
             page.get_by_role("button", name="Pausa recupero").click()
+            expect(page.get_by_role("button", name="Riprendi recupero")).to_be_enabled()
             page.goto(origin, wait_until="domcontentloaded")
             expect(page.get_by_role("heading", name=TITLE, exact=True)).to_be_visible(timeout=20000)
             open_workout(resume=True)
