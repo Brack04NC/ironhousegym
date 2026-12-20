@@ -137,13 +137,25 @@ def check_annotation_offline(playwright, origin, password, enable_personal_copy,
         expect(panel).to_contain_text("1 modifica in attesa di sincronizzazione")
 
         with lose_annotation_confirmation(page) as writes:
-            context.set_offline(False)
+            # The offline shell can already show a connection warning. Wait
+            # for the annotation POST that committed and lost its receipt.
+            with page.expect_event("requestfailed", predicate=lambda request: (
+                request.method == "POST"
+                and request.url == origin + "/api/gym"
+                and request.post_data_json.get("action") == "annotation"
+            ), timeout=20000):
+                context.set_offline(False)
             expect(panel.get_by_role("alert")).to_contain_text("Sincronizzazione sospesa", timeout=20000)
             committed = annotation()
             assert (committed["note"], committed["weight"]) == (saved_note, 46.5)
             assert committed["revision"] != baseline["revision"]
-            page.evaluate("window.dispatchEvent(new Event('focus'))")
-            expect_synced()
+            other_window = browser.new_page()
+            try:
+                other_window.bring_to_front()
+                page.bring_to_front()
+                expect_synced()
+            finally:
+                other_window.context.close()
             first, replay = writes
             assert first == replay and first["operationId"]
             assert first["expectedMemberId"] == member_id
