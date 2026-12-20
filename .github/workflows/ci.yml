@@ -28,6 +28,15 @@ jobs:
           if ! git cat-file -e "$previous^{commit}" 2>/dev/null; then
             git fetch --no-tags --depth=1 origin "$previous"
           fi
+          # A test-only follow-up can have exactly the same installable assets
+          # as its parent. Exercise the transition from a distinct application.
+          while git diff --quiet "$previous" HEAD -- . ':(exclude)tests/**' ':(exclude).github/**' ':(exclude)*.md'; do
+            if ! earlier="$(git rev-parse --verify "$previous^1^{commit}" 2>/dev/null)"; then
+              echo "Test aggiornamento PWA saltato: nessuna versione precedente distinta." >> "$GITHUB_STEP_SUMMARY"
+              exit 0
+            fi
+            previous="$earlier"
+          done
           if ! git cat-file -e "$previous:public/manifest.webmanifest" 2>/dev/null; then
             echo "Test aggiornamento PWA saltato: $previous precede il manifest della palestra." >> "$GITHUB_STEP_SUMMARY"
             exit 0
@@ -91,7 +100,11 @@ jobs:
           python-version: '3.12'
       - run: python -m pip install playwright==1.62.0
       - run: python -m playwright install --with-deps chromium firefox webkit
-      - run: python tests/offline-browser.py
+      - name: Collauda la WebApp e la PWA con Chromium
+        run: |
+          export CHROMIUM_EXECUTABLE="$(python -c 'from playwright.sync_api import sync_playwright; p = sync_playwright().start(); print(p.chromium.executable_path); p.stop()')"
+          test -x "$CHROMIUM_EXECUTABLE"
+          python tests/offline-browser.py
         env:
           PWA_PREVIOUS_DIST: ${{ steps.previous_build.outputs.dist }}
       - name: Verifica apertura offline e sincronizzazione su Firefox e WebKit

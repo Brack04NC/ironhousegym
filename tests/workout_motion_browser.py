@@ -61,7 +61,8 @@ def check_workout_motion(page, origin, api_headers, swipe_touch):
     def swipe(dx, dy):
         rect = timer.bounding_box()
         x, y = rect["x"] + rect["width"] / 2, rect["y"] + rect["height"] / 2
-        swipe_touch(page, (x, y), (x + dx, y + dy))
+        # Send motion across several rendered frames, as on a touchscreen.
+        swipe_touch(page, (x, y), (x + dx, y + dy), frame_ms=30)
 
     dialog = page.get_by_role("dialog", name="Registra questa serie")
     weight = dialog.get_by_label("Peso (kg)")

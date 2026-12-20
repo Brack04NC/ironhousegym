@@ -155,13 +155,15 @@ def check_activation_username(playwright, origin):
         assert username.get_attribute("aria-invalid") is None
 
 
-def swipe_touch(page, start, end):
+def swipe_touch(page, start, end, frame_ms=0):
     session = page.context.new_cdp_session(page)
     try:
         session.send("Input.dispatchTouchEvent", {
             "type": "touchStart", "touchPoints": [{"x": start[0], "y": start[1]}],
         })
         for step in (0.25, 0.5, 0.75, 1):
+            if frame_ms:
+                page.wait_for_timeout(frame_ms)
             x = start[0] + (end[0] - start[0]) * step
             y = start[1] + (end[1] - start[1]) * step
             session.send("Input.dispatchTouchEvent", {"type": "touchMove", "touchPoints": [{"x": x, "y": y}]})
@@ -220,18 +222,24 @@ def check_sidebar_after_login(playwright, origin, passwords):
         expect(trigger).to_be_visible()
         expect(trigger).to_have_attribute("aria-expanded", "false")
         navigation = mobile.get_by_role("dialog", name="Menu di navigazione")
-        for start, end in (((80, 320), (210, 324)), ((22, 320), (54, 323)), ((22, 550), (27, 290))):
-            swipe_touch(mobile, start, end)
-            expect(navigation).not_to_be_visible()
-        # End the vertical fling before starting a separate edge gesture.
-        mobile.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
-        mobile.wait_for_timeout(350)
-        swipe_touch(mobile, (22, 320), (126, 332))
+        # A visible trigger can appear before the client attaches its gesture listeners.
+        trigger.tap()
+        expect(navigation).to_be_visible()
+        navigation.get_by_role("button", name="Chiudi").tap()
+        expect(trigger).to_be_focused()
+        # Test the edge swipe before a native vertical fling. Keep the start off
+        # actionable controls, so a dropped move cannot open a different dialog.
+        swipe_touch(mobile, (22, 115), (126, 127), frame_ms=24)
         expect(navigation).to_be_visible()
         expect(navigation.get_by_role("button", name="Le mie schede")).to_be_visible()
         navigation.get_by_role("button", name="Chiudi").tap()
         expect(navigation).not_to_be_visible()
         expect(trigger).to_be_focused()
+        for start, end in (((80, 115), (210, 119)), ((22, 115), (54, 118)), ((22, 260), (27, 455))):
+            swipe_touch(mobile, start, end, frame_ms=24)
+            expect(navigation).not_to_be_visible()
+        # Let the final native scroll settle before a separate tap.
+        mobile.wait_for_timeout(350)
         trigger.tap()
         navigation.get_by_role("button", name="Le mie schede").tap()
         expect(mobile.get_by_role("heading", name="Le mie schede")).to_be_visible()
