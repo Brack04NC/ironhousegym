@@ -739,8 +739,11 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     assert server_data(context, origin)["workouts"] == []
     stop_server()
     context.set_offline(True)
-    page.reload()
-    expect(page.get_by_text("Salvato sul dispositivo", exact=True)).to_be_visible()
+    response = page.reload()
+    assert response and response.from_service_worker
+    status = page.get_by_role("region", name="Disponibilità offline")
+    expect(status.get_by_text("App pronta offline", exact=True)).to_be_visible()
+    expect(page.get_by_role("button", name="Chiudi accesso offline", exact=True)).to_be_visible()
     page.get_by_role("button", name="Nuova scheda", exact=True).click()
     dialog = page.get_by_role("dialog")
     dialog.get_by_label("Nome della scheda").fill(INITIAL_TITLE)
