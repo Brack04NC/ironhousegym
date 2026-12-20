@@ -76,11 +76,10 @@ def check_membership_offline(playwright, origin, passwords, login, api_headers, 
         expect(online_only.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
 
         athlete.context.set_offline(True)
-        athlete.goto(origin)
+        response = athlete.goto(origin)
+        assert response and response.from_service_worker
         dismiss_expiry_notice(athlete, online=False)
-        expect(athlete.get_by_role("region", name="Disponibilità offline").get_by_role("status")).to_contain_text(
-            "Modalità offline"
-        )
+        expect(athlete.get_by_role("button", name="Chiudi accesso offline", exact=True)).to_be_visible()
         expect(athlete.get_by_role("region", name="Avviso abbonamento")).to_be_visible()
         athlete.get_by_role("button", name="Le mie schede", exact=True).click()
         athlete.get_by_role("heading", name="Cronometro di prova", exact=True).click()
