@@ -1,6 +1,6 @@
 import {calendarChangeSchema,occurrenceKey,projectedException,setCalendarException,type CalendarChange,type CalendarException} from './workout-calendar';
 import {formatMemberExpiryDate,romeDate} from './member-expiry';
-import { z } from 'zod';
+import { z } from './validation.mjs';
 import {workoutSessionStartSchema, workoutSessionFinishSchema, workoutSessionEntryFields, type WorkoutSessionSummary} from './workout-session-history';
 import {workoutLapEntryId, workoutSeriesEntryId, workoutTimeNameLimit, WorkoutAssignmentRemoved} from './workout-session';
 import {compareEntriesNewest} from './gym-progress';
@@ -9,7 +9,7 @@ import {resolveWorkoutMachine} from './machine-availability';
 import type { Annotation, Entry, GymData, Workout, WorkoutItem } from './gym-types';
 import {warmupMinutes} from './workout-duration';
 import {workoutScheduleChangeSchema, workoutWeekdayLabels, type WorkoutSchedule, type WorkoutScheduleChange} from './workout-schedule';
-import {parseWorkoutAdvanced,validateWorkoutProgram,workoutItemAdvancedSchema} from './workout-advanced';
+import {completeWorkoutItems,incompleteWorkoutMessage,parseWorkoutAdvanced,unverifiedWorkoutBase,validateWorkoutProgram,workoutItemAdvancedSchema} from './workout-advanced';
 import {
   goalCurrentWindow,goalLabels,isPersonalGoalChange,matchesPersonalGoalReceipt,
   personalGoalArchiveSchema,personalGoalChangeSchema,type PersonalGoal,
@@ -29,7 +29,7 @@ const workout = z.object({
   title, description, version: z.number().int().min(1).optional(), items: z.array(item).min(1).max(60),
   variantOfWorkoutId: z.never().optional(), useDefaultVariantTitle: z.never().optional(),
   schedule: workoutScheduleChangeSchema.optional(),
-  advancedFormat:z.literal(1).optional(),
+  advancedFormat:z.literal(1).optional(),baseItemCount:z.number().int().positive().optional(),
 });
 const workoutSchedule = workoutScheduleChangeSchema.extend({
   action: z.literal('workout-schedule'), workoutId: z.string().min(1),
@@ -84,9 +84,9 @@ export function personalSnapshot(data: GymData): GymData | null {
   };
   const workouts = data.workouts.filter(w => w.member_id === self.id && (!w.official || !w.archived)).map(
     ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
-      variant_of_workout_id, variant_number, expires_on, schedule }) =>
+      variant_of_workout_id, variant_number, expires_on, schedule, item_count }) =>
       ({ id, member_id, creator_id, title, description, official, archived, version, created_at, updated_at,
-        variant_of_workout_id, variant_number, expires_on, schedule }),
+        variant_of_workout_id, variant_number, expires_on, schedule, item_count }),
   );
   const ids = new Set(workouts.map(w => w.id));
   const items = data.items.filter(i => ids.has(i.workout_id));
@@ -96,7 +96,7 @@ export function personalSnapshot(data: GymData): GymData | null {
   return {
     initialized: true, identity: { name: self.name, email: '' }, member: self, selectedMember: self,
     members: [], adminWorkouts: [], workouts, items, entries, workoutCalendar:data.workoutCalendar,
-    trainingSessions: data.trainingSessions?.slice(0, 30),
+    trainingSessions: data.trainingSessions && recentSessions(data.trainingSessions),
     personalGoals: data.personalGoals, progressionReferences: data.progressionReferences,
     annotations: data.annotations.filter(a => a.member_id === self.id && savedItems.has(a.item_id)),
     machineSettings: data.machineSettings.filter(s => s.member_id === self.id && machines.has(s.machine_id))
@@ -192,9 +192,20 @@ function noteDetails(value?: Pick<Annotation,'weight'|'note'>) {
   return [value?.note || 'Nessuna nota', value?.weight == null ? 'Peso di riferimento non indicato' : value.weight.toLocaleString('it-IT') + ' kg'];
 }
 
+function recentSessions(sessions: WorkoutSessionSummary[]) {
+  let finished = 0;
+  return [...sessions].sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id))
+    .filter(session => session.status === 'in_progress' || ++finished <= 30);
+}
+
 function projectSession(data: GymData, session: WorkoutSessionSummary) {
-  data.trainingSessions = [session, ...(data.trainingSessions ?? []).filter(value => value.id !== session.id)]
-    .sort((a, b) => b.startedAt.localeCompare(a.startedAt) || b.id.localeCompare(a.id)).slice(0, 30);
+  data.trainingSessions = recentSessions([session, ...(data.trainingSessions ?? []).filter(value => value.id !== session.id)]);
+  // An old session may leave the recent list as soon as it is finished.
+  // The calendar retains a lighter summary and must not keep showing it open.
+  if (session.finishedAt && data.workoutCalendar?.sessions) {
+    data.workoutCalendar.sessions = data.workoutCalendar.sessions.map(row =>
+      row.id === session.id ? {...row, status: session.status} : row);
+  }
 }
 
 function itemSeriesCount(item: WorkoutItem) {
@@ -328,7 +339,8 @@ export function applyOperation(data: GymData, op: Operation, receipt?: OfflineRe
   if (!receipt && body.id && previous?.archived) return;
   const w: Workout = {
     id, member_id: body.memberId, creator_id: body.memberId, title: body.title, description: body.description,
-    official: 0, archived: 0, version: receipt?.version ?? (body.version ?? 0) + 1,
+    official: 0, archived: 0, item_count:body.items.length, version: receipt?.version ?? (body.version ?? 0) + 1,
+    expires_on:previous?.expires_on,
     created_at: previous?.created_at || op.createdAt, updated_at: op.createdAt,
     variant_of_workout_id: previous?.variant_of_workout_id, variant_number: previous?.variant_number,
     schedule: !receipt && body.schedule ? projectedSchedule(body.schedule) : previous?.schedule,
@@ -375,7 +387,7 @@ function workoutDetails(data: GymData, description: string, items: Pick<WorkoutI
 }
 
 const calendarConflictCode='calendar_occurrence_conflict';
-function calendarException(data:GymData,body:CalendarChange){
+function calendarException(data:GymData,body:Pick<CalendarChange,'workoutId'|'sourceDate'>){
   return data.workoutCalendar?.exceptions.find(ex=>ex.workoutId===body.workoutId&&ex.sourceDate===body.sourceDate);
 }
 function calendarDetails(value:CalendarChange|CalendarException){
@@ -387,9 +399,67 @@ export function matchesOccurrenceReceipt(body:CalendarChange,receipt?:CalendarEx
     receipt.targetDate===body.targetDate&&receipt.reminder===body.reminder&&receipt.revision===(body.expectedRevision??0)+1);
 }
 
+export function assertCompleteSnapshot(data:GymData) {
+  const rows=new Map<string,WorkoutItem[]>();
+  for(const item of data.items) {
+    const list=rows.get(item.workout_id)??[];
+    list.push(item);
+    rows.set(item.workout_id,list);
+  }
+  if(data.workouts.some(w=>!completeWorkoutItems(w,rows.get(w.id)??[])))throw new Error(incompleteWorkoutMessage);
+}
+
+function unsafeWorkoutEdit(data:GymData,body:Extract<Mutation,{action:'workout'}>) {
+  if(!body.id)return false;
+  const workout=data.workouts.find(w=>w.id===body.id);
+  if(!workout)return false;
+  const rows=data.items.filter(item=>item.workout_id===body.id);
+  if(!completeWorkoutItems(workout,rows))return true;
+  if(body.advancedFormat!==1 && rows.some(row=>row.advanced_json))return true;
+  if(body.baseItemCount!==undefined && workout.version!==body.version)return false;
+  const retained=body.items.filter(item=>rows.some(row=>row.id===item.id));
+  return unverifiedWorkoutBase(rows,retained.length,body.baseItemCount);
+}
+
+// Run once per fresh, authenticated sync. A pending operation with a newer
+// server version must still reach the API to recover a possibly lost receipt.
+export function reconcileLegacyQueue(account:Account) {
+  const today=romeDate();
+  const pendingWorkouts=new Set<string>();
+  for(const op of account.queue) {
+    const body=op.body;
+    if(body.action==='workout') {
+      // Later edits may still refer to local row IDs awaiting reconciliation.
+      if(body.id && !pendingWorkouts.has(body.id) && !op.error &&
+        account.snapshot.workouts.some(w=>w.id===body.id&&w.version===body.version) &&
+        unsafeWorkoutEdit(account.snapshot,body)) {
+        op.error={status:409,code:'incomplete_workout_base',
+          message:'La bozza è partita da una scheda incompleta. Conserva gli esercizi online o salva la bozza come copia separata.'};
+      }
+      pendingWorkouts.add(body.id??op.operationId);
+    }
+    if(body.action==='workout-occurrence' && op.error?.status===400 &&
+      op.error.code==='calendar_occurrence_unavailable' && body.sourceDate<today && body.targetDate && body.targetDate>=today) {
+      // Older Workers rejected moves when the source date had just passed.
+      // Keep the original operation ID and revision for the server checks.
+      op.error=undefined;
+    }
+  }
+}
+
 export function deviceState(account: Account) {
   const data = structuredClone(account.snapshot);
-  for (const op of account.queue) applyOperation(data, op);
+  const unsafeEdits=new Set<string>();
+  for (const op of account.queue) {
+    // Keep an old unverified draft for recovery as a copy. Never let it
+    // conceal the recovered rows and annotations, even before the 409 arrives.
+    if(op.body.action==='workout' && op.body.id && (unsafeEdits.has(op.body.id) ||
+      op.error?.code==='incomplete_workout_base' || unsafeWorkoutEdit(data,op.body))) {
+      unsafeEdits.add(op.body.id);
+      continue;
+    }
+    applyOperation(data, op);
+  }
   data.entries.sort(compareEntriesNewest);
   const issues = account.queue.filter(op => !!op.error).map(op => {
     const current = account.snapshot.workouts.find(w => w.id === workoutId(op));
@@ -397,7 +467,7 @@ export function deviceState(account: Account) {
     const schedule = isScheduleConflict(op) || op.body.action === 'workout-schedule' ? scheduleChange(op.body) : undefined;
     const exercise = op.body.action === 'entry' || op.body.action === 'annotation' ? op.body.exerciseId : null;
     const remoteNote = note && account.snapshot.annotations.find(a => a.item_id === note.itemId);
-    const occurrence=op.body.action==='workout-occurrence'?op.body:undefined;
+    const occurrence=op.body.action==='workout-occurrence'?calendarException(data,op.body)??op.body:undefined;
     const remoteOccurrence=occurrence&&calendarException(account.snapshot,occurrence);
     const goalChange=isPersonalGoalChange(op.body)?op.body:undefined;
     const localGoal=goalChange&&data.personalGoals?.find(goal=>goal.id===goalChange.id);
@@ -425,7 +495,7 @@ export function deviceState(account: Account) {
        !!op.body.workoutId && data.exercises.some(e => e.id === exercise),
       canKeepCopy: !schedule && op.body.action === 'workout' && op.error!.status === 409,
       canReapply: op.error!.status === 409 && (goalChange?!!onlineGoal && goalChange.revision!==null:occurrence?op.error!.code===calendarConflictCode&&!!current&&!current.archived:schedule ? !!activePersonalWorkout(account.snapshot, workoutId(op)) : note ? activeAnnotationItem(account.snapshot, note) :
-        op.body.action === 'workout' && !!current && !current.archived),
+        op.body.action === 'workout' && !!current && !current.archived && !unsafeEdits.has(current.id)),
     };
   });
   const itemAliases: ItemAliases = account.itemAliases ?? {};
@@ -495,6 +565,7 @@ export function validateOwnership(data: GymData, body: Mutation) {
     if (body.memberId !== data.member?.id || (id && w?.version !== body.version)) {
       throw new Error('La scheda è cambiata. Riaprila prima di salvare.');
     }
+    if(unsafeWorkoutEdit(data,body))throw new Error(incompleteWorkoutMessage);
     if (body.items.some(i => !data.exercises.some(e => e.id === i.exerciseId))) {
       throw new Error('Seleziona gli esercizi dal catalogo disponibile sul dispositivo.');
     }
@@ -741,6 +812,9 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   const serverItems = new Set(account.snapshot.items.filter(i => i.workout_id === originalId).map(i => i.id));
   if (choice === 'local' && (!server || server.archived)) throw new Error('La scheda sul server non è modificabile.');
   const create = choice === 'copy';
+  if(!create && (op.error.code==='incomplete_workout_base'||unsafeWorkoutEdit(account.snapshot,op.body))) {
+    throw new Error(incompleteWorkoutMessage);
+  }
   const version = op.body.version ?? 0;
   const formerScheduleRevision = op.body.schedule ? projectedSchedule(op.body.schedule).revision : undefined;
   if (op.body.schedule) op.body.schedule.expectedRevision = create ? null : server?.schedule?.revision ?? null;
@@ -748,6 +822,7 @@ export function resolveIssue(account: Account, operationId: string, choice: Conf
   op.error = undefined;
   op.body.id = create ? undefined : originalId;
   op.body.version = create ? undefined : server!.version;
+  op.body.baseItemCount = create ? undefined : serverItems.size;
   if (create) op.body.title = (op.body.title.slice(0, 92) + ' (copia)').trim();
   for (const i of op.body.items) if (create || !serverItems.has(i.id ?? '')) i.id = undefined;
   const later = account.queue.slice(index + 1);

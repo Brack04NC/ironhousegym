@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from './validation.mjs';
 
 export const workoutWeekdays = [1, 2, 3, 4, 5, 6, 7] as const;
 export type WorkoutWeekday = typeof workoutWeekdays[number];

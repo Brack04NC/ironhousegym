@@ -118,8 +118,12 @@ def check_admin_mobile(page):
         page.get_by_role("button", name="Menu", exact=True).tap()
         page.get_by_role("dialog", name="Menu di navigazione").get_by_role("button", name=name, exact=True).tap()
 
-    open_admin_view("Iscritti")
+    page.get_by_role("button", name="Iscritti attivi").tap()
     expect(page.get_by_role("heading", name="Iscritti", exact=True)).to_be_visible()
+    filters = page.get_by_role("region", name="Filtri iscritti")
+    expect(filters.get_by_label("Stato iscritto", exact=True)).to_have_value("active")
+    expect(filters.get_by_label("Ruolo iscritto", exact=True)).to_have_value("user")
+    filters.get_by_role("button", name="Azzera filtri", exact=True).tap()
     member = page.get_by_role("row").filter(has_text="Secondo atleta")
     expect(member).to_contain_text("In attesa di attivazione")
     invitation = member.get_by_role("button", name="Gestisci invito e accesso di Secondo atleta")

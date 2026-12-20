@@ -1,5 +1,5 @@
 'use client';
-import {useId,useState,type ReactNode} from 'react';
+import {useId,useRef,useState,type ReactNode} from 'react';
 import {Bell,CalendarDays,ChevronLeft,ChevronRight} from 'lucide-react';
 import {Dialog,DialogContent,DialogDescription,DialogHeader,DialogTitle} from '@/components/ui/dialog';
 import {addCalendarDays,formatMemberExpiryDate} from '@/lib/member-expiry';
@@ -9,7 +9,7 @@ import {ChangedCalendarOccurrence,defaultWorkoutReminderTime,deriveWorkoutOccurr
 import styles from './workout-calendar.module.css';
 
 const stateLabels:Record<CalendarOccurrence['state'],string>={
-  planned:'Programmato',completed:'Completato',partial:'Parziale','in-progress':'In corso',missed:'Saltato',skipped:'Saltato',moved:'Spostato',
+  planned:'Programmato',completed:'Completato',partial:'Parziale',interrupted:'Interrotto','in-progress':'In corso',missed:'Saltato',skipped:'Saltato',moved:'Spostato',
 };
 const dayLabel=new Intl.DateTimeFormat('it-IT',{weekday:'short',day:'numeric',month:'short',timeZone:'UTC'});
 const monthLabel=new Intl.DateTimeFormat('it-IT',{month:'long',year:'numeric',timeZone:'UTC'});
@@ -27,6 +27,17 @@ export function WorkoutCalendar({today,workouts,sessionSummaries,calendar,offlin
   const [mode,setMode]=useState<'week'|'month'>('week');
   const [selected,setSelected]=useState(today);
   const [editing,setEditing]=useState<CalendarOccurrence>();
+  const trigger=useRef<HTMLButtonElement>(null);
+  const calendarView=useRef<HTMLElement>(null);
+  function restoreFocus(){
+    if(trigger.current?.isConnected&&!trigger.current.disabled){trigger.current.focus();return;}
+    if(!calendarView.current||!editing)return;
+    const key=occurrenceKey(editing.workoutId,editing.sourceDate);
+    const controls=calendarView.current.querySelectorAll<HTMLButtonElement>('button[data-occurrence]:enabled');
+    const matches=Array.from(controls).filter(control=>control.dataset.occurrence===key);
+    const replacement=matches.find(control=>control.closest('[data-selected-day]'))??matches[0];
+    (replacement??calendarView.current.querySelector<HTMLElement>('[data-selected-day] h3'))?.focus();
+  }
   const period=mode==='week'?startOfCalendarWeek(selected):shiftedCalendarMonth(selected,0);
   const start=mode==='week'?period:startOfCalendarWeek(period);
   const end=mode==='week'?addCalendarDays(start,6):addCalendarDays(start,41);
@@ -38,7 +49,7 @@ export function WorkoutCalendar({today,workouts,sessionSummaries,calendar,offlin
   const previousEnd=addCalendarDays(period,-1);
   const maxBound=selected.slice(0,4)==='9999';
   const heading=useId();
-  return <section className={styles.calendar} aria-labelledby={heading}>
+  return <section ref={calendarView} className={styles.calendar} aria-labelledby={heading}>
     <h2 id={heading} className="sr-only">Calendario e storico</h2>
     <div className={styles.actions} role="group" aria-label="Calendario e storico">
       <button className="btn btn-outline" type="button" aria-pressed={tab==='calendar'} onClick={()=>setTab('calendar')}>Vista calendario</button>
@@ -64,7 +75,7 @@ export function WorkoutCalendar({today,workouts,sessionSummaries,calendar,offlin
             <button type="button" className="btn btn-outline" aria-pressed={mode==='month'} onClick={()=>setMode('month')}>Mese</button>
           </div>
         </div>
-        {mode==='month'&&<div className={styles.grid} aria-label="Scegli un giorno">
+        {mode==='month'&&<div className={styles.grid} role="group" aria-label="Scegli un giorno">
           {weekdays.map(day=><span className={styles.weekday} key={day}>{day}</span>)}
           {days.map(date=>{
             const count=occurrences.filter(occurrence=>occurrence.date===date).length;
@@ -76,8 +87,8 @@ export function WorkoutCalendar({today,workouts,sessionSummaries,calendar,offlin
           })}
         </div>}
       </div>
-      {(mode==='month'?[selected]:days).map(date=><section className={styles.day} key={date} aria-label={formatMemberExpiryDate(date)}>
-        <h3>{dayLabel.format(dayAtUtc(date))}{date===today&&<small>Oggi</small>}</h3>
+      {(mode==='month'?[selected]:days).map(date=><section className={styles.day} key={date} data-selected-day={date===selected||undefined} aria-label={formatMemberExpiryDate(date)}>
+        <h3 tabIndex={-1}>{dayLabel.format(dayAtUtc(date))}{date===today&&<small>Oggi</small>}</h3>
         <div className={styles.occurrences}>
           {occurrences.filter(occurrence=>occurrence.date===date).map((occurrence,index)=>{
             const workout=workouts.find(item=>item.id===occurrence.workoutId);
@@ -98,7 +109,9 @@ export function WorkoutCalendar({today,workouts,sessionSummaries,calendar,offlin
                 {launchable&&<button type="button" className="btn btn-primary" onClick={()=>onLaunch(occurrence.workoutId,occurrence.sourceDate)}>
                   {canResume?'Riprendi':'Avvia'}</button>}
                 {workout&&!workout.archived&&<button type="button" className="btn btn-outline" onClick={()=>onOpen(workout.id)}>Apri scheda</button>}
-                {changeable&&<button type="button" className="btn btn-outline" disabled={!canSave} onClick={()=>setEditing(occurrence)}>
+                {changeable&&<button type="button" className="btn btn-outline" disabled={!canSave}
+                  data-occurrence={occurrenceKey(occurrence.workoutId,occurrence.sourceDate)}
+                  onClick={event=>{trigger.current=event.currentTarget;setEditing(occurrence);}}>
                   {occurrence.state==='planned'?'Sposta o modifica':'Gestisci spostamento'}</button>}
               </div>
             </article>;
@@ -107,12 +120,16 @@ export function WorkoutCalendar({today,workouts,sessionSummaries,calendar,offlin
         </div>
       </section>)}
     </>}
-    {editing&&<OccurrenceDialog occurrence={editing} offline={offline} today={today} onSave={onSave} onClose={()=>setEditing(undefined)}/>}
+    {editing&&<OccurrenceDialog occurrence={editing} offline={offline} today={today} restoreFocus={restoreFocus}
+      onSave={async change=>{
+        await onSave(change);
+        if(editing.date!==editing.sourceDate)setSelected(change.targetDate??editing.sourceDate);
+      }} onClose={()=>setEditing(undefined)}/>}
   </section>;
 }
 
-function OccurrenceDialog({occurrence,offline,today,onSave,onClose}:{
-  occurrence:CalendarOccurrence; offline:boolean; today:string; onSave:CalendarProps['onSave']; onClose:()=>void;
+function OccurrenceDialog({occurrence,offline,today,onSave,onClose,restoreFocus}:{
+  occurrence:CalendarOccurrence; offline:boolean; today:string; onSave:CalendarProps['onSave']; onClose:()=>void; restoreFocus:()=>void;
 }){
   const option=occurrence.exception;
   const reminderLabel=useId();
@@ -142,7 +159,7 @@ function OccurrenceDialog({occurrence,offline,today,onSave,onClose}:{
   const dateDescription=(date:string|null)=>date===null?'Allenamento saltato':formatMemberExpiryDate(date);
   const reminderDescription=(reminder:string|null)=>reminder===null?'Orario predefinito':reminder===''?'Promemoria disattivato':reminder;
   return <Dialog open onOpenChange={open=>{if(!open&&!saving)onClose();}}>
-    <DialogContent>
+    <DialogContent onCloseAutoFocus={event=>{event.preventDefault();restoreFocus();}}>
       <DialogHeader><DialogTitle>Modifica allenamento</DialogTitle>
         <DialogDescription>{occurrence.title} · data originale {formatMemberExpiryDate(occurrence.sourceDate)}</DialogDescription>
       </DialogHeader>

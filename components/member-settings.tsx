@@ -49,6 +49,7 @@ export function MemberSettings({member,offline,provider,googleClientId,onOpenPas
         <div><dt>Scadenza abbonamento</dt><dd>
           {offline&&!member.subscription_expires_on?'Disponibile online':<ExpiryDate value={member.subscription_expires_on}/>}
         </dd></div>
+        {!offline && member.subscription_starts_on && <div><dt>Prossima decorrenza</dt><dd><ExpiryDate value={member.subscription_starts_on}/></dd></div>}
         {!offline && <div><dt>Scadenza certificato medico</dt><dd><ExpiryDate value={member.medical_certificate_expires_on}/></dd></div>}
       </dl>
       {!offline&&<OwnMembershipHistory member={member}/>}

@@ -260,7 +260,11 @@ export const workoutReminderDispatches = sqliteTable('workout_reminder_dispatche
  endpoint:text('endpoint').notNull().references(()=>pushSubscriptions.endpoint,{onDelete:'cascade'}),
  workoutId:text('workout_id').notNull().references(()=>workouts.id,{onDelete:'cascade'}),
  sourceDate:text('source_date').notNull(),dueDate:text('due_date').notNull(),claim:text('claim').notNull(),
-},t=>[primaryKey({columns:[t.endpoint,t.workoutId,t.sourceDate,t.dueDate]}),index('idx_workout_reminder_dispatches_date').on(t.dueDate)]);
+ // Dispatches from older Workers are final. Only new claims explicitly start undelivered.
+ sessionHash:text('session_hash'), lastAttempt:integer('last_attempt').notNull().default(0),
+ attempts:integer('attempts').notNull().default(1), delivered:integer('delivered').notNull().default(1),
+},t=>[primaryKey({columns:[t.endpoint,t.workoutId,t.sourceDate,t.dueDate]}),index('idx_workout_reminder_dispatches_date').on(t.dueDate),
+ index('idx_workout_reminder_dispatches_attempt').on(t.lastAttempt)]);
 
 export const workoutTemplates = sqliteTable('workout_templates', {
  id:text('id').primaryKey().notNull(), creatorId:text('creator_id').notNull().references(()=>members.id),

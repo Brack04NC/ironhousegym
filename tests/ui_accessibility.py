@@ -56,6 +56,17 @@ def check_ui_accessibility(playwright, origin, passwords):
             athlete.set_viewport_size({"width": width, "height": height})
             box = login.bounding_box()
             assert box and box["y"] >= 0 and box["y"] + box["height"] <= height, box
+            username = athlete.get_by_label("Nome utente o email")
+            expect(username).to_have_attribute("placeholder", "Nome utente o email")
+            assert username.evaluate("""async input => {
+              await document.fonts.ready;
+              const style = getComputedStyle(input, '::placeholder');
+              const canvas = document.createElement('canvas').getContext('2d');
+              canvas.font = style.fontWeight + ' ' + style.fontSize + ' ' + style.fontFamily;
+              const field = getComputedStyle(input);
+              return canvas.measureText(input.placeholder).width <=
+                input.clientWidth - parseFloat(field.paddingLeft) - parseFloat(field.paddingRight);
+            }""")
         athlete.set_viewport_size({"width": 568, "height": 320})
         login.scroll_into_view_if_needed()
         box = login.bounding_box()
@@ -133,6 +144,14 @@ def check_ui_accessibility(playwright, origin, passwords):
         athlete.set_viewport_size({"width": 320, "height": 760})
         open_view(athlete, "Esercizi e record")
         athlete.get_by_role("button", name=re.compile("Panca di prova")).first.click()
+        progression = athlete.get_by_role("region", name="Analisi della progressione")
+        expect(progression.get_by_role("group", name="Carico migliore nel tempo")).to_be_visible()
+        progression.get_by_label("Misura del grafico").select_option("volume")
+        expect(progression.get_by_role("group", name="Volume nel tempo")).to_be_visible()
+        measurements = progression.locator("summary")
+        measurements.press("Enter")
+        expect(progression.get_by_role("list")).to_contain_text("960 kg")
+        measurements.press("Enter")
         history = athlete.get_by_role("table", name="Storico delle progressioni")
         record = history.get_by_role("row").filter(has_text="Prova dello storico")
         expect(record).to_be_visible()

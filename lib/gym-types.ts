@@ -14,13 +14,13 @@ export type InvitationStatus = keyof typeof INVITATION_STATUS_LABELS;
 
 export type Member={
  id:string;name:string;email:string;role:'admin'|'user';staff_role?:StaffRole|null;status:'active'|'suspended';created_at:string;
- subscription_type?:string|null;subscription_expires_on?:string|null;medical_certificate_expires_on?:string|null;
+ subscription_type?:string|null;subscription_starts_on?:string|null;subscription_expires_on?:string|null;medical_certificate_expires_on?:string|null;
  membership_managed?:number;
  badge_code?:string|null;badge_active?:number;app_access_blocked?:number;
  has_profile_photo?:number;workout_count?:number;entry_count?:number;last_entry?:string|null;last_invitation_status?:InvitationStatus|null;
 };
 export type Exercise={equipment?:'free'|'machine';archived?:number;id:string;owner_id:string|null;name:string;muscle:string;description:string};
-export type Workout={id:string;member_id:string;creator_id:string;title:string;description:string;official:number;archived:number;version:number;created_at:string;updated_at:string;member_name?:string;variant_of_workout_id?:string|null;variant_number?:number|null;expires_on?:string|null;schedule?:WorkoutSchedule};
+export type Workout={id:string;member_id:string;creator_id:string;title:string;description:string;official:number;archived:number;version:number;created_at:string;updated_at:string;member_name?:string;variant_of_workout_id?:string|null;variant_number?:number|null;expires_on?:string|null;schedule?:WorkoutSchedule;item_count?:number};
 export type WorkoutItem={machine_id?:string|null;machine_name?:string;advanced_json?:string|null;id:string;workout_id:string;exercise_id:string;position:number;sets:number;reps:string;target_weight:number|null;notes:string;description:string};
 export type Annotation={member_id:string;item_id:string;weight:number|null;note:string;updated_at:string;revision?:string|null;source_entry_id?:string|null;weight_updated_at?:string|null};
 export type Entry={speed?:number|null;kind?:string;duration?:number|null;distance?:number|null;id:string;member_id:string;exercise_id:string;workout_id:string|null;weight:number;reps:number;sets:number;workout_item_id?:string|null;series_number?:number|null;session_id?:string|null;series_step?:number|null;rpe?:number|null;rir?:number|null;note:string;performed_at:string;created_at:string};

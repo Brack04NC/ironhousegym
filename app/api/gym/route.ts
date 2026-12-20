@@ -13,16 +13,17 @@ import {readLimitedJson} from '@/lib/auth-request';
 import {saveGymOperation} from '@/lib/gym-operation';
 import {workoutLapEntryId,workoutSeriesEntryId,workoutTimeNameLimit} from '@/lib/workout-session';
 import {parseWorkoutSessionHistory,workoutSessionEntryFields} from '@/lib/workout-session-history';
-import {readWorkoutSessionDetail,readWorkoutSessionHistory,recoveredWorkoutSessionEntry,saveWorkoutSessionFinish,saveWorkoutSessionStart,WorkoutSessionProblem,workoutSessionEntry} from '@/lib/workout-session-db';
+import {readRecentWorkoutSessions,readWorkoutSessionDetail,readWorkoutSessionHistory,recoveredWorkoutSessionEntry,saveWorkoutSessionFinish,saveWorkoutSessionStart,WorkoutSessionProblem,workoutSessionEntry} from '@/lib/workout-session-db';
 import {warmupMinutes} from '@/lib/workout-duration';
 import {workoutVariantSourceTitle} from '@/lib/workout-variant-title';
 import {workoutScheduleChangeSchema,type WorkoutScheduleChange} from '@/lib/workout-schedule';
-import {validateWorkoutProgram,workoutItemAdvancedSchema} from '@/lib/workout-advanced';
+import {incompleteWorkoutMessage,unverifiedWorkoutBase,validateWorkoutProgram,workoutItemAdvancedSchema} from '@/lib/workout-advanced';
 import {scheduleColumns,scheduleFromColumns,weekdayMask,workoutFromScheduleRow,type WorkoutScheduleColumns,type WorkoutScheduleRow} from '@/lib/workout-schedule-db';
 import {bestExerciseEntry,entriesForMember,exerciseChartSeries,legacyAnnotationMatchesEntry,newestEntryOrder,parseHistoryFilter,readHistoryPage,recentHistorySize,summarizeHistory,variantLoadHistory} from '@/lib/gym-history';
 import {confirmMemberAccessChange} from '@/lib/password-access';
-import {readAdminDashboard,readAdminList,readLegacyAdminLists} from '@/lib/gym-admin-lists';
+import {adminListKind,readAdminDashboard,readAdminList,readLegacyAdminLists} from '@/lib/gym-admin-lists';
 import {isMemberExpiryDate,romeDate} from '@/lib/member-expiry';
+import {membersWithCoverage} from '@/lib/membership-coverage';
 import {memberProfile,type MemberProfileField} from '@/lib/member-profile';
 import {readPersonalGoals,readProgressionReferences} from '@/lib/training-insights-db';
 import {activeStaffSql,effectiveStaffRoleSql,hasStaffCapability,ownerIdentitySql,staffRoleSql,type StaffCapability} from '@/lib/staff-roles';
@@ -63,10 +64,10 @@ const memberColumnValue=(value:string|boolean|null)=>typeof value==='boolean'?Nu
 const activeAdmin=`EXISTS (SELECT 1 FROM members a WHERE a.id=? AND ${activeStaffSql('a','bulkAccess')})`;
 const activeMemberEditor=`EXISTS (SELECT 1 FROM members a WHERE a.id=? AND ${activeStaffSql('a','members')})`;
 const memberAccessAuditFields='(id,actor_member_id,subject_member_id,previous_role,new_role,previous_status,new_status,previous_app_access_blocked,new_app_access_blocked,created_at)';
-const expiredMemberScope=`role='user' AND app_access_blocked=0 AND (
- (subscription_expires_on<? AND subscription_expires_on>='0001-01-01' AND date(subscription_expires_on,'+0 days')=subscription_expires_on) OR
+const expiredMemberScope=`id IN (SELECT id FROM ${membersWithCoverage("role='user'")} WHERE app_access_blocked=0 AND (
+ (effective_expires_on<? AND effective_expires_on>='0001-01-01' AND date(effective_expires_on,'+0 days')=effective_expires_on) OR
  (medical_certificate_expires_on<? AND medical_certificate_expires_on>='0001-01-01' AND date(medical_certificate_expires_on,'+0 days')=medical_certificate_expires_on)
-)`;
+))`;
 const expiredMemberCount=`SELECT COUNT(*) FROM members WHERE ${expiredMemberScope}`;
 const entryWeight=z.object({weight,reps:z.number().int().min(1).max(1000),sets:z.number().int().min(1).max(100),note:text});
 const entryCardio=z.object({
@@ -85,7 +86,9 @@ const entryEdit=z.discriminatedUnion('kind',[
 const annotationRevision=clean.min(1).max(100).nullable().optional();
 const annotationMatches=`(SELECT COALESCE(a.revision,a.updated_at) FROM annotations a
  WHERE a.member_id=m.id AND a.item_id=i.id) IS ?`;
-const publicMemberFields=`id,name,email,role,status,created_at,subscription_type,subscription_expires_on,medical_certificate_expires_on,app_access_blocked,${effectiveStaffRoleSql('members')} AS staff_role`;
+const accountFields=`id,name,email,role,status,created_at,app_access_blocked,${effectiveStaffRoleSql('members')} AS staff_role`;
+const publicMemberFields=`${accountFields},effective_subscription_type AS subscription_type,
+ effective_expires_on AS subscription_expires_on,subscription_starts_on,medical_certificate_expires_on`;
 const currentMemberFields=publicMemberFields+', EXISTS(SELECT 1 FROM member_profile_photos WHERE member_id=members.id) AS has_profile_photo';
 const machineField=z.object({id:clean.min(1).max(100),label:clean.min(1).max(60),type:z.enum(['text','number','boolean']),value:clean.max(200).default('')});
 const machineState='id=? AND exercise_id IS ? AND name=? AND muscle=? AND description=? AND status=? AND settings_json=? AND availability_revision=?';
@@ -106,13 +109,18 @@ function failure(e:unknown,syncing=false){
  console.error({event:syncing?'iron.sync.request_failed':'iron.gym.request_failed'});
  return reply({error:'Impossibile completare l’operazione. I dati inseriti sono ancora disponibili: riprova.'},503);
 }
-async function current(db:D1Database,who:GymIdentity):Promise<Member>{
- let m=who.provider==='password'?await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE id=?',who.memberId!):who.provider==='google'?await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE id=? AND google_subject=?',who.memberId!,who.authId):await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE auth_id=?',who.authId);
+async function current(db:D1Database,who:GymIdentity,day?:string):Promise<Member>{
+ const selector=who.provider==='password'?'id=?':who.provider==='google'?'id=? AND google_subject=?':'auth_id=?';
+ const args=who.provider==='password'?[who.memberId!]:who.provider==='google'?[who.memberId!,who.authId]:[who.authId];
+ const lookup=()=>day
+  ?first<Member>(db,`SELECT ${currentMemberFields} FROM ${membersWithCoverage(selector)} AS members`,day,...args)
+  :first<Member>(db,`SELECT ${accountFields} FROM members WHERE ${selector}`,...args);
+ let m=await lookup();
  if(!m&&who.provider==='chatgpt'){const invited=await first<Member&{auth_id:string|null}>(db,'SELECT * FROM members WHERE email=?',who.email);
   if(invited&&!invited.auth_id&&invited.status==='active'){
    if(invited.app_access_blocked)throw appAccessBlockedError(invited.id);
    await db.prepare("UPDATE members SET auth_id=? WHERE id=? AND auth_id IS NULL AND status='active' AND app_access_blocked=0").bind(who.authId,invited.id).run();
-   m=await first<Member>(db,'SELECT '+currentMemberFields+' FROM members WHERE auth_id=?',who.authId);
+   m=await lookup();
   }}
  if(!m)throw new Problem(403,'La tua email non è ancora abilitata. Chiedi alla palestra di aggiungerti agli iscritti.');
  if(m.status!=='active')throw new Problem(403,'Il tuo accesso è sospeso. Contatta la palestra.');
@@ -152,16 +160,16 @@ export async function GET(req:Request){try{
  const who=await requireGymIdentity(req.headers),db=database();const initialized=!!await first(db,'SELECT id FROM gym WHERE id=?','main');
  const base={initialized,identity:{name:who.name,email:who.email},members:[],exercises:[],workouts:[],items:[],annotations:[],entries:[],adminWorkouts:[],machines:[],machineSettings:[]};
  if(!initialized)return reply(base);
- const m=await current(db,who),params=new URL(req.url).searchParams,selected=params.get('member')||m.id;
+ const today=romeDate(),m=await current(db,who,today),params=new URL(req.url).searchParams,selected=params.get('member')||m.id;
  if(params.has('templates')){
   requireStaff(m,'workouts');
-  return reply(await readWorkoutLibrary(db,params.get('templates')));
+  return reply(await readWorkoutLibrary(db,params.get('templates'),params.get('before')));
  }
- if(params.get('access')==='1')return reply({memberId:m.id,subscriptionExpiresOn:m.subscription_expires_on??null});
+ if(params.get('access')==='1')return reply({memberId:m.id,subscriptionExpiresOn:m.subscription_expires_on??null,
+  subscriptionStartsOn:m.subscription_starts_on??undefined,subscriptionType:m.subscription_type??undefined});
  if(params.get('expiredBlock')==='1'){
   requireStaff(m,'bulkAccess');
-  const today=romeDate();
-  const eligible=await first<{count:number}>(db,`SELECT (${expiredMemberCount}) AS count`,today,today);
+  const eligible=await first<{count:number}>(db,`SELECT (${expiredMemberCount}) AS count`,today,today,today);
   return reply({count:eligible?.count??0});
  }
  if(params.has('machineHistory')){
@@ -171,8 +179,9 @@ export async function GET(req:Request){try{
   return reply({interventions:await machineInterventions(db,machineId)});
  }
  if(params.has('adminList')){
-  requireStaff(m,params.get('adminList')==='members'?'members':'workouts');
-  return reply(await readAdminList(db,params));
+  const list=adminListKind(params);
+  requireStaff(m,list==='members'||list==='invite'?'members':'workouts');
+  return reply(await readAdminList(db,params,list));
  }
  const ownData=selected===m.id;
  if(params.has('sessionHistory')||params.has('sessionDetail')){
@@ -188,7 +197,9 @@ export async function GET(req:Request){try{
   if(!ownData)throw new Problem(403,'I promemoria sono personali.');
   return reply(await readWorkoutReminderSettings(db,m.id));
  }
- const target=await first<Member>(db,'SELECT '+(restrictedTrainer?'id,name,email,role,status,created_at':publicMemberFields)+' FROM members WHERE id=?',selected);
+ const target=ownData?{...m,has_profile_photo:undefined}:restrictedTrainer
+  ?await first<Member>(db,'SELECT id,name,email,role,status,created_at FROM members WHERE id=?',selected)
+  :await first<Member>(db,`SELECT ${publicMemberFields} FROM ${membersWithCoverage('id=?')} AS members`,today,selected);
  if(!target)throw new Problem(404,'Iscritto non trovato.');
  if(params.has('variant')){
   if(!ownData)throw new Problem(403,'I carichi personali sono disponibili solo al tuo account.');
@@ -217,7 +228,7 @@ export async function GET(req:Request){try{
  const entryQuery=`${entriesForMember(ownData)} ORDER BY ${newestEntryOrder}${compact?' LIMIT '+recentHistorySize:''}`;
  const [exercises,workouts,items,entries,annotations,machineSettings]=await db.batch([
   db.prepare('SELECT * FROM exercises WHERE owner_id IS NULL OR owner_id=? ORDER BY name').bind(restrictedTrainer?null:selected),
-  db.prepare(`SELECT w.*,${scheduleColumns} FROM workouts w
+  db.prepare(`SELECT w.*,${scheduleColumns},(SELECT COUNT(*) FROM workout_items wi WHERE wi.workout_id=w.id) AS item_count FROM workouts w
    LEFT JOIN workout_schedule s ON s.workout_id=w.id AND (?=1 OR w.official=1)
    WHERE w.member_id=? AND (?=0 OR w.official=1) ORDER BY w.archived,w.updated_at DESC`).bind(ownData?1:0,selected,Number(restrictedTrainer)),
   db.prepare(`SELECT ${workoutItemFields} FROM workout_items i JOIN workouts w ON w.id=i.workout_id WHERE w.member_id=? AND (?=0 OR w.official=1) ${compatibleItems} ORDER BY i.position`).bind(selected,Number(restrictedTrainer)),
@@ -227,8 +238,13 @@ export async function GET(req:Request){try{
    db.prepare('SELECT * FROM machine_settings WHERE member_id=?').bind(selected),
   ]:[]),
  ]);
+ // Only the owner's snapshot can replace the personal offline copy. Staff also
+ // request a compact snapshot to match CSV rows against a recipient's catalog.
+ if(ownData && params.get('snapshot')==='1' && (workouts.results as WorkoutScheduleRow[]).reduce((sum,w)=>sum+(w.item_count??0),0)!==items.results.length){
+  throw new Problem(409,incompleteWorkoutMessage,'advanced_workout_requires_update');
+ }
  const [personalGoals,progressionReferences]=ownData&&compact ? await Promise.all([
-  readPersonalGoals(db,m.id,romeDate(),params.get('snapshot')==='1'),readProgressionReferences(db,m.id),
+  readPersonalGoals(db,m.id,romeDate(),true),readProgressionReferences(db,m.id),
  ]) : [];
  const [adminData,historySummary,workoutCalendar,calendarSessions,trainingSessions]=await Promise.all([
   m.role==='admin'?compact?(params.get('admin')==='1'?readAdminDashboard(db,m):undefined):readLegacyAdminLists(db,m):undefined,
@@ -236,7 +252,7 @@ export async function GET(req:Request){try{
   ownData?readWorkoutCalendar(db,m.id):undefined,
   ownData?readCalendarSessions(db,m.id):undefined,
   // Calendar data and session history share ownership across every access path.
-  ownData&&compact?readWorkoutSessionHistory(db,m.id).then(result=>result.sessions):undefined,
+  ownData&&compact?readRecentWorkoutSessions(db,m.id):undefined,
  ]);
  return reply({...base,...adminData,member:m,selectedMember:target,personalGoals,progressionReferences,
   machines:(await rows<MachineRow>(db,'SELECT * FROM machines ORDER BY name')).map(machineFromRow),exercises:exercises.results,
@@ -271,10 +287,10 @@ export async function POST(req:Request){
   await confirmMemberAccessChange(req,who,currentPassword);
   const today=romeDate();
   const scope=`${expiredMemberScope} AND ${activeAdmin} AND (${expiredMemberCount})=?`;
-  const conditions=[today,today,m.id,today,today,expectedCount];
+  const conditions=[today,today,today,m.id,today,today,today,expectedCount];
   // Both writes in the transaction check the reviewed count and the actor's current access.
   const [authority,,updated]=await db.batch([
-   db.prepare(`SELECT ${activeAdmin} AS allowed,(${expiredMemberCount}) AS count`).bind(m.id,today,today),
+   db.prepare(`SELECT ${activeAdmin} AS allowed,(${expiredMemberCount}) AS count`).bind(m.id,today,today,today),
    db.prepare(`INSERT INTO member_access_audit ${memberAccessAuditFields}
     SELECT ?||':'||id,?,id,role,role,status,status,app_access_blocked,1,?
     FROM members WHERE ${scope}`).bind(id(),m.id,now(),...conditions),
@@ -569,7 +585,7 @@ export async function POST(req:Request){
   const p=z.object({id:clean.optional(),version:z.number().int().optional(),memberId:clean,official:z.boolean(),title:clean.min(2).max(100),description:text.default(''),
    variantOfWorkoutId:clean.min(1).max(100).optional(),useDefaultVariantTitle:z.boolean().optional(),
    items:z.array(z.object({id:clean.optional(),sourceItemId:clean.min(1).optional(),exerciseId:clean,machineId:clean.min(1).nullable().optional(),sets:z.number().int().min(1).max(100),reps:clean.min(1).max(40),weight:weight.nullable(),notes:text.default(''),description:text.default(''),advanced:workoutItemAdvancedSchema.nullable().optional()})).min(1,'Aggiungi almeno un esercizio.').max(60),
-   advancedFormat:z.literal(1).optional(),
+   advancedFormat:z.literal(1).optional(),baseItemCount:z.number().int().positive().optional(),
    schedule:workoutScheduleChangeSchema.optional(),
   }).parse(body);
   if(p.official)requireStaff(m,'workouts');if(!p.official&&p.memberId!==m.id)throw new Problem(403,'Le schede personali possono essere create solo per te.');
@@ -602,6 +618,10 @@ export async function POST(req:Request){
    if(invalidProgram)throw new Problem(400,invalidProgram);
    const inherited=p.items.flatMap(item=>item.sourceItemId?[item.sourceItemId]:[]);
    if(new Set(inherited).size!==inherited.length||inherited.some(sourceId=>!sourceItems.has(sourceId)))throw new Problem(409,'La scheda di origine è stata aggiornata. Riapri la variante.');
+   if(p.id&&unverifiedWorkoutBase(old,known.length,p.baseItemCount) ||
+      variantSource&&unverifiedWorkoutBase([...sourceItems.values()],inherited.length,p.baseItemCount)){
+    throw new Problem(409,incompleteWorkoutMessage,'incomplete_workout_base');
+   }
    const machineList=await rows<Machine>(db,'SELECT * FROM machines'),machineMap=new Map(machineList.map(machine=>[machine.id,machine])),oldItems=new Map(old.map(item=>[item.id,item]));
    const itemsWithMachines=p.items.map(item=>{
     const previous=item.id?oldItems.get(item.id):item.sourceItemId?sourceItems.get(item.sourceItemId):undefined;

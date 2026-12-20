@@ -19,7 +19,7 @@ export async function GET(req:Request) {
   switch(params.get('view')){
    case 'memberships':return authReply(await readMembershipPeriods(db,member,params.get('member'),params.get('before')));
    case 'dashboard':return authReply(await managementDashboard(db,member));
-   case 'announcements':return authReply(await readAnnouncements(db,member,params.get('manage')==='1'));
+   case 'announcements':return authReply(await readAnnouncements(db,member,params.get('manage')==='1',params.get('before')));
    default:return authReply({error:'Vista non disponibile.'},400);
   }
  }catch(error){return failure(error);}

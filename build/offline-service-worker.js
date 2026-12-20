@@ -182,16 +182,23 @@ function sendWorkoutCommand(client, command, timeout, type = 'WORKOUT_NOTIFICATI
   });
 }
 
+const reminderDestinations = {
+  invites: {path: '/#inviti-richieste=1', command: 'OPEN_INVITE_REQUESTS'},
+  calendar: {path: '/#calendario=1', command: 'OPEN_WORKOUT_CALENDAR'},
+  announcements: {path: '/#comunicazioni=1', command: 'OPEN_GYM_ANNOUNCEMENTS'},
+};
+
 function openReminder(event, destination) {
   event.notification.close();
   event.waitUntil((async () => {
-    const target = new URL(destination === 'invites' ? '/#inviti-richieste=1' : destination==='calendar' ? '/#calendario=1' : '/', self.location.origin);
+    const route = reminderDestinations[destination];
+    const target = new URL(route?.path ?? '/', self.location.origin);
     const clients = await self.clients.matchAll({type: 'window', includeUncontrolled: true});
     const client = clients.find(window => ['/', shell].includes(new URL(window.url).pathname));
     if (client) {
       try {
         await client.focus();
-        if (!destination || await sendWorkoutCommand(client,null,750,destination==='invites'?'OPEN_INVITE_REQUESTS':'OPEN_WORKOUT_CALENDAR')) return;
+        if (!route || await sendWorkoutCommand(client, null, 750, route.command)) return;
       } catch {
         // A window can close between discovery and the tap.
       }
@@ -206,7 +213,8 @@ self.addEventListener('notificationclick', event => {
     return;
   }
   if (event.notification.data?.type === 'IRON_REMINDER') {
-    openReminder(event,event.notification.tag?.startsWith('iron-reminder-workout-')?'calendar':undefined);
+    const tag=event.notification.tag??'';
+    openReminder(event,tag.startsWith('iron-reminder-workout-')?'calendar':tag.startsWith('iron-reminder-announcement-')?'announcements':undefined);
     return;
   }
   if (event.notification.tag !== 'iron-house-training') return;

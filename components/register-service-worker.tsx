@@ -80,6 +80,8 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
     let revision = 0;
     let registering = false;
     let updateCheckedAt = -Infinity;
+    let retryInstall = true;
+    let retryTimer: number | undefined;
 
     async function refresh() {
       if (disposed) return;
@@ -91,31 +93,59 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
       setReadiness(ready ? 'ready' : registration?.installing || registering ? 'preparing' : 'unavailable');
     }
 
-    function onUpdate() {
-      installing?.removeEventListener('statechange', refresh);
-      installing = registration?.installing ?? null;
-      installing?.addEventListener('statechange', refresh);
+    // The online event may precede a rejected registration or a redundant
+    // worker. Retry at most once until the next reconnection.
+    function retryFirstInstall() {
+      if (disposed || workers.controller || !retryInstall || !navigator.onLine) return;
+      retryInstall = false;
+      retryTimer = window.setTimeout(() => {
+        if (!workers.controller && navigator.onLine) void register('check');
+      }, 1000);
+    }
+
+    function onStateChange() {
       void refresh();
+      if (installing?.state === 'redundant') retryFirstInstall();
+    }
+
+    function onUpdate() {
+      installing?.removeEventListener('statechange', onStateChange);
+      installing = registration?.installing ?? null;
+      installing?.addEventListener('statechange', onStateChange);
+      void refresh();
+    }
+
+    async function install() {
+      const result = await workers.register('/sw.js', {updateViaCache: 'none'});
+      if (disposed) return;
+      registration?.removeEventListener('updatefound', onUpdate);
+      registration = result;
+      registration.addEventListener('updatefound', onUpdate);
+      onUpdate();
     }
 
     async function register(mode: 'initial' | 'check' | 'repair') {
       if (registering || disposed) return;
+      window.clearTimeout(retryTimer);
       registering = true;
       if (mode === 'repair' || !workers.controller) setReadiness('preparing');
       try {
-        if (!registration) {
-          const result = await workers.register('/sw.js', {updateViaCache: 'none'});
-          if (disposed) return;
-          registration = result;
-          registration.addEventListener('updatefound', onUpdate);
-          onUpdate();
+        // After a failed first install the browser removes the registration.
+        // Calling update() on the retained object would always fail.
+        if (!registration?.active && !registration?.installing && !registration?.waiting) {
+          await install();
         } else if (mode !== 'initial' && !registration.installing && !registration.waiting) {
           updateCheckedAt = performance.now();
-          await registration.update();
+          try {
+            await registration.update();
+          } catch (error) {
+            if (disposed || !(error instanceof DOMException) || error.name !== 'InvalidStateError') throw error;
+            await install();
+          }
         }
         if (mode === 'repair' && workers.controller) await checkOfflineCache(workers.controller, true);
       } catch {
-        // Readiness is still measured against the actual controlling worker.
+        retryFirstInstall();
       } finally {
         registering = false;
         void refresh();
@@ -124,7 +154,12 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
 
     function onReturn() {
       void refresh();
-      if (navigator.onLine && performance.now() - updateCheckedAt >= updateInterval) void register('check');
+      if (navigator.onLine && (!workers.controller || performance.now() - updateCheckedAt >= updateInterval)) void register('check');
+    }
+
+    function onOnline() {
+      retryInstall = true;
+      onReturn();
     }
 
     function onVisibility() {
@@ -134,16 +169,17 @@ export function RegisterServiceWorker({children}: {children: ReactNode}) {
     retryRef.current = () => void register('repair');
     workers.addEventListener('controllerchange', refresh);
     window.addEventListener('focus', onReturn);
-    window.addEventListener('online', onReturn);
+    window.addEventListener('online', onOnline);
     document.addEventListener('visibilitychange', onVisibility);
     void register('initial');
     return () => {
       disposed = true;
+      window.clearTimeout(retryTimer);
       workers.removeEventListener('controllerchange', refresh);
       registration?.removeEventListener('updatefound', onUpdate);
-      installing?.removeEventListener('statechange', refresh);
+      installing?.removeEventListener('statechange', onStateChange);
       window.removeEventListener('focus', onReturn);
-      window.removeEventListener('online', onReturn);
+      window.removeEventListener('online', onOnline);
       document.removeEventListener('visibilitychange', onVisibility);
       retryRef.current = () => {};
     };

@@ -15,6 +15,9 @@ def check_pwa_smoke(playwright, engines, origin, directory, password, start_serv
                                               reduced_motion="reduce",
                                               ignore_https_errors=True) as context:
             page = context.pages[0] if context.pages else context.new_page()
+            script_violations = []
+            page.on("console", lambda message: script_violations.append(message.text[:200])
+                    if "script-src" in message.text and "eval" in message.text.lower() else None)
             page.clock.set_fixed_time(MONDAY_IN_ROME)
             page.goto(origin)
             help_button = page.get_by_role("button", name="Prima volta o password dimenticata?")
@@ -34,6 +37,7 @@ def check_pwa_smoke(playwright, engines, origin, directory, password, start_serv
             login(page, 3, password)
             expect(page.get_by_role("heading", name="Il tuo allenamento", exact=True)).to_be_visible()
             today = schedule_smoke_workout(page)
+            assert not script_violations, script_violations
             enable_personal_copy(page)
             expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible(timeout=20000)
 

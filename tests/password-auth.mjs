@@ -124,7 +124,9 @@ try{
  }));
  equal((await memberAccess({subscription_type:'Prova'})).status,200,'ordinary profile edits do not ask for password');
  equal((await memberAccess({status:'suspended'})).status,403,'changing access needs reauthentication');
- equal((await memberAccess({status:'suspended',currentPassword:'wrong password'})).status,401,'incorrect confirmation fails');
+ const deniedChange=await memberAccess({status:'suspended',currentPassword:'wrong password'});
+ equal(deniedChange.status,401,'incorrect confirmation fails');
+ equal((await deniedChange.json()).code,'reauthentication_failed','a failed password confirmation does not revoke the current session');
  equal(db.prepare('SELECT count(*) n FROM member_access_audit').get().n,0,'no audit entry for rejected or ordinary edits');
  equal((await memberAccess({status:'suspended',currentPassword:pw})).status,200,'password confirmation suspends access');
  const change=db.prepare('SELECT actor_member_id,subject_member_id,previous_role,new_role,previous_status,new_status FROM member_access_audit').get();

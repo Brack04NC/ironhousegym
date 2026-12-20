@@ -8,7 +8,7 @@ import {expiryStatus, formatMemberExpiryDate, MEMBER_EXPIRY_SOON_DAYS} from '@/l
 import styles from './member-roster.module.css';
 
 export const defaultRosterFilters: MemberRosterFilters = {
-  subscriptionExpiry: 'all', medicalExpiry: 'all', badge: 'all', appAccess: 'all', role: 'all',
+  subscriptionExpiry: 'all', medicalExpiry: 'all', badge: 'all', appAccess: 'all', role: 'all', status: 'all',
 };
 
 const expiryOptions = [
@@ -24,6 +24,9 @@ const rosterFilters = [
   ]},
   {key: 'appAccess', label: 'Blocco WebApp', options: [
     ['all', 'Tutti gli accessi'], ['allowed', 'Senza blocco manuale'], ['blocked', 'Bloccati manualmente'],
+  ]},
+  {key: 'status', label: 'Stato iscritto', options: [
+    ['all', 'Tutti gli stati'], ['active', 'Attivi'], ['suspended', 'Sospesi'],
   ]},
   {key: 'role', label: 'Ruolo iscritto', options: [
     ['all', 'Tutti i ruoli'], ['user', 'Atleti'], ['admin', 'Amministratori'],
@@ -53,11 +56,12 @@ function Status({tone, children}: {tone: Tone; children: ReactNode}) {
   return <span className={styles.status} data-tone={tone}>{children}</span>;
 }
 
-export function MemberExpiry({expiresOn, today}: {expiresOn?: string | null; today: string}) {
+export function MemberExpiry({expiresOn, startsOn, today}: {expiresOn?: string | null; startsOn?: string | null; today: string}) {
   const status = expiryStatus(expiresOn, today);
   return <span className={styles.detail}>
-    <Status tone={status}>{expiresOn === today ? 'Scade oggi' : expiryLabels[status]}</Status>
+    {(expiresOn || !startsOn) && <Status tone={status}>{expiresOn === today ? 'Scade oggi' : expiryLabels[status]}</Status>}
     {expiresOn && status !== 'missing' && <time dateTime={expiresOn}>{formatMemberExpiryDate(expiresOn)}</time>}
+    {startsOn && <span>Programmato dal <time dateTime={startsOn}>{formatMemberExpiryDate(startsOn)}</time></span>}
   </span>;
 }
 

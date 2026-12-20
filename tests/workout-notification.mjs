@@ -128,4 +128,19 @@ listeners.get('notificationclick')({
 await openedFromApp;
 assert.deepEqual(calls.map(([type]) => type), ['close','focus','message']);
 assert.equal(calls[2][1].type, 'OPEN_INVITE_REQUESTS');
+async function openAnnouncement(){
+  calls.length=0;
+  let ready;
+  listeners.get('notificationclick')({
+    notification:{data:{type:'IRON_REMINDER'},tag:'iron-reminder-announcement-'+crypto.randomUUID(),close(){calls.push(['close']);}},
+    waitUntil(promise){ready=promise;},
+  });
+  await ready;
+}
+await openAnnouncement();
+assert.deepEqual(calls.map(([type])=>type),['close','focus','message']);
+assert.equal(calls[2][1].type,'OPEN_GYM_ANNOUNCEMENTS');
+clients=[];
+await openAnnouncement();
+assert.equal(calls.at(-1)[1].href,origin+'/#comunicazioni=1');
 console.log('Comandi della notifica verificati con app attiva, sospesa e chiusa.');

@@ -13,6 +13,7 @@ const {outputFiles}=await build({
     export * from './lib/workout-calendar-push.ts';
     export * from './lib/offline-model.ts';
     export * from './lib/member-expiry.ts';
+    export {romeDayStart} from './lib/training-insights.ts';
   `,resolveDir:process.cwd()},bundle:true,format:'esm',platform:'node',write:false,
   plugins:[{name:'d1-test',setup(builder){
     builder.onResolve({filter:/^cloudflare:workers$/},()=>({path:'env',namespace:'test'}));
@@ -77,18 +78,22 @@ assert.deepEqual(deriveWorkoutOccurrences([program],calendar,today,tomorrow,toda
 assert.equal(deriveWorkoutOccurrences([{...program,archived:1}],calendar,today,tomorrow,today).length,0);
 const completed={id:'s',occurrenceDate:today,workoutId:'w',title:'Dorso',startedAt:tomorrow+'T13:00:00.000Z',status:'completed'};
 assert.equal(deriveWorkoutOccurrences([program],calendar,tomorrow,tomorrow,tomorrow,[completed])[0].state,'completed');
-const offlineChange=mutationSchema.parse({...body,targetDate:following,reminder:null});
+const offlineChange=mutationSchema.parse({...body,targetDate:tomorrow,reminder:null});
 const conflict={
   operationId:crypto.randomUUID(),createdAt:new Date().toISOString(),body:offlineChange,
   error:{message:'Aggiornato altrove.',status:409,code:'calendar_occurrence_conflict'},
 };
 const data={member:{id:'athlete'},workouts:[program],workoutCalendar:calendar,entries:[],items:[],exercises:[],annotations:[]};
-const queue={ownerId:'athlete',snapshot:data,queue:[conflict]};
+const lastMove={operationId:crypto.randomUUID(),createdAt:new Date().toISOString(),
+  body:mutationSchema.parse({...body,targetDate:following,reminder:'20:15',expectedRevision:1})};
+const queue={ownerId:'athlete',snapshot:data,queue:[conflict,lastMove]};
 assert.equal(deviceState(queue).data.workoutCalendar.exceptions[0].targetDate,following);
+assert.deepEqual(deviceState(queue).issues[0].localDetails,[api.formatMemberExpiryDate(following),'20:15']);
 assert.equal(deviceState(queue).issues[0].canReapply,true);
 assert.equal(nextOperation(queue),undefined);
 assert.equal(resolveIssue(queue,conflict.operationId,'local').pending,1);
 assert.equal(queue.queue[0].body.expectedRevision,1);
+assert.equal(queue.queue[0].body.reminder,'20:15');
 const retained=await changeWorkoutOccurrence(db,'athlete',queue.queue[0].operationId,queue.queue[0].body);
 assert.equal(retained.status,200);
 assert.equal((await readWorkoutCalendar(db,'athlete')).exceptions[0].targetDate,following);
@@ -98,6 +103,42 @@ assert.equal(deriveWorkoutOccurrences([program],await readWorkoutCalendar(db,'at
 const restored=await changeWorkoutOccurrence(db,'athlete',crypto.randomUUID(),{...body,expectedRevision:3,targetDate:today,reminder:null});
 assert.equal(restored.status,200);
 
+// Offline rescheduling started before midnight in Rome. Since then the
+// trainer changed the weekly plan. Preserve the historical occurrence.
+const yesterday=addCalendarDays(today,-1);
+const past=addCalendarDays(today,-2);
+const oldMask=1<<((isoWeekday+5)%7);
+sql.prepare("UPDATE workout_schedule_periods SET since=? WHERE workout_id='w'").run(api.romeDayStart(today));
+sql.prepare("INSERT INTO workout_schedule_periods (workout_id,revision,weekday_mask,since) VALUES ('w',0,?,?)")
+  .run(oldMask,api.romeDayStart(yesterday));
+const delayed={...body,sourceDate:yesterday,targetDate:today};
+const rejected={ownerId:'athlete',snapshot:data,queue:[{
+  operationId:crypto.randomUUID(),body:delayed,error:{status:400,code:'calendar_occurrence_unavailable'},
+}]};
+assert.equal(nextOperation(rejected),undefined);
+api.reconcileLegacyQueue(rejected);
+assert.deepEqual(nextOperation(rejected).body,delayed);
+assert.equal((await changeWorkoutOccurrence(db,'athlete',crypto.randomUUID(),{...delayed,sourceDate:past})).status,409);
+assert.equal((await changeWorkoutOccurrence(db,'athlete',crypto.randomUUID(),{...delayed,targetDate:past})).status,400);
+const delayedId=nextOperation(rejected).operationId;
+const delayedReceipt=await changeWorkoutOccurrence(db,'athlete',delayedId,delayed);
+assert.equal(delayedReceipt.status,200);
+assert.deepEqual(await (await changeWorkoutOccurrence(db,'athlete',delayedId,delayed)).json(),await delayedReceipt.json());
+const staleMove=await changeWorkoutOccurrence(db,'athlete',crypto.randomUUID(),{...delayed,targetDate:tomorrow});
+assert.equal((await staleMove.json()).code,'calendar_occurrence_conflict');
+sql.prepare(`INSERT INTO workout_sessions (id,member_id,workout_id,workout_version,title,started_at,occurrence_date,plan_json,planned_steps,mutation_id)
+  VALUES ('past','athlete','w',1,'Dorso',?,?,'[]',1,'started')`).run(api.romeDayStart(today),yesterday);
+const busy=await changeWorkoutOccurrence(db,'athlete',crypto.randomUUID(),{...delayed,targetDate:tomorrow,expectedRevision:1});
+assert.equal((await busy.json()).code,'calendar_occurrence_unavailable');
+sql.exec("DELETE FROM workout_sessions WHERE id='past'");
+sql.prepare("DELETE FROM workout_calendar_exceptions WHERE workout_id='w' AND source_date=?").run(yesterday);
+
+const wrangler=JSON.parse(await readFile('wrangler.json','utf8'));
+assert.equal(api.workoutReminderCron,'*/2 * * * *');
+for(const config of [wrangler,wrangler.env.staging,wrangler.env.production]){
+  assert.ok(config.triggers.crons.includes(api.workoutReminderCron));
+  assert.ok(config.triggers.crons.includes('*/5 * * * *'));
+}
 assert.deepEqual(workoutReminderWindows(Date.parse('2026-03-29T01:00:00Z')),[{date:'2026-03-29',lower:'01:45',upper:'03:00'}]);
 assert.deepEqual(workoutReminderWindows(Date.parse('2026-03-29T22:05:00Z')),[
   {date:'2026-03-30',lower:'00:00',upper:'00:05'},{date:'2026-03-29',lower:'23:50',upper:'23:59'},
@@ -138,5 +179,60 @@ try{
     VALUES ('active','athlete','w',1,'Dorso',?,'in_progress',?,'[]',1,'session')`).run(dueDate+'T17:00:00Z',dueDate);
   await dispatchWorkoutReminders(env,queuedTime+86400000);
   assert.equal(sends.length,1);
+
+  sql.exec('DELETE FROM workout_calendar_exceptions; DELETE FROM workout_sessions');
+  // The old Worker omitted attempt state after sending. Upgraded dispatch must leave that receipt final.
+  sql.prepare(`INSERT INTO workout_reminder_dispatches (endpoint,workout_id,source_date,due_date,claim)
+    VALUES (?,'w',?,?,'legacy')`).run(endpoint,dueDate,dueDate);
+  await dispatchWorkoutReminders(env,queuedTime);
+  assert.equal(sends.length,1);
+  sql.exec("DELETE FROM workout_reminder_dispatches WHERE claim='legacy'");
+  globalThis.fetch=async()=>new Response(null,{status:503});
+  assert.equal((await dispatchWorkoutReminders(env,queuedTime)).retry,1);
+  sql.exec("UPDATE push_subscriptions SET workout_reminders=0");
+  assert.equal((await dispatchWorkoutReminders(env,queuedTime+120000)).retry,0);
+  sql.exec("UPDATE push_subscriptions SET workout_reminders=1");
+  globalThis.fetch=async()=>new Response(null,{status:201});
+  assert.equal((await dispatchWorkoutReminders(env,queuedTime+240000)).sent,1);
+  assert.equal((await dispatchWorkoutReminders(env,queuedTime+360000)).sent,0);
+
+  const original=sql.prepare('SELECT * FROM push_subscriptions').get();
+  const insert=sql.prepare(`INSERT INTO push_subscriptions
+    (endpoint,member_id,session_hash,auth,p256dh,morning,evening,workout_reminders) VALUES (?,'athlete','active',?,?,0,0,1)`);
+  const outcomes=new Map();
+  async function saturation(count,unavailable,time){
+    sql.exec('DELETE FROM push_subscriptions');
+    sql.prepare("INSERT OR REPLACE INTO workout_reminder_preferences(member_id,time) VALUES ('athlete',?)").run(time);
+    for(let i=0;i<count;i++)insert.run(endpoint+'-'+String(i).padStart(3,'0'),original.auth,original.p256dh);
+    outcomes.clear();
+    globalThis.fetch=async target=>{
+      const key=Number(target.slice(-3));
+      outcomes.set(key,(outcomes.get(key)??0)+1);
+      return new Response(null,{status:key<unavailable?503:201});
+    };
+    const summaries=[];
+    for(let i=0;i<9;i++){
+      const tick=queuedTime+i*120000;
+      const before=[...outcomes.values()].reduce((a,b)=>a+b,0);
+      // The first scheduled job can be delivered twice by the platform.
+      const current=await Promise.all(Array.from({length:i===0?2:1},()=>dispatchWorkoutReminders(env,tick)));
+      assert.ok([...outcomes.values()].reduce((a,b)=>a+b,0)-before<=30);
+      if(unavailable===30&&i===1)assert.equal(outcomes.get(30),1);
+      summaries.push(...current);
+    }
+    return summaries;
+  }
+  for(const [count,time] of [[121,'18:00'],[91,'18:01']]){
+    await saturation(count,0,time);
+    assert.equal(outcomes.size,count);
+    assert.ok([...outcomes.values()].every(value=>value===1));
+  }
+  const failures=await saturation(31,30,'18:00');
+  assert.equal(outcomes.get(30),1);
+  assert.equal(failures.reduce((sum,row)=>sum+row.exhausted,0),30);
+  assert.equal(sql.prepare('SELECT count(*) AS n FROM workout_reminder_dispatches WHERE attempts=3 AND delivered=0').get().n,30);
+  const overloaded=await saturation(241,0,'18:00');
+  assert.equal(outcomes.size,240);
+  assert.equal(overloaded.reduce((sum,row)=>sum+row.expired,0),1);
 }finally{globalThis.fetch=actualFetch;}
 console.log('Calendario: spostamenti, ripristino, idempotenza, conflitti, ora legale e invio programmato verificati.');

@@ -2,6 +2,7 @@ import {z} from 'zod';
 import {first,rows} from './gym-db';
 import {saveGymOperation} from './gym-operation';
 import {addCalendarDays,romeDate} from './member-expiry';
+import {romeDayStart} from './training-insights';
 import {calendarChangeSchema,calendarReminderOverride,calendarReminderTime,defaultWorkoutReminderTime,projectedException,
   type CalendarException,type CalendarPeriod,type CalendarSession,type WorkoutCalendarState,type WorkoutReminderSettings} from './workout-calendar';
 
@@ -39,14 +40,16 @@ export function changeWorkoutOccurrence(db:D1Database,memberId:string,operationI
   const p=calendarChangeSchema.parse(body);
   const today=romeDate();
   return saveGymOperation(db,memberId,operationId,'workout-occurrence',p,async commit=>{
-    const current=await first<CalendarException>(db,`SELECT ${calendarColumns}
-      FROM workout_calendar_exceptions x JOIN workouts w ON w.id=x.workout_id WHERE w.member_id=? AND x.workout_id=? AND x.source_date=?`,
-      memberId,p.workoutId,p.sourceDate);
-    const workingDate=current?current.targetDate ?? p.sourceDate:p.sourceDate;
     const restoring=p.targetDate===p.sourceDate;
-    if((p.targetDate!==null&&!restoring&&p.targetDate<today)||workingDate<today&&!restoring) {
+    if(p.targetDate!==null&&!restoring&&p.targetDate<today) {
       return calendarReply({error:'Scegli una nuova data da oggi in poi.',code:'calendar_occurrence_unavailable'},400);
     }
+    // A queued move may arrive after midnight. Check the original slot
+    // against the same end-of-day schedule used by the Italian calendar.
+    const historical=p.sourceDate<today;
+    const mask=historical?`(SELECT p.weekday_mask FROM workout_schedule_periods p
+      WHERE p.workout_id=w.id AND p.since<? ORDER BY p.since DESC,p.revision DESC LIMIT 1)`:'r.weekday_mask';
+    const periodEnd=historical?[romeDayStart(addCalendarDays(p.sourceDate,1))]:[];
     const weekdayShift="((CAST(strftime('%w',?) AS INTEGER)+6)%7)";
     const mutationId=crypto.randomUUID();
     const occurrence=projectedException(p);
@@ -56,14 +59,14 @@ export function changeWorkoutOccurrence(db:D1Database,memberId:string,operationI
       LEFT JOIN workout_calendar_exceptions x ON x.workout_id=w.id AND x.source_date=?
       WHERE w.id=? AND w.member_id=? AND w.archived=0 AND ${currentAthlete}
         AND x.revision IS ?
-        AND (x.workout_id IS NOT NULL OR (? >= ? AND (r.weekday_mask & (1 << ${weekdayShift}))<>0))
+        AND (x.workout_id IS NOT NULL OR (${mask} & (1 << ${weekdayShift}))<>0)
         AND EXISTS(SELECT 1 FROM workout_items i WHERE i.workout_id=w.id)
         AND NOT EXISTS (SELECT 1 FROM workout_sessions s
           WHERE s.workout_id=w.id AND s.member_id=w.member_id AND s.occurrence_date=?)
       ON CONFLICT(workout_id,source_date) DO UPDATE SET target_date=excluded.target_date,
         reminder=excluded.reminder,revision=excluded.revision,mutation_id=excluded.mutation_id`)
       .bind(p.sourceDate,p.targetDate,p.reminder,occurrence.revision,mutationId,p.sourceDate,p.workoutId,memberId,
-        p.expectedRevision,p.sourceDate,today,p.sourceDate,p.sourceDate);
+        p.expectedRevision,...periodEnd,p.sourceDate,p.sourceDate);
     return commit([statement],{ok:true,id:p.workoutId,occurrence},200,{
       occurrenceWorkoutId:p.workoutId,sourceDate:p.sourceDate,mutationId,
       onConflict:async ()=>{

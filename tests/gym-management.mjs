@@ -47,6 +47,7 @@ const compiled=await build({
     export {GET as getGym,POST as postGym} from './app/api/gym/route.ts';
     export {GET as getManagement,POST as postManagement} from './app/api/gym/management/route.ts';
     export {addCalendarDays,romeDate} from './lib/member-expiry.ts';
+    export {membersWithCoverage} from './lib/membership-coverage.ts';
   `,resolveDir:process.cwd()},
   bundle:true,write:false,platform:'node',format:'esm',target:'node22',logLevel:'silent',
   plugins:[{name:'d1-test',setup(builder){
@@ -96,11 +97,43 @@ await send('trainer','?adminList=official');
 assert.equal(sql.prepare("SELECT new_staff_role FROM member_access_audit WHERE subject_member_id='desk'").get().new_staff_role,'reception');
 assert.equal((await send('trainer','/management?view=dashboard')).members,null);
 
+// The invitation search belongs to reception, including older installed clients.
+for(const list of ['invite','recipients']){
+  const path='?adminList='+list+'&email=';
+  await send('trainer',path+'athlete@example.test',undefined,403);
+  const known=(await send('desk',path+'ATHLETE@example.test')).member;
+  assert.equal(known.id,'athlete');
+  assert.equal('subscription_type' in known,false);
+  assert.equal((await send('desk',path+'new@example.test')).member,null);
+}
+await send('desk','?adminList=invite',undefined,400);
+const recipients=(await send('trainer','?adminList=recipients&paged=1')).items;
+assert.deepEqual(Object.keys(recipients[0]).sort(),['email','id','name','status']);
+
+sql.exec("UPDATE members SET status='suspended' WHERE id='other'");
+const activeList=await send('desk','?adminList=members&role=user&status=active');
+assert.equal((await send('desk','/management?view=dashboard')).members.active,activeList.total);
+assert.deepEqual(activeList.items.map(m=>m.id),['athlete']);
+assert.equal((await send('desk','?adminList=members&role=user&status=suspended')).items[0].id,'other');
+await send('desk','?adminList=members&status=unknown',undefined,400);
+sql.exec("UPDATE members SET status='active' WHERE id='other'");
+
 const today=api.romeDate(),tomorrow=api.addCalendarDays(today,1);
 const renewal={action:'renew-membership',id:crypto.randomUUID(),memberId:'athlete',subscriptionType:'Mensile',
   startsOn:today,endsOn:api.addCalendarDays(today,30),priceCents:4500,note:'Rinnovo presso il desk',
   correctsId:null,expectedLatestId:null};
 await send('trainer','/management',renewal,403);
+for(const memberId of ['owner','trainer','desk']){
+  const staffPeriod={...renewal,id:crypto.randomUUID(),memberId,priceCents:0};
+  await send('desk','/management',staffPeriod,403);
+  assert.equal(sql.prepare('SELECT COUNT(*) AS n FROM membership_periods WHERE member_id=?').get(memberId).n,0);
+  await send('owner','/management',staffPeriod);
+  await send('desk','/management',{...staffPeriod,id:crypto.randomUUID(),expectedLatestId:staffPeriod.id,correctsId:staffPeriod.id},403);
+  if(memberId!=='desk')await send('desk','/management?view=memberships&member='+memberId,undefined,403);
+  const [self]=(await send(memberId,'/management?view=memberships')).periods;
+  assert.deepEqual([self.note,self.actor_id,self.operator],['',null,null]);
+}
+assert.equal((await send('owner','/management?view=memberships&member=trainer')).periods[0].note,renewal.note);
 await send('desk','/management',renewal);
 await send('desk','/management',renewal);
 await send('desk','/management',{...renewal,priceCents:2},409);
@@ -113,6 +146,46 @@ assert.deepEqual(ledger.periods.map(row=>[row.price_cents,row.corrected]),[[4200
 assert.ok(ledger.periods.every(row=>row.operator==='desk'));
 assert.ok((await send('athlete','/management?view=memberships')).periods.every(row=>row.operator===null&&row.note===''));
 await send('other','/management?view=memberships&member=athlete',undefined,403);
+
+// Project the ledger at the civil day, even for an old profile whose stored
+// end date was incorrectly set to the last future renewal.
+const day=delta=>api.addCalendarDays(today,delta);
+let lastId=null;
+async function period(start,end,subscriptionType,correctsId=null){
+  const payload={...renewal,id:crypto.randomUUID(),memberId:'other',subscriptionType,
+    startsOn:day(start),endsOn:day(end),expectedLatestId:lastId,correctsId};
+  await send('desk','/management',payload);
+  lastId=payload.id;
+  return lastId;
+}
+const coverageOn=delta=>sql.prepare('SELECT effective_expires_on AS expiry,effective_subscription_type AS plan,subscription_starts_on AS next FROM '+api.membersWithCoverage('id=?')).get(day(delta),'other');
+await period(1,10,'Futuro');
+assert.deepEqual({...coverageOn(0)},{expiry:null,plan:null,next:tomorrow});
+assert.equal((await send('owner','?expiredBlock=1')).count,0);
+await period(-30,-1,'Passato');
+await period(2,3,'Sovrapposto');
+const adjacent=await period(11,30,'Prosecuzione');
+sql.prepare("UPDATE members SET subscription_expires_on=? WHERE id='other'").run(day(30));
+assert.deepEqual({...coverageOn(0)},{expiry:day(-1),plan:'Passato',next:tomorrow});
+assert.deepEqual({...coverageOn(1)},{expiry:day(30),plan:'Futuro',next:null});
+assert.deepEqual({...coverageOn(11)},{expiry:day(30),plan:'Prosecuzione',next:null});
+assert.deepEqual(await send('other','?access=1'),{memberId:'other',subscriptionExpiresOn:day(-1),subscriptionType:'Passato',subscriptionStartsOn:tomorrow});
+assert.equal((await send('other')).member.subscription_expires_on,day(-1));
+const expiredRoster=await send('desk','?adminList=members&role=user&subscriptionExpiry=expired');
+assert.deepEqual(expiredRoster.items.map(m=>[m.id,m.subscription_starts_on]),[['other',tomorrow]]);
+assert.equal(expiredRoster.total,1);
+assert.equal((await send('desk','/management?view=dashboard')).members.memberships_expired,1);
+assert.equal((await send('owner','?expiredBlock=1')).count,1);
+assert.equal((await send('owner','',{action:'block-expired-members',expectedCount:1})).count,1);
+assert.equal(sql.prepare("SELECT app_access_blocked FROM members WHERE id='other'").get().app_access_blocked,1);
+sql.exec("UPDATE members SET app_access_blocked=0 WHERE id='other'");
+const fixed=await period(12,30,'Rettifica',adjacent);
+assert.deepEqual({...coverageOn(1)},{expiry:day(10),plan:'Futuro',next:day(12)});
+await period(11,31,'Seconda rettifica',fixed);
+await period(0,0,'Passaggio');
+assert.equal((await send('other')).member.subscription_expires_on,day(31));
+assert.equal((await send('owner','?expiredBlock=1')).count,0);
+assert.equal((await send('desk','/management?view=dashboard')).members.memberships_expired,0);
 
 const notice={action:'publish-announcement',id:crypto.randomUUID(),title:'Orario estivo',body:'La palestra cambia orario.',
   category:'info',startsOn:today,endsOn:null};
@@ -193,6 +266,38 @@ const history=(await send('athlete','?sessionDetail='+queuedBegin.sessionId)).se
 assert.deepEqual([history.plan[0].originalExerciseId,history.plan[0].exerciseId,history.plan[0].targetWeight],
   [machine.exerciseId,'bench',null]);
 assert.equal(history.entries[0].exercise_id,'bench');
+
+// Identical timestamps deliberately force the last ID in the sort tuple to break ties.
+const copyTemplate=sql.prepare(`INSERT INTO workout_templates
+  SELECT ?,creator_id,?,description,program_json,revision,updated_at FROM workout_templates WHERE id=?`);
+const publish=sql.prepare(`INSERT INTO gym_announcements (id,title,body,category,starts_on,created_by,created_at)
+  VALUES (?,'Avviso','Test',?,?,'trainer',?)`);
+for(let i=0;i<100;i++)copyTemplate.run(crypto.randomUUID(),'Modello '+i,savedTemplate.id);
+for(let i=0;i<101;i++)publish.run(crypto.randomUUID(),i%3===0?'urgent':'news',today,startedAt);
+async function readAllPages(user,path,field,sizes){
+  let before=null;
+  const items=[];
+  for(const size of sizes){
+    const page=await send(user,path+(before?'&before='+encodeURIComponent(before):''));
+    assert.equal(page[field].length,size);
+    items.push(...page[field]);
+    before=page.next;
+  }
+  assert.equal(before,null);
+  assert.equal(new Set(items.map(item=>item.id)).size,items.length);
+  return items;
+}
+const templates=await readAllPages('trainer','?templates=1','templates',[100,1]);
+assert.equal((await send('trainer','?templates='+templates.at(-1).id)).template.id,templates.at(-1).id);
+const published=await readAllPages('athlete',news,'announcements',[30,30,30,11]);
+assert.ok(published.slice(0,34).every(item=>item.category==='urgent'));
+assert.ok(published.every(item=>item.starts_on===today&&!item.archived_at&&item.author===null));
+const managed=await readAllPages('trainer',news+'&manage=1','announcements',[100,3]);
+assert.ok(managed.some(item=>item.starts_on===tomorrow));
+assert.ok(managed.some(item=>item.archived_at));
+await send('athlete',news+'&manage=1',undefined,403);
+await send('athlete',news+'&before=bad',undefined,400);
+await send('trainer','?templates=1&before=[]',undefined,400);
 
 sql.close();
 console.log('Permessi staff, rinnovi, comunicazioni, scadenze, modelli e alternative sincronizzate verificati.');

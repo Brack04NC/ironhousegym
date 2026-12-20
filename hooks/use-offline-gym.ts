@@ -3,11 +3,11 @@
 import {useCallback, useEffect, useRef, useState} from 'react';
 import type {GymData} from '@/lib/gym-types';
 import {
-  exportOfflineQueue, forgetOffline, lockOffline, OfflineAccessBlocked, quarantineBlockedAccess, queueOffline, readBlockedOfflineAccess, readOffline,
+  ChangedAccount, exportOfflineQueue, forgetOffline, lockOffline, OfflineAccessBlocked, quarantineBlockedAccess, queueOffline, readBlockedOfflineAccess, readOffline,
   resolveOffline, saveOfflineSnapshot, setOfflineCopyEnabled, syncOffline, type OfflineState,
 } from '@/lib/offline-store';
 
-export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, initiallyBlocked = false) {
+export function useOfflineGym(offlineShell: boolean, expectedOwner: string | undefined, initiallyBlocked: boolean, onExpired: () => void) {
   const [state, setState] = useState<OfflineState | null>(null);
   const [online, setOnline] = useState(true);
   const [ready, setReady] = useState(false);
@@ -20,6 +20,22 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
   const owner = useRef(expectedOwner);
   const accessCheck = useRef({blockedAt: 0, verifiedAt: 0});
   const accessChannel = useRef<BroadcastChannel>(undefined);
+  const [session] = useState(() => new AbortController());
+
+  const suspend = useCallback(async (ownerId?: string) => {
+    session.abort();
+    setState(null);
+    setPendingRecovery(0);
+    setCopyEnabled(false);
+    await lockOffline(ownerId).catch(() => {});
+  }, [session]);
+
+  const expireSession = useCallback(() => {
+    if (accessCheck.current.blockedAt || session.signal.aborted) return;
+    // Drop access to this profile, keeping its queue for a new authenticated read.
+    void suspend(owner.current);
+    onExpired();
+  }, [onExpired, session, suspend]);
 
   const markBlocked = useCallback((detectedAt: number) => {
     if (detectedAt < accessCheck.current.verifiedAt) return;
@@ -86,10 +102,12 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
   }, [offlineShell, expectedOwner, initiallyBlocked, blockAccess, markBlocked]);
 
   const snapshot = useCallback(async (data: GymData, verifiedAt?: number) => {
+    if (session.signal.aborted) return false;
     if (!data.member || data.member.id !== data.selectedMember?.id) return;
     owner.current = data.member.id;
     try {
-      const saved = await saveOfflineSnapshot(data, verifiedAt);
+      const saved = await saveOfflineSnapshot(data, verifiedAt, session.signal);
+      if (session.signal.aborted) return false;
       if (saved.accessBlocked) {
         const detectedAt = await readBlockedOfflineAccess(data.member.id);
         if (detectedAt !== undefined) markBlocked(detectedAt);
@@ -110,7 +128,7 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
         setError('Il browser non ha potuto salvare i dati per l’uso offline.');
       }
     }
-  }, [markBlocked]);
+  }, [markBlocked, session]);
 
   const recover = useCallback(async (ownerId: string, signal: AbortSignal) => {
     const blockedAt = await readBlockedOfflineAccess(ownerId).catch(() => undefined);
@@ -126,6 +144,7 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
   async function changeCopy(data: GymData, enabled: boolean, discard = false) {
     if (!data.member || data.member.id !== data.selectedMember?.id) return;
     await activeSync.current?.catch(() => {});
+    if (session.signal.aborted) return;
     await setOfflineCopyEnabled(data.member.id, enabled, discard);
     setCopyEnabled(enabled);
     if (enabled) await snapshot(data);
@@ -134,10 +153,10 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
 
   const sync = useCallback((ownerId: string) => {
     if (activeSync.current) return activeSync.current;
-    if (accessCheck.current.blockedAt) return Promise.resolve(null);
+    if (accessCheck.current.blockedAt || session.signal.aborted) return Promise.resolve(null);
     setSyncing(true);
     const task = syncOffline(ownerId).then(result => {
-      if (accessCheck.current.blockedAt) return null;
+      if (accessCheck.current.blockedAt || session.signal.aborted) return null;
       setState(result);
       setPendingRecovery(previous => previous ? result?.pending ?? 0 : 0);
       setError('');
@@ -147,7 +166,10 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
         await blockAccess(reason.ownerId ?? ownerId, reason.detectedAt);
         return null;
       }
-      // A revoked or expired session may have locked the local profile.
+      if (reason instanceof ChangedAccount) {
+        expireSession();
+        return null;
+      }
       const result = await readOffline(ownerId).catch(() => null);
       const recovery = !result ? await exportOfflineQueue(ownerId).catch(() => null) : null;
       if (!accessCheck.current.blockedAt) {
@@ -161,10 +183,13 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
     });
     activeSync.current = task;
     return task;
-  }, [blockAccess]);
+  }, [blockAccess, expireSession, session]);
 
   async function enqueue(ownerId: string, body: Record<string, unknown>, operationId?: string) {
-    const result = await queueOffline(ownerId, body, operationId);
+    const result = await queueOffline(ownerId, body, operationId).catch(reason => {
+      if (reason instanceof ChangedAccount) expireSession();
+      throw reason;
+    });
     if (!accessCheck.current.blockedAt) setState(result.state);
     return result;
   }
@@ -172,6 +197,7 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
   async function resolve(ownerId: string, operationId: string, choice: 'server' | 'copy' | 'local' | 'detach') {
     const result = await resolveOffline(ownerId, operationId, choice).catch(reason => {
       if (reason instanceof OfflineAccessBlocked) void blockAccess(reason.ownerId ?? ownerId, reason.detectedAt);
+      if (reason instanceof ChangedAccount) expireSession();
       throw reason;
     });
     if (accessCheck.current.blockedAt) return null;
@@ -180,13 +206,6 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
     if (navigator.onLine && result.pending) return sync(ownerId);
     return result;
   }
-
-  const suspend = useCallback(async () => {
-    setState(null);
-    setPendingRecovery(0);
-    setCopyEnabled(false);
-    await lockOffline().catch(() => {});
-  }, []);
 
   async function close(ownerId?: string) {
     await activeSync.current?.catch(() => {});
@@ -198,5 +217,5 @@ export function useOfflineGym(offlineShell: boolean, expectedOwner?: string, ini
   }
 
   return {state, online, ready, error, syncing, copyEnabled, pendingRecovery, accessBlocked, blockAccess,
-    changeCopy, exportQueue: exportOfflineQueue, recover, snapshot, sync, enqueue, resolve, close, suspend};
+    changeCopy, exportQueue: exportOfflineQueue, recover, snapshot, sync, enqueue, resolve, close, suspend, expireSession};
 }

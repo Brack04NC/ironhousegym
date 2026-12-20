@@ -1,4 +1,4 @@
-import {z} from 'zod';
+import {z} from './validation.mjs';
 import {addCalendarDays,isMemberExpiryDate,romeDate} from './member-expiry';
 import {weekdayFromCalendarDate} from './workout-schedule';
 import type {Workout} from './gym-types';
@@ -30,7 +30,7 @@ export type CalendarSession = {
 };
 export type WorkoutCalendarState = {exceptions:CalendarException[];periods:CalendarPeriod[];earliestDate:string;sessions?:CalendarSession[]};
 export type CalendarOccurrence = {
-  workoutId:string; title:string; sourceDate:string; date:string; state:'planned'|'completed'|'partial'|'in-progress'|'missed'|'skipped'|'moved';
+  workoutId:string; title:string; sourceDate:string; date:string; state:'planned'|'completed'|'partial'|'interrupted'|'in-progress'|'missed'|'skipped'|'moved';
   exception?:CalendarException; readOnly:boolean; unplanned?:boolean;
 };
 export type WorkoutReminderSettings = {time:string; workouts:Record<string,string>};
@@ -121,11 +121,12 @@ export function deriveWorkoutOccurrences(
   return result.sort((a,b)=>a.date.localeCompare(b.date)||a.title.localeCompare(b.title,'it')||a.sourceDate.localeCompare(b.sourceDate));
 }
 
-function sessionState(status:string):'completed'|'partial'|'in-progress' {
+function sessionState(status:string):'completed'|'partial'|'interrupted'|'in-progress' {
+  if(status==='interrupted')return 'interrupted';
   return status==='completed'?'completed':status==='in-progress'||status==='in_progress'||status==='active'?'in-progress':'partial';
 }
 
 function sessionRank(status:string) {
   const state=sessionState(status);
-  return state==='completed'?3:state==='partial'?2:1;
+  return state==='completed'?3:state==='partial'?2:state==='in-progress'?1:0;
 }

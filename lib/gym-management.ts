@@ -1,5 +1,6 @@
 import { z } from 'zod';
 import { first, rows } from './gym-db';
+import { membersWithCoverage } from './membership-coverage';
 import { AuthError, requireGymIdentity } from './gym-auth';
 import { activeStaffSql, effectiveStaffRoleSql, hasStaffCapability, ownerIdentitySql, staffRoleSql } from './staff-roles';
 import type { StaffCapability, StaffRole } from './staff-roles';
@@ -57,22 +58,34 @@ type Period = {
  id:string;member_id:string;subscription_type:string|null;starts_on:string|null;ends_on:string|null;price_cents:number|null;
  note:string;actor_id:string|null;operator:string|null;recorded_at:string;corrects_id:string|null;corrected:number;
 };
+const membershipManager=`EXISTS (SELECT 1 FROM members manager WHERE manager.id=?
+ AND ${activeStaffSql('manager','members')} AND (m.role='user' OR ${staffRoleSql('manager','staff')}))`;
+
+async function requireMembershipManager(db:D1Database,actor:Actor,memberId:string) {
+ requireCapability(actor,'members');
+ if(!await first(db,`SELECT 1 FROM members m WHERE m.id=? AND ${membershipManager}`,memberId,actor.id)){
+  throw new AuthError(403,'Solo il proprietario può gestire gli abbonamenti dello staff.');
+ }
+}
+
 export async function readMembershipPeriods(db:D1Database,actor:Actor,requestedMember:string|null,before:string|null) {
  const memberId=requestedMember?uid.parse(requestedMember):actor.id;
- if(memberId!==actor.id)requireCapability(actor,'members');
+ const personal=memberId===actor.id;
+ if(!personal)await requireMembershipManager(db,actor,memberId);
  const cursor=before?await first<{row:number}>(db,'SELECT rowid AS row FROM membership_periods WHERE id=? AND member_id=?',uid.parse(before),memberId):null;
  if(before&&!cursor)throw new AuthError(400,'Pagina non disponibile. Ricarica lo storico.');
  const periods=await rows<Period>(db,`SELECT p.*,a.name AS operator,
    EXISTS (SELECT 1 FROM membership_periods q WHERE q.corrects_id=p.id) AS corrected
-   FROM membership_periods p LEFT JOIN members a ON a.id=p.actor_id
-   WHERE p.member_id=? AND (? IS NULL OR p.rowid<?) ORDER BY p.rowid DESC LIMIT 31`,memberId,cursor?.row??null,cursor?.row??null);
+   FROM membership_periods p JOIN members m ON m.id=p.member_id LEFT JOIN members a ON a.id=p.actor_id
+   WHERE p.member_id=? AND (? IS NULL OR p.rowid<?) ${personal?'':'AND '+membershipManager}
+   ORDER BY p.rowid DESC LIMIT 31`,memberId,cursor?.row??null,cursor?.row??null,...(personal?[]:[actor.id]));
  const page=periods.slice(0,30);
- return {periods:memberId===actor.id?page.map(p=>({...p,actor_id:null,operator:null,note:''})):page,
+ return {periods:personal?page.map(p=>({...p,actor_id:null,operator:null,note:''})):page,
   next:periods.length>30?page.at(-1)?.id??null:null,latestId:!cursor?page[0]?.id??null:undefined};
 }
 
 export async function renewMembership(db:D1Database,actor:Actor,input:Extract<z.infer<typeof managementInput>,{action:'renew-membership'}>) {
- requireCapability(actor,'members');
+ await requireMembershipManager(db,actor,input.memberId);
  if(input.startsOn>input.endsOn)throw new AuthError(400,'La scadenza deve essere uguale o successiva all’inizio.');
  const existing=await first<Period>(db,'SELECT * FROM membership_periods WHERE id=?',input.id);
  if(existing){
@@ -87,32 +100,37 @@ export async function renewMembership(db:D1Database,actor:Actor,input:Extract<z.
    AND (SELECT p.id FROM membership_periods p WHERE p.member_id=m.id ORDER BY p.rowid DESC LIMIT 1) IS ?
    AND (? IS NULL OR EXISTS (SELECT 1 FROM membership_periods p WHERE p.id=? AND p.member_id=m.id
     AND NOT EXISTS (SELECT 1 FROM membership_periods q WHERE q.corrects_id=p.id)))
-   AND EXISTS (SELECT 1 FROM members a WHERE a.id=? AND ${activeStaffSql('a','members')}
-    AND (m.role='user' OR a.id=m.id OR ${staffRoleSql('a','staff')}))
+   AND ${membershipManager}
    ON CONFLICT(id) DO NOTHING`)
    .bind(input.id,input.subscriptionType,input.startsOn,input.endsOn,input.priceCents,input.note,actor.id,new Date().toISOString(),
     input.correctsId,input.memberId,input.expectedLatestId,input.correctsId,input.correctsId,actor.id),
   db.prepare(`UPDATE members AS m SET (subscription_type,subscription_expires_on)=(
-    SELECT p.subscription_type,p.ends_on FROM membership_periods p WHERE p.member_id=m.id
-    AND NOT EXISTS (SELECT 1 FROM membership_periods q WHERE q.corrects_id=p.id)
-    ORDER BY p.ends_on DESC,p.rowid DESC LIMIT 1
+    SELECT effective_subscription_type,effective_expires_on FROM ${membersWithCoverage('id=?')}
    ) WHERE m.id=? AND EXISTS (SELECT 1 FROM membership_periods p WHERE p.id=? AND p.member_id=m.id AND p.actor_id=?)`)
-   .bind(input.memberId,input.id,actor.id),
+   .bind(romeDate(),input.memberId,input.memberId,input.id,actor.id),
  ]);
  if(!inserted.meta.changes)throw new AuthError(409,'Lo storico è stato aggiornato o il profilo è riservato. Ricarica prima di riprovare.');
  return {ok:true};
 }
 
 type ManagementInput=z.infer<typeof managementInput>;
-export async function readAnnouncements(db:D1Database,actor:Actor,manage:boolean) {
+export async function readAnnouncements(db:D1Database,actor:Actor,manage:boolean,before:string|null=null) {
  if(manage)requireCapability(actor,'communications');
  const today=romeDate();
- return {announcements:await rows(db,`SELECT n.id,n.title,n.body,n.category,n.starts_on,n.ends_on,n.archived_at,
+ const limit=manage?100:30;
+ const cursor=before===null?null:z.tuple([z.literal([0,1]),day,z.string().min(1).max(64),uid])
+  .parse(JSON.parse(z.string().max(512).parse(before)));
+ const list=await rows<{id:string;category:string;starts_on:string;created_at:string}>(db,
+  `SELECT n.id,n.title,n.body,n.category,n.starts_on,n.ends_on,n.archived_at,n.created_at,
   ${manage?'a.name AS author, n.notify_at IS NOT NULL AS pushed':"NULL AS author, 0 AS pushed"},r.read_at
   FROM gym_announcements n LEFT JOIN gym_announcement_reads r ON r.announcement_id=n.id AND r.member_id=?
-  ${manage?'LEFT JOIN members a ON a.id=n.created_by':"WHERE n.archived_at IS NULL AND n.starts_on<=? AND (n.ends_on IS NULL OR n.ends_on>=?)"}
-  ORDER BY (n.category='urgent') DESC,n.starts_on DESC,n.created_at DESC LIMIT ${manage?100:30}`,
-  actor.id,...(manage?[]:[today,today]))};
+  ${manage?'LEFT JOIN members a ON a.id=n.created_by WHERE 1':"WHERE n.archived_at IS NULL AND n.starts_on<=? AND (n.ends_on IS NULL OR n.ends_on>=?)"}
+  ${cursor?"AND ((n.category='urgent'),n.starts_on,n.created_at,n.id)<(?,?,?,?)":''}
+  ORDER BY (n.category='urgent') DESC,n.starts_on DESC,n.created_at DESC,n.id DESC LIMIT ${limit+1}`,
+  actor.id,...(manage?[]:[today,today]),...(cursor??[]));
+ const last=list[limit-1];
+ return {announcements:list.slice(0,limit),next:list.length>limit?
+  JSON.stringify([Number(last.category==='urgent'),last.starts_on,last.created_at,last.id]):null};
 }
 
 export async function writeAnnouncement(db:D1Database,actor:Actor,input:Extract<ManagementInput,{action:'publish-announcement'}|{action:'archive-announcement'|'read-announcement'}>) {
@@ -152,11 +170,11 @@ export async function managementDashboard(db:D1Database,actor:Actor) {
  const members=hasStaffCapability(actor,'members')?await first(db,`SELECT
   COUNT(*) total, COALESCE(SUM(status='active'),0) active, COALESCE(SUM(status='suspended'),0) suspended,
   COALESCE(SUM(app_access_blocked=1),0) blocked,
-  COALESCE(SUM(subscription_expires_on BETWEEN ? AND ?),0) memberships_soon,
-  COALESCE(SUM(subscription_expires_on<?),0) memberships_expired,
+  COALESCE(SUM(effective_expires_on BETWEEN ? AND ?),0) memberships_soon,
+  COALESCE(SUM(effective_expires_on<?),0) memberships_expired,
   COALESCE(SUM(medical_certificate_expires_on BETWEEN ? AND ?),0) certificates_soon,
   COALESCE(SUM(medical_certificate_expires_on<?),0) certificates_expired
-  FROM members WHERE role='user'`,today,soon,today,today,soon,today):null;
+  FROM ${membersWithCoverage("role='user'")}`,today,soon,today,today,soon,today,today):null;
  const machines=hasStaffCapability(actor,'catalog')?await first(db,`SELECT
   COALESCE(SUM(status IN ('maintenance','out_of_service')),0) AS maintenance FROM machines`):null;
  const workoutExpiries=hasStaffCapability(actor,'workouts')?await first(db,`SELECT

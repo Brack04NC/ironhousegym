@@ -7,6 +7,7 @@ import { GoogleLogin } from './google-login';
 import { PasswordLogin } from './password-access';
 import { rememberWorkoutShare } from '@/lib/workout-share-link';
 import { lockOffline } from '@/lib/offline-store';
+import { closeWorkoutNotification } from '@/lib/workout-notification';
 
 export function useActivationLink() {
   const [token, setToken] = useState('');
@@ -30,6 +31,7 @@ export function PublicLogin({ googleClientId }: { googleClientId?: string }) {
   useEffect(() => {
     // An unauthenticated response closes access to any previously cached profile.
     void lockOffline().catch(() => {});
+    void closeWorkoutNotification().catch(() => {});
     rememberWorkoutShare();
     window.addEventListener('hashchange',rememberWorkoutShare);
     return ()=>window.removeEventListener('hashchange',rememberWorkoutShare);

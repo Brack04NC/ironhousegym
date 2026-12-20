@@ -1,4 +1,4 @@
-import {z} from 'zod';
+import {z} from './validation.mjs';
 import {workoutItemAdvancedSchema} from './workout-advanced';
 
 export const templateItemSchema = z.object({

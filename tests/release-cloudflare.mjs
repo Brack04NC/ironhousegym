@@ -66,6 +66,13 @@ try {
   equal((await (await health()).json()).schema, 'ready', 'migrated schema is ready');
   db.exec('BEGIN');
   try {
+    db.exec('DROP TRIGGER workout_session_entry_removed');
+    equal((await health()).status, 503, 'missing session status trigger rejected');
+  } finally {
+    db.exec('ROLLBACK');
+  }
+  db.exec('BEGIN');
+  try {
     db.exec('ALTER TABLE member_invitations RENAME COLUMN purpose TO old_purpose');
     equal((await health()).status, 503, 'incomplete schema rejected');
   } finally {

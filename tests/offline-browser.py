@@ -22,6 +22,7 @@ from urllib.request import HTTPSHandler, ProxyHandler, build_opener
 
 from playwright.sync_api import expect, sync_playwright
 
+from access_recovery_browser import check_access_recovery
 from annotation_offline_browser import check_annotation_offline
 from membership_offline_browser import check_bulk_expiry_block, check_membership_offline
 from pwa_smoke import check_pwa_smoke
@@ -32,6 +33,7 @@ from single_window_browser import check_single_window
 from workout_audit_browser import check_workout_audit
 from workout_csv_browser import check_workout_csv_import
 from workout_calendar_browser import check_workout_calendar
+from communications_browser import check_communications, communication_fixtures
 from workout_schedule_browser import check_workout_schedule
 from workout_session_history_browser import check_workout_session_history
 from workout_variants_browser import check_workout_variants
@@ -221,6 +223,9 @@ def check_sidebar_after_login(playwright, origin, passwords):
         for start, end in (((80, 320), (210, 324)), ((22, 320), (54, 323)), ((22, 550), (27, 290))):
             swipe_touch(mobile, start, end)
             expect(navigation).not_to_be_visible()
+        # End the vertical fling before starting a separate edge gesture.
+        mobile.evaluate("window.scrollTo({top: 0, behavior: 'instant'})")
+        mobile.wait_for_timeout(350)
         swipe_touch(mobile, (22, 320), (126, 332))
         expect(navigation).to_be_visible()
         expect(navigation.get_by_role("button", name="Le mie schede")).to_be_visible()
@@ -837,8 +842,10 @@ def browser_scenario(playwright, origin, directory, passwords, start_server, sto
     expect(page.get_by_role("heading", name=PENDING_TITLE)).to_be_visible()
     revoked = context.request.get(origin + "/api/auth/logout", headers=api_headers(context, origin), max_redirects=0)
     assert revoked.status == 303
-    with page.expect_response(lambda r: r.url.startswith(origin + "/api/gym?compact=1") and r.status == 401):
+    with page.expect_response(lambda r: r.url.startswith(origin + "/api/gym?") and r.status == 401):
         context.set_offline(False)
+    expect(page.get_by_role("heading", name="Sessione scaduta")).to_be_visible()
+    expect(page.get_by_text(PENDING_TITLE, exact=True)).to_have_count(0)
     page.goto(origin)
     login(page, 1, passwords[1])
     expect(page.get_by_text("Secondo atleta", exact=True).first).to_be_visible()
@@ -878,12 +885,14 @@ def check_workout_timer(playwright, origin, password):
         page.wait_for_function("!!navigator.serviceWorker.controller", timeout=60000)
         workout_id = "fixture-timer"
 
-        def open_timer():
+        def open_timer(resume=False):
             page.get_by_role("button", name="Menu", exact=True).click()
             page.get_by_role("button", name="Le mie schede", exact=True).click()
             page.get_by_role("button", name=re.compile("Cronometro di prova")).click()
-            page.get_by_role("button", name="Avvia scheda", exact=True).click()
-            expect(page.get_by_role("heading", name="Avvia Cronometro di prova", exact=True)).to_be_visible()
+            action = "Riprendi allenamento" if resume else "Avvia scheda"
+            page.get_by_role("button", name=action, exact=True).click()
+            prefix = "Riprendi" if resume else "Avvia"
+            expect(page.get_by_role("heading", name=f"{prefix} Cronometro di prova", exact=True)).to_be_visible()
 
         def next_series_button(series):
             return page.get_by_role("button", name=f"Vai alla serie {series} di 3", exact=True)
@@ -954,7 +963,12 @@ def check_workout_timer(playwright, origin, password):
             assert context.request.post(origin + "/api/gym", headers=api_headers(context, origin),
                                         data={"action": "delete-entry", "id": entry["id"]}).ok
         page.goto(origin)
-        open_timer()  # A shared browser does not restore the timer after reload.
+        # The Worker can now resume or close the session without a local checkpoint.
+        open_timer(resume=True)
+        expect(page.get_by_text("Registrazioni recuperate.", exact=False)).to_be_visible()
+        page.get_by_role("button", name="Termina sessione", exact=True).click()
+        page.get_by_role("alertdialog").get_by_role("button", name="Termina", exact=True).click()
+        expect(page.get_by_role("heading", name="Allenamento concluso", exact=True)).to_be_visible()
         page.goto(origin)
         enable_personal_copy(page)
         expect(page.get_by_label("Disponibilità offline").get_by_text("App pronta offline", exact=True)).to_be_visible()
@@ -1215,6 +1229,8 @@ def check_workout_timer(playwright, origin, password):
         remaining_ids = {entry["id"] for entry in server_data(context, origin)["entries"]
                          if entry.get("kind") == "timed_set" and entry.get("workout_id") == workout_id}
         assert remaining_ids == {kept_id}
+        from workout_motion_browser import check_workout_motion
+        check_workout_motion(page, origin, api_headers, swipe_touch)
         context.close()
 
 
@@ -1463,12 +1479,25 @@ def main():
                 log.seek(0)
                 raise RuntimeError("Avvio Worker fallito\n" + log.read()[-3000:])
 
+            def run_communications(playwright):
+                stop_server()
+                subprocess.run(WRANGLER + ["d1", "execute", "DB", "--local", "--persist-to",
+                                           str(directory / "state"), "--config", "wrangler.json",
+                                           "--command", communication_fixtures()],
+                               cwd=ROOT, env=env, check=True, stdin=subprocess.DEVNULL)
+                start_server()
+                check_communications(playwright, origin, passwords, api_headers)
+                print("OK: comunicazioni aggiornate al ritorno in primo piano e paginazione di avvisi e modelli")
+
             try:
                 start_server()
                 with sync_playwright() as playwright:
                     if smoke_engines:
                         check_pwa_smoke(playwright, smoke_engines.split(","), origin, directory, passwords[3],
                                         start_server, stop_server, login, enable_personal_copy, server_data)
+                        return
+                    if os.environ.get("PWA_COMMUNICATIONS_ONLY") == "1":
+                        run_communications(playwright)
                         return
                     if calendar_only:
                         check_workout_calendar(playwright, origin, passwords, login, api_headers, enable_personal_copy)
@@ -1481,6 +1510,9 @@ def main():
                     if sessions_only:
                         check_workout_session_history(playwright, origin, passwords[4], login, api_headers, enable_personal_copy)
                         print("OK: sessioni, ripresa offline, risposta persa, RPE e RIR e confronto")
+                        return
+                    check_access_recovery(playwright, origin, passwords[3], login, api_headers, enable_personal_copy)
+                    if os.environ.get("PWA_ACCESS_ONLY") == "1":
                         return
                     check_activation_username(playwright, origin)
                     check_sidebar_after_login(playwright, origin, passwords)
@@ -1531,6 +1563,7 @@ def main():
                     print("OK: sessioni, ripresa offline, risposta persa, RPE e RIR e confronto")
                     check_workout_calendar(playwright, origin, passwords, login, api_headers, enable_personal_copy)
                     print("OK: calendario, spostamento ufficiale offline, sincronizzazione e ripristino")
+                    run_communications(playwright)
                 print("OK: validazione nome utente, menu al primo accesso, uso a freddo offline, modifica, progressione, sincronizzazione e isolamento")
             finally:
                 stop_server()

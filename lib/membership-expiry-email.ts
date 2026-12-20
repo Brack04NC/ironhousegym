@@ -1,3 +1,4 @@
+import {membersWithCoverage} from './membership-coverage';
 import {configuredGymEmail} from './gym-email';
 import {addCalendarDays, formatMemberExpiryDate, MEMBER_EXPIRY_SOON_DAYS, romeDate} from './member-expiry';
 
@@ -22,11 +23,11 @@ export async function dispatchMembershipExpiryEmails(env: Cloudflare.Env, time: 
   // without sending any of the earlier reminders all at once.
   const {results} = await db.prepare(`
     WITH eligible_members AS (
-      SELECT m.id, m.email, m.subscription_expires_on AS expires_on,
-        CASE WHEN m.subscription_expires_on <= ? THEN 1
-             WHEN m.subscription_expires_on <= ? THEN 7 ELSE ? END AS reminder_days
-      FROM members m
-      WHERE ${eligible} AND m.subscription_expires_on BETWEEN ? AND ?
+      SELECT m.id, m.email, m.effective_expires_on AS expires_on,
+        CASE WHEN m.effective_expires_on <= ? THEN 1
+             WHEN m.effective_expires_on <= ? THEN 7 ELSE ? END AS reminder_days
+      FROM ${membersWithCoverage()} m
+      WHERE ${eligible} AND m.effective_expires_on BETWEEN ? AND ?
     )
     SELECT m.id, m.email, m.expires_on, m.reminder_days
     FROM eligible_members m
@@ -36,7 +37,7 @@ export async function dispatchMembershipExpiryEmails(env: Cloudflare.Env, time: 
     )
     ORDER BY m.expires_on,m.id LIMIT ?
   `).bind(addCalendarDays(date, 1), addCalendarDays(date, 7), MEMBER_EXPIRY_SOON_DAYS,
-    date, addCalendarDays(date, MEMBER_EXPIRY_SOON_DAYS), maxAttemptsPerTick).all<ExpiryRecipient>();
+    date, date, addCalendarDays(date, MEMBER_EXPIRY_SOON_DAYS), maxAttemptsPerTick).all<ExpiryRecipient>();
 
   const summary = {event: 'iron.membership_email.dispatch', date, sent: 0, unconfirmed: 0};
   for (let index = 0; index < results.length; index += parallelDeliveries) {
@@ -46,12 +47,12 @@ export async function dispatchMembershipExpiryEmails(env: Cloudflare.Env, time: 
       const {id, email, expires_on, reminder_days} = member;
       const claim = await db.prepare(`
         INSERT INTO membership_expiry_email_attempts (member_id,expires_on,reminder_days,attempted_at)
-        SELECT m.id,m.subscription_expires_on,?,?
-        FROM members m
-        WHERE m.id=? AND m.email=? AND m.subscription_expires_on=? AND ${eligible}
+        SELECT m.id,m.effective_expires_on,?,?
+        FROM ${membersWithCoverage('id=?')} m
+        WHERE m.email=? AND m.effective_expires_on=? AND ${eligible}
         ON CONFLICT(member_id,expires_on,reminder_days) DO NOTHING
         RETURNING member_id
-      `).bind(reminder_days, Math.floor(time / 1000), id, email, expires_on).first();
+      `).bind(reminder_days, Math.floor(time / 1000), date, id, email, expires_on).first();
       if (!claim) return;
 
       let outcome: 'sent' | 'unconfirmed' = 'sent';

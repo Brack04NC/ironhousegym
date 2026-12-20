@@ -4,6 +4,8 @@ import os
 import re
 import shutil
 import time
+import uuid
+from datetime import datetime, timedelta, timezone
 
 from playwright.sync_api import expect
 
@@ -39,7 +41,7 @@ def check_workout_session_history(playwright, origin, password, login, api_heade
         page.reload()
 
         def open_workout(resume=False):
-            if not page.get_by_role("heading", name=TITLE, exact=True).is_visible():
+            if not page.locator(".workout-launch").is_visible():
                 page.get_by_role("button", name="Le mie schede", exact=True).click()
                 page.locator(f"#workout-card-{workout_id}").click()
             label = "Riprendi allenamento" if resume else "Avvia scheda"
@@ -74,9 +76,27 @@ def check_workout_session_history(playwright, origin, password, login, api_heade
         expect(page.get_by_role("button", name="Riprendi recupero")).to_be_visible()
         page.get_by_role("button", name="Salta recupero").click()
         expect(page.get_by_role("button", name="Salta recupero")).to_be_hidden()
-        finish()
+        # Without a device copy, recover the original frozen plan from the
+        # server and open the next unrecorded set. History can also close it.
+        original = gym(params={"sessionHistory": "1", "workoutId": workout_id})["sessions"][0]
+        page.get_by_role("button", name="Indietro", exact=True).click()
+        expect(page.get_by_role("button", name="Riprendi allenamento", exact=True)).to_be_visible()
+        page.reload()
+        expect(page.get_by_role("heading", name=TITLE, exact=True)).to_be_visible()
+        open_workout(resume=True)
+        expect(page.get_by_role("button", name="Registra questa serie", exact=True)).to_be_visible()
+        expect(page.get_by_role("button", name="Serie successiva", exact=True)).to_be_disabled()
+        page.get_by_role("button", name="Indietro", exact=True).click()
+        page.get_by_role("button", name="Calendario", exact=True).first.click()
+        page.get_by_role("button", name="Storico delle sessioni", exact=True).click()
+        page.get_by_role("button", name=re.compile(TITLE+r".*In corso")).click()
+        page.get_by_role("button", name="Riprendi o termina la sessione", exact=True).click()
+        page.get_by_role("button", name="Termina sessione", exact=True).click()
+        page.get_by_role("alertdialog").get_by_role("button", name="Termina", exact=True).click()
+        expect(page.get_by_role("heading", name="Allenamento concluso", exact=True)).to_be_visible()
         prior = gym(params={"sessionHistory": "1", "workoutId": workout_id})["sessions"]
         assert len(prior) == 1 and prior[0]["status"] == "partial", prior
+        assert prior[0]["id"] == original["id"] and prior[0]["completedSeries"] == 1
         page.get_by_role("button", name="Torna alla scheda", exact=True).click()
         enable_personal_copy(page)
         expect(page.get_by_text("App pronta offline", exact=True)).to_be_visible()
@@ -147,3 +167,61 @@ def check_workout_session_history(playwright, origin, password, login, api_heade
         page.get_by_role("button", name=re.compile(TITLE+r".*Completato")).click()
         expect(page.get_by_role("heading", name="Confronto con l’ultima sessione")).to_be_visible()
         expect(page.get_by_text("+5 kg", exact=False)).to_be_visible()
+
+        # Start a new personal sheet without network, then let its real row
+        # identifiers replace device ids while the second set is selected.
+        page.unroute("**/api/gym", lose_finish_acknowledgement)
+        page.get_by_role("button", name="Impostazioni", exact=True).click()
+        page.get_by_role("checkbox", name="Timer di recupero automatico").uncheck()
+        offline_title = "Tre serie create offline"
+        page.get_by_role("button", name="Le mie schede", exact=True).click()
+        context.set_offline(True)
+        page.get_by_role("button", name="Nuova scheda", exact=True).click()
+        editor = page.get_by_role("dialog")
+        editor.get_by_label("Nome della scheda").fill(offline_title)
+        editor.get_by_role("button", name="Aggiungi esercizio").click()
+        editor.get_by_role("button", name="Salva scheda").click()
+        expect(page.get_by_role("heading", name=offline_title, exact=True)).to_be_visible()
+        page.get_by_role("button", name="Avvia scheda", exact=True).click()
+        page.get_by_role("button", name="Inizia", exact=True).click()
+        expect(page.get_by_role("timer", name="Tempo trascorso")).to_be_visible(timeout=12000)
+        log_series(25, "rir", 2)
+        page.get_by_role("button", name="Serie successiva", exact=True).click()
+        context.set_offline(False)
+        deadline = time.monotonic() + 20
+        while True:
+            active = [s for s in gym(params={"sessionHistory": "1", "activeOnly": "1"})["sessions"]
+                      if s["title"] == offline_title and s["completedSeries"] == 1]
+            if active or time.monotonic() >= deadline:
+                break
+            page.wait_for_timeout(300)
+        assert len(active) == 1, active
+        expect(page.get_by_role("heading", name="La scheda è cambiata")).to_have_count(0)
+        expect(page.get_by_role("button", name="Registra questa serie", exact=True)).to_be_visible()
+
+        # Keep this open session even when more than a page of newer sessions
+        # exists. Seed those via the normal authenticated, local Worker API.
+        for index in range(30):
+            newer = str(uuid.uuid4())
+            at = datetime.now(timezone.utc) + timedelta(seconds=index + 1)
+            stamp = at.isoformat(timespec="milliseconds").replace("+00:00", "Z")
+            gym(data={"action": "session-start", "sessionId": newer, "operationId": newer, "workoutId": workout_id,
+                      "expectedMemberId": MEMBER, "startedAt": stamp, "workoutVersion": 1}, status=201)
+            gym(data={"action": "session-finish", "sessionId": newer, "operationId": str(uuid.uuid4()),
+                      "expectedMemberId": MEMBER, "finishedAt": stamp})
+        page.reload()
+        expect(page.get_by_role("heading", name=offline_title, exact=True)).to_be_visible(timeout=15000)
+        expect(page.get_by_text("Sincronizzato", exact=True)).to_be_visible(timeout=15000)
+        context.set_offline(True)
+        page.get_by_role("button", name="Riprendi allenamento", exact=True).click()
+        page.get_by_role("button", name="Apri sessione in pausa", exact=True).click()
+        log_series(30, "rpe", 8)
+        page.get_by_role("button", name="Serie successiva", exact=True).click()
+        log_series(32.5, "rir", 1)
+        finish()
+        page.get_by_role("button", name="Torna alla scheda", exact=True).click()
+        context.set_offline(False)
+        expect(page.get_by_text("Sincronizzato", exact=True)).to_be_visible(timeout=20000)
+        saved = gym(params={"sessionHistory": "1", "workoutId": active[0]["workoutId"]})["sessions"]
+        assert len(saved) == 1 and saved[0]["id"] == active[0]["id"], saved
+        assert (saved[0]["status"], saved[0]["completedSeries"], saved[0]["volume"]) == ("completed", 3, 700), saved

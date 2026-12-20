@@ -2,6 +2,7 @@
 
 import { useCallback, useEffect, useRef, useState } from 'react';
 import type { FormEvent } from 'react';
+import { usePagedList } from '@/hooks/use-paged-list';
 import { formatMemberExpiryDate, isMemberExpiryDate, romeDate } from '@/lib/member-expiry';
 import { staffRoleLabels } from '@/lib/staff-roles';
 import type { Member } from '@/lib/gym-types';
@@ -40,14 +41,14 @@ type Dashboard={
  machines:null|{maintenance:number|null};
  workoutExpiries:null|{expired:number;soon:number};
 };
-export type DashboardFilter='all'|'blocked'|'membership-soon'|'membership-expired'|'certificate-soon'|'certificate-expired'|'workout-expired'|'workout-soon'|'maintenance';
+export type DashboardFilter='active'|'blocked'|'membership-soon'|'membership-expired'|'certificate-soon'|'certificate-expired'|'workout-expired'|'workout-soon'|'maintenance';
 export function ManagementDashboard({onSelect}:{onSelect:(filter:DashboardFilter)=>void}) {
  const {value,error,reload}=useManagement<Dashboard>('?view=dashboard');
  if(error)return <section className="panel settings-card"><p role="alert">{error}</p><button className="btn btn-quiet" onClick={reload}>Riprova</button></section>;
  if(!value)return <p role="status">Caricamento indicatori…</p>;
  const members=value.members;
  const cards: [number,string,DashboardFilter][] = members?[
-  [members.active,'Iscritti attivi','all'],[members.blocked,'Accessi bloccati','blocked'],
+  [members.active,'Iscritti attivi','active'],[members.blocked,'Accessi bloccati','blocked'],
   [members.memberships_soon,'Abbonamenti in scadenza','membership-soon'],[members.memberships_expired,'Abbonamenti scaduti','membership-expired'],
   [members.certificates_soon,'Certificati in scadenza','certificate-soon'],[members.certificates_expired,'Certificati scaduti','certificate-expired'],
  ]:[];
@@ -66,8 +67,30 @@ type Announcement={id:string;title:string;body:string;category:AnnouncementCateg
 const announcementCategories:Record<AnnouncementCategory,string>={info:'Informazione',news:'Novità',maintenance:'Manutenzione',urgent:'Urgente',closure:'Chiusura'};
 type AnnouncementDraft={id:string;title:string;body:string;category:AnnouncementCategory;startsOn:string;endsOn:string;push:boolean};
 const announcementDraft=():AnnouncementDraft=>({id:crypto.randomUUID(),title:'',body:'',category:'info',startsOn:romeDate(),endsOn:'',push:false});
-export function GymAnnouncements({manage=false,offline=false}:{manage?:boolean;offline?:boolean}) {
- const {value,error,reload}=useManagement<{announcements:Announcement[]}>('?view=announcements'+(manage?'&manage=1':''),!offline);
+export function GymAnnouncements({manage=false,offline=false,today,revision}:{
+ manage?:boolean;offline?:boolean;today:string;revision:number;
+}) {
+ const {items,error,reload,next,loadMore,loadingMore}=usePagedList<Announcement>(
+  endpoint+'?view=announcements'+(manage?'&manage=1':''),'announcements',!offline,today+':'+revision,
+ );
+ useEffect(()=>{
+  if(offline)return;
+  let timer:number|undefined;
+  function refresh(){
+   if(document.visibilityState!=='visible'||!navigator.onLine)return;
+   window.clearTimeout(timer);
+   timer=window.setTimeout(reload,100);
+  }
+  window.addEventListener('focus',refresh);
+  window.addEventListener('online',refresh);
+  document.addEventListener('visibilitychange',refresh);
+  return ()=>{
+   window.clearTimeout(timer);
+   window.removeEventListener('focus',refresh);
+   window.removeEventListener('online',refresh);
+   document.removeEventListener('visibilitychange',refresh);
+  };
+ },[offline,reload]);
  const [draft,setDraft]=useState<AnnouncementDraft>();
  const [preview,setPreview]=useState(false);
  const [saving,setSaving]=useState(false);
@@ -85,11 +108,11 @@ export function GymAnnouncements({manage=false,offline=false}:{manage?:boolean;o
   }catch(error){setIssue(message(error));}
   finally{setSaving(false);}
  }
- if(offline||(!manage&&!value?.announcements.length&&!error))return null;
- const announcements=value?.announcements??[];
+ if(offline||(!manage&&!items?.length&&!error))return null;
+ const announcements=items??[];
  const unread=announcements.filter(item=>!item.read_at&&!read.has(item.id)).length;
  return <section className="panel settings-card" aria-label="Comunicazioni della palestra">
-  {!manage&&<h2>Comunicazioni della palestra{unread>0&&<small> · {unread} da leggere</small>}</h2>}
+  {!manage&&<h2>Comunicazioni della palestra{unread>0&&<small> · {unread} da leggere{next?' in elenco':''}</small>}</h2>}
   {manage&&!draft&&<div className="settings-actions"><button type="button" className="btn btn-primary" onClick={()=>setDraft(announcementDraft())}>Nuova comunicazione</button></div>}
   {draft&&manage&&!preview&&<form className="grid gap-3" onSubmit={event=>{event.preventDefault();setPreview(true);}}>
    <label className="field">Titolo<input required minLength={2} maxLength={100} value={draft.title}
@@ -130,8 +153,11 @@ export function GymAnnouncements({manage=false,offline=false}:{manage?:boolean;o
      onClick={()=>void save({action:'read-announcement',id:item.id},'Comunicazione segnata come letta.')}>Segna come letta</button>}
    </div>
   </article>)}
-  {manage&&value&&!announcements.length&&<p>Nessuna comunicazione.</p>}
-  {manage&&!value&&!error&&<p role="status">Caricamento comunicazioni…</p>}
+  {next&&<button type="button" className="btn btn-quiet" onClick={loadMore} disabled={saving||loadingMore}>
+   {loadingMore?'Caricamento…':'Mostra altre comunicazioni'}
+  </button>}
+  {manage&&items&&!announcements.length&&<p>Nessuna comunicazione.</p>}
+  {manage&&!items&&!error&&<p role="status">Caricamento comunicazioni…</p>}
   {(issue||error)&&<p role="alert">{issue||error}{error&&<button type="button" className="btn btn-quiet" onClick={reload}>Riprova</button>}</p>}
   {status&&<p role="status">{status}</p>}
  </section>;

@@ -1,4 +1,5 @@
 import type {WorkoutItemAdvanced} from './workout-advanced';
+import type {ItemAliases} from './offline-model';
 
 export class WorkoutAssignmentRemoved extends Error {}
 
@@ -67,6 +68,27 @@ export type WorkoutSession = {
   planItems?: TrainingExercise[];
   recovery?: {until?: number; remaining?: number};
 };
+
+export function workoutItemKey(id: string, workoutId: string, aliases?: ItemAliases) {
+  const alias = aliases?.[id];
+  return alias?.workoutId === workoutId ? alias.itemId : id;
+}
+
+// Keep the frozen prescription, position, operation ids and checkpoint version.
+// Only the workout row identifiers change after a locally created sheet syncs.
+export function remapWorkoutSession(session: WorkoutSession, workoutId: string, aliases?: ItemAliases): WorkoutSession {
+  if (!aliases) return session;
+  const key = (id: string) => workoutItemKey(id, workoutId, aliases);
+  const remap = <T extends {itemId: string}>(value: T) => ({...value, itemId: key(value.itemId)});
+  return {
+    ...remap(session),
+    planItems: session.planItems?.map(item => ({...item, id: key(item.id)})),
+    laps: session.laps.map(remap),
+    loggedSeries: session.loggedSeries?.map(remap),
+    pending: session.pending && remap(session.pending),
+    pendingSeries: session.pendingSeries && remap(session.pendingSeries),
+  };
+}
 
 export function workoutLapEntryId(owner: string, operationId: string) {
   return 'tempo:' + owner + ':' + operationId;

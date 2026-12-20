@@ -1,4 +1,4 @@
-import {z} from 'zod';
+import {z} from './validation.mjs';
 import {type Exercise,type Workout,type WorkoutItem,WARMUP_EXERCISE_ID} from './gym-types';
 import {parseWorkoutAdvanced,redactWorkoutAdvanced,validateWorkoutProgram,workoutItemAdvancedSchema} from './workout-advanced';
 import type {WorkoutCsv} from './workout-csv';

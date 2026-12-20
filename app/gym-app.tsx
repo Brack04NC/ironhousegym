@@ -68,7 +68,7 @@ import {sameWorkoutDays,weekdayFromCalendarDate,workoutScheduleSchema,type Worko
 import {canMoveWorkoutLine,normalizeWorkoutGroups,WorkoutBlocksEditor,WorkoutSetsEditor} from '@/components/workout-advanced-editor';
 import {WorkoutProgramDetails} from '@/components/workout-program-details';
 import {WorkoutProgramExport} from '@/components/workout-program-export';
-import {parseWorkoutAdvanced,validateWorkoutProgram,type WorkoutItemAdvanced} from '@/lib/workout-advanced';
+import {completeWorkoutItems,incompleteWorkoutMessage,parseWorkoutAdvanced,validateWorkoutProgram,type WorkoutItemAdvanced} from '@/lib/workout-advanced';
 
 const WorkoutSessionScreen = lazy(() => import('@/components/workout-session').then(module => ({ default: module.WorkoutSessionScreen })));
 const CardioProgressChart = lazy(() => import('@/components/cardio-progress-chart').then(module => ({ default: module.CardioProgressChart })));
@@ -83,7 +83,7 @@ function changePrescription(previousId:string, nextId:string) {
  return previousId===WARMUP_EXERCISE_ID?{sets:'3',reps:'8–12',weight:''}:{};
 }
 type WorkoutDraft={
- id?:string;version?:number;official:boolean;memberId:string;title:string;description:string;items:DraftItem[];
+ id?:string;version?:number;baseItemCount?:number;official:boolean;memberId:string;title:string;description:string;items:DraftItem[];
  variant?:{sourceId:string;defaultTitle:string};
  importedPrivateExercises?:Exercise[];
  recipient?:WorkoutRecipient;
@@ -250,12 +250,23 @@ const blockedAccessMessage='L’accesso alla WebApp è bloccato. Contatta la seg
 type GymAppProps={signedIn:boolean;signedInMemberId?:string;googleClientId?:string;provider?:'chatgpt'|'google'|'password';chatgptEnabled?:boolean;offlineShell?:boolean;appAccessBlocked?:boolean};
 export default function GymApp(props:GymAppProps){
  const [owner,setOwner]=useState(props.signedInMemberId);
+ const [expired,setExpired]=useState(false);
+ const onExpired=useCallback(()=>{
+  setExpired(true);
+  void closeWorkoutNotification().catch(()=>{});
+ },[]);
+ if(expired)return <main className="entry-page"><Brand/><section className="loading-card">
+  <LockKeyhole size={28} aria-hidden="true"/>
+  <h1>Sessione scaduta</h1>
+  <p role="alert">Accedi di nuovo con lo stesso account per riprendere le attività e sincronizzare le modifiche in attesa.</p>
+  <button type="button" className="btn btn-primary" onClick={()=>window.location.replace('/?online=1')}>Vai all’accesso</button>
+ </section></main>;
  return <GymWindow key={owner??''} owner={owner}>
-  <GymWorkspace {...props} windowOwner={owner} onWindowOwner={setOwner}/>
+  <GymWorkspace {...props} windowOwner={owner} onWindowOwner={setOwner} onExpired={onExpired}/>
  </GymWindow>;
 }
-function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgptEnabled=true,offlineShell=false,appAccessBlocked=false,windowOwner,onWindowOwner}:GymAppProps&{
- windowOwner?:string;onWindowOwner:(id:string)=>void;
+function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgptEnabled=true,offlineShell=false,appAccessBlocked=false,windowOwner,onWindowOwner,onExpired}:GymAppProps&{
+ windowOwner?:string;onWindowOwner:(id:string)=>void;onExpired:()=>void;
 }){
  const [serverData,setData]=useState<GymData|null>(null),[loading,setLoading]=useState(signedIn),[error,setError]=useState('');
  const [filter,setFilter]=useState('all'),[query,setQuery]=useState(''),[muscle,setMuscle]=useState('all'),[exerciseOrder,setExerciseOrder]=useState<ExerciseOrder>('name-asc'),[busy,setBusy]=useState(false),[workoutDraft,setWorkoutDraft]=useState<WorkoutDraft|null>(null),[memberDraft,setMemberDraft]=useState<Partial<Member>|null>(null),[logDraft,setLogDraft]=useState<LogDraft|null>(null),[exerciseDraft,setExerciseDraft]=useState<{id?:string;name:string;muscle:string;description:string;shared:boolean}|null>(null),[confirm,setConfirm]=useState<Confirm|null>(null),[setupName,setSetupName]=useState(''),[examples,setExamples]=useState(true);
@@ -279,8 +290,8 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
  const [adminListRevision,setAdminListRevision]=useState(0);
  const inviteLookup=useRef<AbortController>(undefined);
  const {token:activationToken,dismiss:dismissActivation}=useActivationLink();
- const offline = useOfflineGym(offlineShell, signedInMemberId, appAccessBlocked);
- const {snapshot, sync, suspend, recover, blockAccess} = offline;
+ const offline = useOfflineGym(offlineShell, windowOwner, appAccessBlocked, onExpired);
+ const {snapshot, sync, suspend, recover, blockAccess, expireSession} = offline;
  const snapshotOwner = offline.state?.ownerId;
  useEffect(()=>{
   if(offlineShell&&snapshotOwner&&snapshotOwner!==windowOwner)onWindowOwner(snapshotOwner);
@@ -324,6 +335,10 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    })],
    items:[...serverData.items.filter(item=>officialIds.has(item.workout_id)),...localData.items.filter(item=>localIds.has(item.workout_id))],
    annotations:[...annotations.values()],
+   trainingSessions:localData.trainingSessions??serverData.trainingSessions,
+   workoutCalendar:serverData.workoutCalendar&&{
+    ...serverData.workoutCalendar,sessions:localData.workoutCalendar?.sessions??serverData.workoutCalendar.sessions,
+   },
    entries:[...localData.entries.filter(entry=>!syncedEntryIds.has(entry.id)),...serverData.entries].sort(compareEntriesNewest),
   };
  },[offline.accessBlocked,offlineMode,offlineShell,offline.copyEnabled,localData,localState?.pendingAnnotationItems,serverData,selfView,pending,pendingSchedules,snapshotOwner,windowOwner]);
@@ -335,6 +350,17 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   setOpenSaved(false);
   await blockAccess(ownerId);
  },[blockAccess]);
+ const fetchPrivate=useCallback(async(url:string,options:RequestInit)=>{
+  const response=await fetch(url,options);
+  if(response.status===401||response.status===403){
+   // A denied action or an incorrect confirmation password leaves the session valid.
+   const failure=await response.clone().json().catch(()=>null) as {code?:string;memberId?:string}|null;
+   if(options.signal?.aborted)return response;
+   if((response.status===401&&failure?.code!=='reauthentication_failed')||failure?.code==='account_changed')expireSession();
+   if(failure?.code==='app_access_blocked')await applyAccessBlock(failure.memberId??windowOwner);
+  }
+  return response;
+ },[expireSession,applyAccessBlock,windowOwner]);
  const load=useCallback(async(memberId?:string,quiet=false)=>{
   if(quiet&&controller.current)return;
   controller.current?.abort();const c=new AbortController();controller.current=c;if(!quiet)setLoading(true);
@@ -352,13 +378,9 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
      throw new Error(blockedAccessMessage);
     }
    }
-   if(!memberId&&(r.status===401||r.status===403)){
-    setData(null);
-    setNetworkFailed(false);
-    setOpenSaved(false);
-    await suspend();
-    void closeWorkoutNotification().catch(()=>{});
-    throw new Error('Accedi di nuovo per aprire la tua area.');
+   if(r.status===401||(!memberId&&r.status===403)){
+    expireSession();
+    return;
    }
    if(r.status>=500&&!memberId){
     if(signedInMemberId)await recover(signedInMemberId,c.signal);
@@ -370,7 +392,11 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    const body=await r.json() as GymData & {error?:string};
    if(!r.ok)throw new Error(body.error||'Impossibile caricare i dati.');
    if(c.signal.aborted)return;
-   if(body.member&&body.member.id!==windowOwner){onWindowOwner(body.member.id);return;}
+   if(body.member&&body.member.id!==windowOwner){
+    if(windowOwner)expireSession();
+    else onWindowOwner(body.member.id);
+    return;
+   }
    if(await snapshot(body,verifiedAt)===false)return;
    if(c.signal.aborted)return;
    if(!memberId)lastHomeFetch.current=performance.now();
@@ -386,7 +412,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    }
   }
   finally{if(controller.current===c){controller.current=null;setLoading(false);}}
- },[snapshot,suspend,recover,signedInMemberId,applyAccessBlock,windowOwner,onWindowOwner]);
+ },[snapshot,expireSession,recover,signedInMemberId,applyAccessBlock,windowOwner,onWindowOwner]);
  useEffect(()=>{if(signedIn&&!offlineShell)void load().catch(()=>{});return()=>controller.current?.abort();},[signedIn,offlineShell,load]);
  useEffect(()=>{
   if(!signedIn&&!offlineShell){
@@ -396,6 +422,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
  },[signedIn,offlineShell,suspend]);
  const accessOwner=serverData?.member?.id||signedInMemberId||(offlineShell?snapshotOwner:undefined);
  const [calendarDay,setCalendarDay]=useState(romeDate);
+ const [announcementRevision,setAnnouncementRevision]=useState(0);
  const [expiryDismissedFor,setExpiryDismissedFor]=useState<string>();
  useEffect(()=>{
   if(offline.accessBlocked)void closeWorkoutNotification().catch(()=>{});
@@ -411,18 +438,26 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    checking=true;
    try{
     const response=await fetch('/api/gym?access=1',{cache:'no-store',signal:lifecycle.signal});
-    const result=await response.json() as {code?:string;memberId?:string;subscriptionExpiresOn?:string|null};
+    const result=await response.json().catch(()=>null) as {code?:string;memberId?:string;subscriptionExpiresOn?:string|null;subscriptionStartsOn?:string;subscriptionType?:string}|null;
     if(lifecycle.signal.aborted)return;
-    if(response.status===403&&result.code==='app_access_blocked'){
+    if(response.status===403&&result?.code==='app_access_blocked'){
      await applyAccessBlock(result.memberId??accessOwner);
-    }else if(response.ok&&result.memberId===accessOwner&&result.subscriptionExpiresOn!==undefined){
-     const expiresOn=result.subscriptionExpiresOn;
+    }else if(response.status===401||response.status===403||
+     (response.ok&&typeof result?.memberId==='string'&&result.memberId&&result.memberId!==accessOwner)){
+     expireSession();
+    }else if(response.ok&&result&&result.memberId===accessOwner&&result.subscriptionExpiresOn!==undefined){
+     const membership={subscription_expires_on:result.subscriptionExpiresOn,
+      subscription_starts_on:result.subscriptionStartsOn??null,subscription_type:result.subscriptionType??null};
      setData(previous=>{
-      if(!previous?.member||previous.member.id!==accessOwner||previous.member.subscription_expires_on===expiresOn)return previous;
+      const current=previous?.member;
+      if(!current||current.id!==accessOwner||(
+       current.subscription_expires_on===membership.subscription_expires_on&&
+       current.subscription_starts_on===membership.subscription_starts_on&&
+       current.subscription_type===membership.subscription_type))return previous;
       const selected=previous.selectedMember;
       return {
-       ...previous,member:{...previous.member,subscription_expires_on:expiresOn},
-       selectedMember:selected&&selected.id===accessOwner?{...selected,subscription_expires_on:expiresOn}:selected,
+       ...previous,member:{...current,...membership},
+       selectedMember:selected&&selected.id===accessOwner?{...selected,...membership}:selected,
       };
      });
     }
@@ -436,15 +471,17 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   const interval=window.setInterval(checkAccess,60_000);
   document.addEventListener('visibilitychange',checkAccess);
   window.addEventListener('focus',checkAccess);
+  window.addEventListener('pageshow',checkAccess);
   window.addEventListener('online',checkAccess);
   return ()=>{
    lifecycle.abort();
    window.clearInterval(interval);
    document.removeEventListener('visibilitychange',checkAccess);
    window.removeEventListener('focus',checkAccess);
+   window.removeEventListener('pageshow',checkAccess);
    window.removeEventListener('online',checkAccess);
   };
- },[signedIn,accessOwner,offline.accessBlocked,offlineShell,applyAccessBlock]);
+ },[signedIn,accessOwner,offline.accessBlocked,offlineShell,applyAccessBlock,expireSession]);
  const syncOwner=offline.copyEnabled&&!offline.accessBlocked&&offline.online&&snapshotOwner===windowOwner&&
   (offlineShell||serverData?.member?.id===snapshotOwner||signedInMemberId===snapshotOwner)?snapshotOwner:undefined;
  const retryPendingSync=Boolean(localState?.pending&&(offline.error||networkFailed));
@@ -503,7 +540,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   }
   let r:Response,result:{ok?:boolean;id?:string;error?:string;code?:string;memberId?:string;count?:number;schedule?:unknown;currentSchedule?:unknown;occurrence?:unknown};
   try{
-   r=await fetch('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:payload});
+   r=await fetchPrivate('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:payload});
    result=await r.json();
    if(retry&&(r.ok?result?.ok!==true:r.status>=500||typeof result?.error!=='string'))throw new Error();
    if(r.ok&&(action==='workout-schedule'||action==='workout'&&body.schedule)){
@@ -517,7 +554,6 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    if(retry)throw new Error('Salvataggio da confermare. Riprova con gli stessi dati.');
    throw e;
   }
-  if(r.status===403&&result.code==='app_access_blocked')await applyAccessBlock(result.memberId??member?.id??signedInMemberId);
   if(r.status===409&&result.code==='calendar_occurrence_conflict'){
    if(retry)retry.current=null;
    const remote=calendarExceptionSchema.safeParse(result.occurrence);
@@ -540,7 +576,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
  }catch(e){if(body.action!=='member'&&!(e instanceof ChangedWorkoutSchedule)&&!(e instanceof ChangedCalendarOccurrence))toast.error((e as Error).message);throw e;}finally{setBusy(false);}}
  async function saveMachineSettings(machineId:string,fields:MachineField[],version:number,template:MachineField[]):Promise<MachineSettings>{try{
   const templateKey=await machineTemplateKey(template);
-  const r=await fetch('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'machine-settings',machineId,fields,version,templateKey})});
+  const r=await fetchPrivate('/api/gym',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'machine-settings',machineId,fields,version,templateKey})});
   const result=await r.json() as {settings:MachineSettings;error?:string};if(!r.ok)throw new Error(result.error||'Salvataggio dei settaggi non riuscito.');
   setData(d=>d&&d.selectedMember?.id===result.settings.member_id?{...d,machineSettings:[...d.machineSettings.filter(x=>x.machine_id!==machineId),result.settings]}:d);
   if(serverData?.member?.id===result.settings.member_id&&serverData.selectedMember?.id===result.settings.member_id){
@@ -598,7 +634,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    window.removeEventListener('online',refresh);
   };
  },[view,adminMode,isSelf,offline.online,syncOwner]);
- const adminRoster=useGymAdminList<Member>(canManageMembers&&adminMode&&view==='members'?member?.id??'':'',adminListRevision,'members',query.trim(),{filters:memberFilters});
+ const adminRoster=useGymAdminList<Member>(canManageMembers&&adminMode&&view==='members'?member?.id??'':'',adminListRevision,'members',query.trim(),{filters:memberFilters,calendarDay});
  const officialExpiry=filter==='expiring'?'due':filter==='expired'||filter==='soon'?filter:undefined;
  const adminOfficial=useGymAdminList<Workout>(isAdmin&&adminMode&&view==='official'&&hasStaffCapability(member,'workouts')?member.id:'',adminListRevision,'official',query.trim(),{
   archived:filter==='archived',workoutExpiry:officialExpiry?{mode:officialExpiry,day:calendarDay}:undefined,
@@ -607,6 +643,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
  useEffect(()=>()=>variantRequest.current?.abort(),[view,activeWorkout,member?.id,offlineMode]);
  const [trainingCommand,setTrainingCommand]=useState<WorkoutNotificationCommand>();
  const [trainingOccurrence,setTrainingOccurrence]=useState<string>();
+ const [historySession,setHistorySession]=useState<{workoutId:string;id:string}>();
  useEffect(()=>{
   if(!signedIn||activationToken||offlineShell)return;
   function returnToShare(){
@@ -620,7 +657,15 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
 
  useEffect(()=>{
   if(!member)return;
+  function openAnnouncements(){
+   if(view==='training'||offlineMode)return;
+   setAnnouncementRevision(value=>value+1);
+   if(view!=='communications'&&(view!=='home'||adminMode||!isSelf)){
+    void navigate({view:'home',mode:'user',memberId:''});
+   }
+  }
   function followLink(){
+   if(consumeShareFragment('comunicazioni')==='1')openAnnouncements();
    if(consumeShareFragment('calendario')==='1'&&view!=='training'){
     void navigate({view:'calendar',mode:'user',memberId:''});
    }
@@ -634,6 +679,11 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    }
   }
   function receiveInviteNotice(event:MessageEvent){
+   if(event.data?.type==='OPEN_GYM_ANNOUNCEMENTS'&&event.source===navigator.serviceWorker.controller){
+    event.ports[0]?.postMessage(true);
+    openAnnouncements();
+    return;
+   }
    if(event.data?.type==='OPEN_WORKOUT_CALENDAR'&&event.source===navigator.serviceWorker.controller){
     event.ports[0]?.postMessage(true);
     if(view!=='training')void navigate({view:'calendar',mode:'user',memberId:''});
@@ -651,7 +701,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    window.removeEventListener('hashchange',followLink);
    navigator.serviceWorker?.removeEventListener('message',receiveInviteNotice);
   };
- },[member,canManageMembers,offlineMode,data,navigate,view]);
+ },[member,canManageMembers,offlineMode,data,navigate,view,adminMode,isSelf]);
 
  useEffect(()=>{
   if(!canManageMembers||!adminMode||networkFailed)return;
@@ -661,7 +711,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    controller?.abort();
    const request=new AbortController();
    controller=request;
-   void fetch('/api/admin/invite-requests?count=1',{cache:'no-store',signal:request.signal}).then(async response=>{
+   void fetchPrivate('/api/admin/invite-requests?count=1',{cache:'no-store',signal:request.signal}).then(async response=>{
     if(!response.ok)return;
     const body=await response.json() as {pendingCount:number};
     if(!request.signal.aborted&&Number.isSafeInteger(body.pendingCount))setInviteCount(body.pendingCount);
@@ -675,15 +725,18 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    window.clearInterval(interval);
    document.removeEventListener('visibilitychange',refreshInviteCount);
   };
- },[canManageMembers,adminMode,networkFailed]);
+ },[canManageMembers,adminMode,networkFailed,fetchPrivate]);
 
  function manageInviteRequest(request:InviteRequest){
   inviteLookup.current?.abort();
   const lookup=new AbortController();
   inviteLookup.current=lookup;
-  void fetchAdminList<{member:Member|null}>(new URLSearchParams({adminList:'recipients',email:request.email}),lookup.signal)
+  void fetchAdminList<{member:Member|null}>(new URLSearchParams({adminList:'invite',email:request.email}),lookup.signal)
    .then(({member:existing})=>{
     if(lookup.signal.aborted)return;
+    if(existing?.role==='admin'&&!canManageStaff){
+     toast.error('Chiedi al proprietario di gestire l’invito dello staff.');return;
+    }
     setSelectedInviteRequest(request);
     if(existing){setAccessMember(existing);return;}
     setPrepareInvitation(true);
@@ -704,7 +757,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
 
  async function resolveInviteRequest(requestId:string){
   try{
-   const response=await fetch('/api/admin/invite-requests',{
+   const response=await fetchPrivate('/api/admin/invite-requests',{
     method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({action:'resolve',id:requestId}),
    });
    if(!response.ok)throw new Error();
@@ -724,6 +777,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    if(!saved?.notifications||saved.id!==request.sessionId)return false;
    if(await navigate({view:'training',mode:'user',memberId:'',detailId:request.workoutId})){
     setTrainingOccurrence(undefined);
+    setHistorySession(undefined);
     setTrainingCommand(request);
    }
    // The app owns the existing navigation and draft confirmation.
@@ -810,12 +864,11 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    return 'device';
   }
   if(offlineMode||networkFailed)throw new Error('Connettiti a internet per salvare.');
-  const response=await fetch('/api/gym',{
+  const response=await fetchPrivate('/api/gym',{
    method:'POST',headers:{'Content-Type':'application/json'},
    body:JSON.stringify({...body,operationId,expectedMemberId:member.id}),
   }).catch(()=>{throw new Error(errorMessage);});
   const result=await response.json().catch(()=>{throw new Error(errorMessage);}) as {ok?:boolean;error?:string;code?:string;memberId?:string};
-  if(response.status===403&&result.code==='app_access_blocked')await applyAccessBlock(result.memberId??member.id);
   if(response.status===400&&result.code==='workout_assignment_removed'&&body.seriesNumber!==undefined){
    void load(selectedId.current).catch(()=>{});
    throw new WorkoutAssignmentRemoved(result.error);
@@ -857,7 +910,11 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   }).catch(()=>toast.error('Impossibile aggiornare la modifica in attesa.'));
  }
  const exMap=new Map(data?.exercises.map(e=>[e.id,e])??[]),workMap=new Map(data?.workouts.map(w=>[w.id,w])??[]);
- const active=data?.workouts.filter(w=>!w.archived)??[],workout=workMap.get(activeWorkout),exercise=exMap.get(activeExercise);
+ // After a local creation is acknowledged the queue can be empty before
+ // the next GET includes the sheet. Keep the current screen mounted.
+ const syncingWorkout=view==='training'&&isSelf&&!workMap.has(activeWorkout)&&localState?.ownerId===member?.id
+  ?localData?.workouts.find(row=>row.id===activeWorkout&&row.member_id===member?.id):undefined;
+ const active=data?.workouts.filter(w=>!w.archived)??[],workout=workMap.get(activeWorkout)??syncingWorkout,exercise=exMap.get(activeExercise);
  const weekday=weekdayFromCalendarDate(calendarDay);
  const calendarSessions=useMemo(
   ()=>[...(data?.trainingSessions??[]),...(data?.workoutCalendar?.sessions??[])],
@@ -893,7 +950,10 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   });
   return ()=>{live=false;};
  },[view,member?.id,offline.copyEnabled,todaysCandidates,calendarSessions]);
- const resumeSlots=offline.copyEnabled&&resumeToday?.owner===member?.id?resumeToday?.slots:undefined;
+ const resumeSlots=new Map(offline.copyEnabled&&resumeToday?.owner===member?.id?resumeToday?.slots:undefined);
+ for(const session of data?.trainingSessions??[]){
+  if(session.status==='in_progress'&&!resumeSlots.has(session.workoutId))resumeSlots.set(session.workoutId,session.occurrenceDate??undefined);
+ }
  const todayWorkouts=todaysCandidates.map(candidate=>({
   ...candidate,
   resume:!!resumeSlots?.has(candidate.workout.id)&&
@@ -963,6 +1023,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   }
   resetView('members');
   const filters={...defaultRosterFilters,role:'user' as const};
+  if(selected==='active')filters.status='active';
   if(selected==='blocked')filters.appAccess='blocked';
   if(selected==='membership-soon'||selected==='membership-expired')filters.subscriptionExpiry=selected==='membership-soon'?'soon':'expired';
   if(selected==='certificate-soon'||selected==='certificate-expired')filters.medicalExpiry=selected==='certificate-soon'?'soon':'expired';
@@ -996,20 +1057,22 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   };
  }
  function editWorkout(w:Workout){
+  const items=data?.items.filter(item=>item.workout_id===w.id)??[];
+  if(!completeWorkoutItems(w,items)){toast.error(incompleteWorkoutMessage);return;}
   startWorkoutDraft({id:w.id,version:w.version,official:!!w.official,memberId:w.member_id,title:w.title,description:w.description,
-   scheduleAtOpen:w.schedule,
-   items:(data?.items.filter(item=>item.workout_id===w.id)??[]).map(draftItem)});
+   scheduleAtOpen:w.schedule,baseItemCount:items.length,items:items.map(draftItem)});
  }
  function startWorkoutImport(draft:ImportedWorkoutDraft,exercises:Exercise[],trigger:HTMLButtonElement|null){
   startWorkoutDraft({...draft,importedPrivateExercises:exercises.filter(exercise=>exercise.owner_id===draft.memberId)},trigger);
  }
  async function startWorkoutVariant(source:Workout,items:WorkoutItem[],trigger?:HTMLElement){
-  if(!data||!isSelf||source.member_id!==member?.id||!source.official||source.archived||!items.length||variantRequest.current)return;
+  if(!data||!isSelf||source.member_id!==member?.id||!source.official||source.archived||variantRequest.current)return;
+  if(!completeWorkoutItems(source,items)){toast.error(incompleteWorkoutMessage);return;}
   const request=new AbortController();
   variantRequest.current=request;
   setVariantLoading(true);
   try{
-   const response=await fetch('/api/gym?variant='+encodeURIComponent(source.id),{cache:'no-store',signal:request.signal});
+   const response=await fetchPrivate('/api/gym?variant='+encodeURIComponent(source.id),{cache:'no-store',signal:request.signal});
    if(!response.ok)throw new Error('Impossibile recuperare i carichi della scheda. Riprova.');
    const {entries:serverWeights}=await response.json() as {entries:Entry[]};
    if(request.signal.aborted)return;
@@ -1030,7 +1093,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
     return {...draft,sourceItemId:id,weight:weight==null?'':String(weight)};
    });
    startWorkoutDraft({official:false,memberId:source.member_id,title,description:source.description,items:variants,
-    variant:{sourceId:source.id,defaultTitle:title}},trigger);
+    baseItemCount:items.length,variant:{sourceId:source.id,defaultTitle:title}},trigger);
   }catch{
    if(!request.signal.aborted)toast.error('Impossibile recuperare i carichi della scheda. Riprova.');
   }finally{
@@ -1060,7 +1123,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    const result=await mutate({
    action:'workout',id,version,official,memberId,title,description,
    ...(schedule?{schedule}:{}),
-   advancedFormat:1,
+   advancedFormat:1,baseItemCount:draft.baseItemCount,
    items,
    ...(variant?{variantOfWorkoutId:variant.sourceId,useDefaultVariantTitle:title===variant.defaultTitle}:{}),
   },variant?'Variante salvata':'Scheda salvata',Boolean(variant||importedPrivateExercises),workoutWrite);
@@ -1136,8 +1199,9 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    throw error;
   }
  }
- function launchWorkout(workout:Workout,origin?:'today'|'calendar',occurrence?:string){
+ function launchWorkout(workout:Workout,origin?:'today'|'calendar',occurrence?:string,sessionId?:string){
   setTrainingCommand(undefined);
+  setHistorySession(sessionId?{workoutId:workout.id,id:sessionId}:undefined);
   setTrainingOccurrence(occurrence??todaysCandidates.find(candidate=>candidate.workout.id===workout.id)?.sourceDate);
   void navigate({view:'training',detailId:workout.id},false,origin);
  }
@@ -1174,7 +1238,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   if(!offline.online||networkFailed)throw new Error('Appunti in questa finestra. Torna online per salvarli.');
   let response:Response,result:{ok?:boolean;id?:string;annotation?:Annotation;currentAnnotation?:Annotation|null;error?:string;code?:string;memberId?:string};
   try{
-   response=await fetch('/api/gym',{method:'POST',signal:AbortSignal.timeout(8000),headers:{'Content-Type':'application/json'},
+   response=await fetchPrivate('/api/gym',{method:'POST',signal:AbortSignal.timeout(8000),headers:{'Content-Type':'application/json'},
     body:JSON.stringify({...body,operationId,expectedMemberId:owner})});
    if(response.status>=500||response.status===429){
     if(canQueue)return enqueue();
@@ -1188,7 +1252,6 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
    }
    throw reason;
   }
-  if(response.status===403&&result.code==='app_access_blocked')await applyAccessBlock(result.memberId??owner);
   const saved=result.annotation;
   if(!response.ok){
    if(response.status===409){
@@ -1279,14 +1342,17 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
  if(!signedIn||activationToken)return <GymLogin googleClientId={googleClientId} activationToken={activationToken} onDismiss={dismissActivation} chatgptEnabled={chatgptEnabled}/>;
  if(!data)return <div className="entry-page"><Brand/><div className="loading-card">{loading?<><LoaderCircle className="spin" size={28}/><h2>Caricamento della tua area</h2><Skeleton className="h-4 w-64"/><Skeleton className="h-4 w-48"/></>:<><LockKeyhole size={30}/><h2>Accesso all’area allenamento</h2><p role="alert">{error}</p><button className="btn btn-primary" onClick={()=>run(()=>load())}>Riprova</button>{networkFailed&&localState&&<button className="btn btn-outline" onClick={()=>setOpenSaved(true)}>Apri le schede salvate</button>}<a className="btn btn-quiet" href="/api/auth/logout" target="_top">Cambia account</a></>}</div><Toaster theme="dark"/></div>;
  if(!data.initialized)return <div className="entry-page"><div className="entry-brand"><Brand/></div><div className="entry-layout"><div className="entry-copy"><span className="eyebrow">BENVENUTO IN IRON HOUSE</span><h1>IL PRIMO PASSO.<br/><em>LA TUA PALESTRA,<br/>CONNESSA.</em></h1><p>Gestisci gli iscritti e le schede ufficiali.<br/>Lascia agli atleti lo spazio per i loro progressi.</p></div><form className="entry-form" onSubmit={e=>{e.preventDefault();run(async()=>{await mutate({action:'setup',name:setupName,examples},'La tua palestra è pronta');});}}><div className="entry-symbol"><ShieldCheck size={30}/></div><h2>Configura la palestra</h2><p>Il tuo account sarà il primo amministratore di Iron House Gym Osimo.</p><Field label="Il tuo nome"><input value={setupName} onChange={e=>setSetupName(e.target.value)} required minLength={2} maxLength={100} autoComplete="name"/></Field><Field label="Email dell’account"><input value={data.identity.email} readOnly/></Field><label className="check-field"><Checkbox checked={examples} onCheckedChange={v=>setExamples(v===true)}/><span>Inizia con due schede di esempio<small>Puoi modificarle o archiviarle in qualsiasi momento.</small></span></label><button className="btn btn-primary wide" disabled={busy}><ShieldCheck size={17}/>{busy?'Preparazione…':'Crea la mia area'}</button></form></div><Toaster theme="dark"/></div>;
- const workoutItems=workout?data.items.filter(item=>item.workout_id===workout.id).sort((a,b)=>a.position-b.position):[];
+ const workoutRows=syncingWorkout&&localData?localData.items:data.items;
+ const workoutItems=workout?workoutRows.filter(item=>item.workout_id===workout.id).sort((a,b)=>a.position-b.position):[];
  const warmupExercise=exercise?.id===WARMUP_EXERCISE_ID;
  const warmupLog=logDraft?.exerciseId===WARMUP_EXERCISE_ID;
  const expiryDialog=member?.role==='user'&&isSelf&&expiryDismissedFor!==member.id&&
   <MembershipExpiryDialog subscriptionExpiresOn={member.subscription_expires_on}
    certificateExpiresOn={offlineMode?undefined:member.medical_certificate_expires_on} today={calendarDay}
    onDismiss={()=>setExpiryDismissedFor(member.id)} focusAfterClose={()=>pageHeading.current}/>;
- if(view==='training'&&workout&&member&&isSelf&&!workout.archived&&workoutItems.length){
+ const historySessionId=historySession?.workoutId===workout?.id?historySession?.id:undefined;
+ const openSession=data.trainingSessions?.find(row=>row.workoutId===workout?.id&&row.status==='in_progress');
+ if(view==='training'&&workout&&member&&isSelf&&((!workout.archived&&workoutItems.length)||openSession||historySessionId)){
   const items=workoutItems.map(item=>{
    const annotation=data.annotations.find(a=>a.item_id===item.id);
    const machine=data.machines.find(m=>m.id===item.machine_id);
@@ -1315,6 +1381,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   return <>{expiryDialog}<Suspense fallback={<main className="training-screen"><p role="status">Apertura allenamento…</p></main>}>
    <WorkoutSessionScreen key={member.id+':'+workout.id} owner={member.id} workoutId={workout.id} title={workout.title}
     items={items} workoutVersion={workout.version} occurrenceDate={trainingOccurrence}
+    openSessionId={openSession?.id} historySessionId={historySessionId}
     progressionReferences={data.progressionReferences}
     onBegin={startTrainingSession} onFinish={finishTrainingSession}
     itemAliases={localState?.itemAliases} command={trainingCommand} onSave={saveTrainingLap}
@@ -1353,21 +1420,25 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
  const catalogVisible=catalogBase.filter(exercise=>equipmentFilter==='all'||(exercise.equipment||'free')===equipmentFilter);
  return <SidebarProvider style={{'--sidebar-width':'244px'} as React.CSSProperties}><SideNav member={member!} view={view} mode={adminMode?'admin':'user'} name={member!.name} email={member!.email} photoUrl={photoUrl} onView={resetView} onMode={switchMode} isAdmin={!!isAdmin} offline={offlineMode} inviteCount={inviteCount} onLogout={()=>void logout()}/><main className="app-main"><header className="topbar"><div className="topbar-left"><SidebarTrigger className="sidebar-trigger"/><span className="topbar-label">{adminMode?'AMMINISTRAZIONE':'AREA ATLETA'}</span><span className="topbar-divider">/</span><span>Iron House Gym Osimo</span></div><div className="topbar-date"><CalendarDays size={16}/><span>{new Date(calendarDay+'T00:00:00Z').toLocaleDateString('it-IT',{timeZone:'UTC',day:'numeric',month:'long',year:'numeric'})}</span>{loading&&<LoaderCircle size={16} className="spin"/>}</div></header><div className="workspace">{!isAdmin&&(view!=='settings'||!!localState?.issues.length||(offlineShell&&offline.online))&&<OfflineStatus state={localState} disconnected={!offline.online||networkFailed} shell={offlineShell} syncing={offline.syncing} error={offline.error} copyEnabled={offline.copyEnabled} onRetrySnapshot={serverData?()=>void snapshot(serverData):undefined} onManageCopy={view!=='settings'?()=>resetView('settings'):undefined} onSync={syncNow} onResolve={resolvePending}/>}
  {networkFailed&&<div className="error-banner" role="status"><span>{localState?'Server non disponibile. Puoi usare la copia salvata sul dispositivo.':'Server non disponibile.'}</span><button onClick={()=>run(()=>load())}>Riprova online</button>{!offlineMode&&localState&&<button onClick={()=>setOpenSaved(true)}>Apri le schede salvate</button>}</div>}
- {error&&!offlineMode&&!networkFailed&&<div className="error-banner" role="alert"><span>{error}</span><button onClick={()=>run(()=>load(selectedId.current))}>Riprova</button></div>}{targetExternal&&<div className="member-banner"><Users size={18}/><span>Profilo di <strong>{target?.name}</strong></span><button onClick={()=>setView('exercises')}>Esercizi e record<TrendingUp size={16}/></button><button onClick={()=>{void navigate({view:'members',memberId:''});}}>Torna agli iscritti<X size={16}/></button></div>}<div className="page-heading"><div>{backLink&&<button className="back-link" onClick={()=>setView(backLink.view)}><ChevronLeft size={15}/>{backLink.label}</button>}<span className="eyebrow">{view==='home'?'BENTORNATO, '+member!.name.split(' ')[0].toUpperCase():adminMode?'IRON HOUSE · GESTIONE':'IRON HOUSE · TRAINING'}</span><h1 ref={pageHeading} tabIndex={-1}>{pageTitle}</h1>{view==='home'&&<p>{adminMode?'Iscritti e programmi, sotto controllo.':'Un allenamento alla volta. Un progresso in più.'}</p>}{view==='exercises'&&<p>Il tuo carico migliore. Ogni passo per arrivarci.</p>}</div><div className="heading-actions">{view==='home'&&isAdmin&&!adminMode&&<button className="btn btn-outline" onClick={()=>switchMode('admin')}><ShieldCheck size={18}/>Gestione palestra</button>}{view==='machines'&&adminMode&&hasStaffCapability(member,'catalog')&&<button className="btn btn-primary" onClick={()=>setMachineDraft({name:'',muscle:'Full body',description:'',status:'available',settings:defaultMachineFields('')})}><Plus size={18}/>Nuovo macchinario</button>}{['home','workouts'].includes(view)&&!adminMode&&<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={18}/>Nuova scheda</button>}{['home','members'].includes(view)&&adminMode&&canManageMembers&&<button className="btn btn-primary" onClick={()=>setMemberDraft({name:'',email:'',role:'user',status:'active'})}><Plus size={18}/>Aggiungi iscritto</button>}{view==='workouts'&&adminMode&&targetExternal&&canManageOfficial&&<button className="btn btn-primary" onClick={()=>newWorkout(true,target!.id)}><Plus size={18}/>Assegna scheda ufficiale</button>}{view==='official'&&<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={18}/>Nuova scheda ufficiale</button>}{(view==='exercises'||view==='catalog')&&!offlineMode&&(isSelf||adminMode)&&<button className="btn btn-outline" onClick={()=>setExerciseDraft({name:'',muscle:'Full body',description:'',shared:adminMode})}><Plus size={18}/>Nuovo esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&exercise.owner_id===member?.id&&<button className="btn btn-outline" onClick={()=>deleteExercise(exercise)}><Trash2 size={17}/>Elimina esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&<button className="btn btn-primary" onClick={()=>newLog(exercise.id)}><Plus size={18}/>Registra progressione</button>}{view==='workout'&&workout&&<>{(workout.official?canManageOfficial:isSelf)&&<>{!offlineMode&&<button className="btn btn-outline" disabled={busy} onClick={()=>archiveWorkout(workout)}>{workout.archived?<RotateCcw size={17}/>:<Archive size={17}/>}<span>{workout.archived?'Ripristina':'Archivia'}</span></button>}{!workout.archived&&<button className="btn btn-primary" onClick={()=>editWorkout(workout)}><Pencil size={17}/>Modifica scheda</button>}</>}</>}</div></div>
+ {error&&!offlineMode&&!networkFailed&&<div className="error-banner" role="alert"><span>{error}</span><button onClick={()=>run(()=>load(selectedId.current))}>Riprova</button></div>}{targetExternal&&<div className="member-banner"><Users size={18}/><span>Profilo di <strong>{target?.name}</strong></span>{canManageStaff&&<button onClick={()=>setView('exercises')}>Esercizi e record<TrendingUp size={16}/></button>}<button onClick={()=>{void navigate({view:canManageMembers?'members':'official',memberId:''});}}>{canManageMembers?'Torna agli iscritti':'Torna alle schede ufficiali'}<X size={16}/></button></div>}<div className="page-heading"><div>{backLink&&<button className="back-link" onClick={()=>setView(backLink.view)}><ChevronLeft size={15}/>{backLink.label}</button>}<span className="eyebrow">{view==='home'?'BENTORNATO, '+member!.name.split(' ')[0].toUpperCase():adminMode?'IRON HOUSE · GESTIONE':'IRON HOUSE · TRAINING'}</span><h1 ref={pageHeading} tabIndex={-1}>{pageTitle}</h1>{view==='home'&&<p>{adminMode?'Iscritti e programmi, sotto controllo.':'Un allenamento alla volta. Un progresso in più.'}</p>}{view==='exercises'&&<p>Il tuo carico migliore. Ogni passo per arrivarci.</p>}</div><div className="heading-actions">{view==='home'&&isAdmin&&!adminMode&&<button className="btn btn-outline" onClick={()=>switchMode('admin')}><ShieldCheck size={18}/>Gestione palestra</button>}{view==='machines'&&adminMode&&hasStaffCapability(member,'catalog')&&<button className="btn btn-primary" onClick={()=>setMachineDraft({name:'',muscle:'Full body',description:'',status:'available',settings:defaultMachineFields('')})}><Plus size={18}/>Nuovo macchinario</button>}{['home','workouts'].includes(view)&&!adminMode&&<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={18}/>Nuova scheda</button>}{['home','members'].includes(view)&&adminMode&&canManageMembers&&<button className="btn btn-primary" onClick={()=>setMemberDraft({name:'',email:'',role:'user',status:'active'})}><Plus size={18}/>Aggiungi iscritto</button>}{view==='workouts'&&adminMode&&targetExternal&&canManageOfficial&&<button className="btn btn-primary" onClick={()=>newWorkout(true,target!.id)}><Plus size={18}/>Assegna scheda ufficiale</button>}{view==='official'&&<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={18}/>Nuova scheda ufficiale</button>}{(view==='exercises'||view==='catalog')&&!offlineMode&&(isSelf||adminMode)&&<button className="btn btn-outline" onClick={()=>setExerciseDraft({name:'',muscle:'Full body',description:'',shared:adminMode})}><Plus size={18}/>Nuovo esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&exercise.owner_id===member?.id&&<button className="btn btn-outline" onClick={()=>deleteExercise(exercise)}><Trash2 size={17}/>Elimina esercizio</button>}{exerciseView&&isSelf&&exercise&&!exercise.archived&&<button className="btn btn-primary" onClick={()=>newLog(exercise.id)}><Plus size={18}/>Registra progressione</button>}{view==='workout'&&workout&&<>{(workout.official?canManageOfficial:isSelf)&&<>{!offlineMode&&<button className="btn btn-outline" disabled={busy} onClick={()=>archiveWorkout(workout)}>{workout.archived?<RotateCcw size={17}/>:<Archive size={17}/>}<span>{workout.archived?'Ripristina':'Archivia'}</span></button>}{!workout.archived&&<button className="btn btn-primary" onClick={()=>editWorkout(workout)}><Pencil size={17}/>Modifica scheda</button>}</>}</>}</div></div>
  {view==='home'&&<>{!adminMode&&isSelf&&<TodayWorkouts weekday={weekday} workouts={todayWorkouts}
   onLaunch={(workout,sourceDate)=>launchWorkout(workout,'today',sourceDate)} onOpen={openWorkout}/>}
   {!adminMode&&isSelf&&<WorkoutExpiryNotice workouts={data.workouts} today={calendarDay} onOpen={openWorkout}/>}
   {!adminMode&&isSelf&&<WorkoutCalendarOverview today={calendarDay} workouts={data.workouts} calendar={data.workoutCalendar} sessions={calendarSessions}
-   onOpen={()=>resetView('calendar')}/>}{adminMode?<ManagementDashboard key={member!.id} onSelect={showDashboardList}/>:<div className="stat-grid"><><Stat label="SCHEDE ATTIVE" value={String(active.length).padStart(2,'0')} detail={`${active.filter(w=>w.official).length} ufficiali · ${active.filter(w=>!w.official).length} personali`} icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('workouts')}/><Stat label="GIORNI DI ALLENAMENTO" value={String(workoutDays.length).padStart(2,'0')} detail="Con almeno un allenamento registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('statistics')}/><Stat label="RECORD DI CARICO" value={String(weightRecordCount).padStart(2,'0')} detail="Esercizi con un carico registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('records')}/></></div>}{adminMode?<>{canManageMembers&&<><AdminAdoption/><div className="section-heading"><h2>Gli iscritti</h2><button className="text-button" onClick={()=>setView('members')}>Visualizza tutti<ChevronRight size={16}/></button></div><MemberTable viewerId={member!.id} members={data.members.slice(0,5)} onOpen={m=>{if(canManageOfficial)void navigate({view:'workouts',memberId:m.id});else openMemberEditor(m);}} onEdit={openMemberEditor} onAccess={setAccessMember} canManageStaff={canManageStaff} onMembership={setMembershipMember}/></>}{canManageOfficial&&<><div className="section-heading"><h2>Le ultime schede ufficiali</h2><button className="text-button" onClick={()=>setView('official')}>Tutte le schede<ChevronRight size={16}/></button></div>{data.adminWorkouts.length?cards(data.adminWorkouts.filter(w=>!w.archived).slice(0,3),true):<EmptyState title="Il prossimo programma parte da qui" description="Crea una scheda ufficiale e assegnala a un iscritto." action={<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={16}/>Crea scheda ufficiale</button>}/>}</>}</>:<div className="home-columns"><section>{(otherHomeWorkouts.length>0||active.length===0)&&<div className="section-heading"><h2>Le tue schede</h2><button className="text-button" onClick={()=>setView('workouts')}>Visualizza tutte<ChevronRight size={16}/></button></div>}{otherHomeWorkouts.length?cards(otherHomeWorkouts):active.length?null:<EmptyState title="Pronto per la prima scheda?" description="Le schede del trainer appariranno qui. Puoi già creare una scheda personale." action={<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={16}/>Crea scheda</button>}/>}<div className="training-note"><LockKeyhole size={19}/><div><strong>Il programma del trainer, i tuoi appunti.</strong><p>Nelle schede ufficiali aggiungi carichi e note personali. Le indicazioni della palestra restano sempre riconoscibili.</p></div></div></section><aside>{recent()}<section className="record-callout"><Trophy size={24}/><span className="eyebrow">LA TUA PROGRESSIONE</span><h3>Supera il tuo<br/>ultimo allenamento.</h3><p>Ritrova carichi, record e note di ogni esercizio.</p><button className="text-button" onClick={()=>setView('records')}>Esplora i tuoi record<ChevronRight size={16}/></button></section></aside></div>}</>}
+   onOpen={()=>resetView('calendar')}/>}{adminMode?<ManagementDashboard key={member!.id+calendarDay+adminListRevision} onSelect={showDashboardList}/>:<div className="stat-grid"><><Stat label="SCHEDE ATTIVE" value={String(active.length).padStart(2,'0')} detail={`${active.filter(w=>w.official).length} ufficiali · ${active.filter(w=>!w.official).length} personali`} icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('workouts')}/><Stat label="GIORNI DI ALLENAMENTO" value={String(workoutDays.length).padStart(2,'0')} detail="Con almeno un allenamento registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('statistics')}/><Stat label="RECORD DI CARICO" value={String(weightRecordCount).padStart(2,'0')} detail="Esercizi con un carico registrato" icon={<ChevronRight aria-hidden="true"/>} onClick={()=>resetView('records')}/></></div>}{adminMode?<>{canManageMembers&&<><AdminAdoption/><div className="section-heading"><h2>Gli iscritti</h2><button className="text-button" onClick={()=>setView('members')}>Visualizza tutti<ChevronRight size={16}/></button></div><MemberTable viewerId={member!.id} members={data.members.slice(0,5)} onOpen={m=>{if(canManageOfficial)void navigate({view:'workouts',memberId:m.id});else openMemberEditor(m);}} onEdit={openMemberEditor} onAccess={setAccessMember} canManageStaff={canManageStaff} onMembership={setMembershipMember}/></>}{canManageOfficial&&<><div className="section-heading"><h2>Le ultime schede ufficiali</h2><button className="text-button" onClick={()=>setView('official')}>Tutte le schede<ChevronRight size={16}/></button></div>{data.adminWorkouts.length?cards(data.adminWorkouts.filter(w=>!w.archived).slice(0,3),true):<EmptyState title="Il prossimo programma parte da qui" description="Crea una scheda ufficiale e assegnala a un iscritto." action={<button className="btn btn-primary" onClick={()=>newWorkout(true)}><Plus size={16}/>Crea scheda ufficiale</button>}/>}</>}</>:<div className="home-columns"><section>{(otherHomeWorkouts.length>0||active.length===0)&&<div className="section-heading"><h2>Le tue schede</h2><button className="text-button" onClick={()=>setView('workouts')}>Visualizza tutte<ChevronRight size={16}/></button></div>}{otherHomeWorkouts.length?cards(otherHomeWorkouts):active.length?null:<EmptyState title="Pronto per la prima scheda?" description="Le schede del trainer appariranno qui. Puoi già creare una scheda personale." action={<button className="btn btn-primary" onClick={()=>newWorkout()}><Plus size={16}/>Crea scheda</button>}/>}<div className="training-note"><LockKeyhole size={19}/><div><strong>Il programma del trainer, i tuoi appunti.</strong><p>Nelle schede ufficiali aggiungi carichi e note personali. Le indicazioni della palestra restano sempre riconoscibili.</p></div></div></section><aside>{recent()}<section className="record-callout"><Trophy size={24}/><span className="eyebrow">LA TUA PROGRESSIONE</span><h3>Supera il tuo<br/>ultimo allenamento.</h3><p>Ritrova carichi, record e note di ogni esercizio.</p><button className="text-button" onClick={()=>setView('records')}>Esplora i tuoi record<ChevronRight size={16}/></button></section></aside></div>}</>}
  {view==='calendar'&&!adminMode&&isSelf&&<WorkoutCalendar today={calendarDay} calendar={data.workoutCalendar}
    workouts={data.workouts} offline={offlineMode||networkFailed} canSave={canManageAccount||offline.copyEnabled} onSave={saveWorkoutCalendarOccurrence}
    sessionSummaries={calendarSessions} resumeSlots={resumeSlots}
    onOpen={id=>{const selected=workMap.get(id);if(selected)openWorkout(selected);}}
    onLaunch={(id,sourceDate)=>{const selected=workMap.get(id);if(selected)launchWorkout(selected,'calendar',sourceDate);}}
    history={<WorkoutSessionHistory owner={member!.id} offline={offlineMode||networkFailed} sessions={data.trainingSessions} entries={data.entries} exerciseNames={exMap}
-     onOpenWorkout={id=>{const selected=workMap.get(id);if(selected)openWorkout(selected);}}/>}/>}
- {view==='home'&&!adminMode&&isSelf&&<GymAnnouncements key={member!.id} offline={!canManageAccount}/>}
- {view==='communications'&&adminMode&&hasStaffCapability(member,'communications')&&<GymAnnouncements key={member!.id} manage offline={!canManageAccount}/>}
+     onResume={session=>{
+      const selected=workMap.get(session.workoutId);
+      if(selected)launchWorkout(selected,'calendar',session.occurrenceDate??undefined,session.id);
+      else toast.error('Riconnettiti per recuperare la scheda della sessione.');
+     }}/>}/>}
+ {view==='home'&&!adminMode&&isSelf&&<GymAnnouncements key={member!.id} today={calendarDay} revision={announcementRevision} offline={!canManageAccount}/>}
+ {view==='communications'&&adminMode&&hasStaffCapability(member,'communications')&&<GymAnnouncements key={member!.id} today={calendarDay} revision={announcementRevision} manage offline={!canManageAccount}/>}
  {view==='settings'&&adminMode&&canManageStaff&&canManageAccount&&<StaffManagement
   onChanged={()=>{setAdminListRevision(value=>value+1);run(()=>load());}}/>}
  {expiryDialog}
@@ -1493,8 +1564,9 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   }}/>}
   <div className="training-note"><ShieldCheck size={20}/><div><strong>Un account, più modi per accedere.</strong><p>{chatgptEnabled?(googleClientId?'L’iscritto accede con Google o ChatGPT usando l’email indicata.':'L’iscritto accede con ChatGPT usando l’email indicata. Il sito deve essere condiviso con lui per permettergli di raggiungere l’app.'):'L’iscritto può accedere con Google oppure con nome utente o email e password. Usa “Invito e accesso” per preparare l’email, copiare il link e controllare lo stato dell’attivazione.'}</p></div></div>
  </>}
- {view==='workout'&&workout&&<><div className="workout-actions">{!adminMode&&isSelf&&!workout.archived&&workoutItems.length>0&&
- <WorkoutLaunchButton key={workout.id} buttonRef={workoutLaunchRef} owner={member!.id} workoutId={workout.id} onOpen={()=>launchWorkout(workout)}/>}
+ {view==='workout'&&workout&&<><div className="workout-actions">{!adminMode&&isSelf&&(!workout.archived&&workoutItems.length>0||!!openSession)&&
+ <WorkoutLaunchButton key={workout.id} buttonRef={workoutLaunchRef} owner={member!.id} workoutId={workout.id} openSession={!!openSession}
+  onOpen={()=>launchWorkout(workout,undefined,undefined,workout.archived?openSession?.id:undefined)}/>}
  {canPlanWorkout&&<button type="button" className="btn btn-outline" id="workout-schedule-trigger"
   disabled={!canSaveSchedule||busy} title={canSaveSchedule?undefined:'Connettiti per salvare i giorni.'}
   onClick={()=>openSchedule(workout)}><CalendarDays size={16} aria-hidden="true"/>Pianifica allenamento</button>}
@@ -1506,6 +1578,7 @@ function GymWorkspace({signedIn,signedInMemberId,googleClientId,provider,chatgpt
   <button type="button" className="btn btn-outline workout-variant-launch" disabled={variantLoading} aria-busy={variantLoading}
    onClick={event=>void startWorkoutVariant(workout,workoutItems,event.currentTarget)}>Crea variante</button>}
  </div>
+ {!completeWorkoutItems(workout,workoutItems)&&<p className="error-banner" role="alert">{incompleteWorkoutMessage}</p>}
  <WorkoutExpiration key={workout.id} workout={workout} today={calendarDay}
   editable={adminMode&&canManageAccount&&hasStaffCapability(member,'workouts')}
   onSave={(expiresOn,expectedExpiry)=>mutate({action:'workout-expiry',id:workout.id,expiresOn,expectedExpiry},'Scadenza aggiornata',true)}/>
@@ -1776,7 +1849,7 @@ function MemberTable({members,viewerId,detailed=false,onOpen,onEdit,onAccess,onM
    <TableCell role="cell"><span className="mobile-member-label" aria-hidden="true">Abbonamento</span>
     {detailed?<span className={memberRosterStyles.detail}>
      {m.subscription_type&&<span>{m.subscription_type}</span>}
-     <MemberExpiry expiresOn={m.subscription_expires_on} today={currentDate}/>
+     <MemberExpiry expiresOn={m.subscription_expires_on} startsOn={m.subscription_starts_on} today={currentDate}/>
     </span>:m.subscription_type||'Non indicato'}
    </TableCell>
    {detailed&&<>
@@ -1804,14 +1877,14 @@ function MemberTable({members,viewerId,detailed=false,onOpen,onEdit,onAccess,onM
   </TableRow>)}</TableBody>
  </Table></div>;
 }
-function WorkoutLaunchButton({owner,workoutId,onOpen,buttonRef}:{owner:string;workoutId:string;onOpen:()=>void;buttonRef:Ref<HTMLButtonElement>}){
+function WorkoutLaunchButton({owner,workoutId,openSession,onOpen,buttonRef}:{owner:string;workoutId:string;openSession:boolean;onOpen:()=>void;buttonRef:Ref<HTMLButtonElement>}){
  const [resume,setResume]=useState(false);
  useEffect(()=>{
   let active=true;
   void readWorkoutSession(owner,workoutId).then(saved=>{if(active)setResume(!!saved);}).catch(()=>{});
   return ()=>{active=false;};
  },[owner,workoutId]);
- return <button ref={buttonRef} type="button" className="btn btn-primary workout-launch" onClick={onOpen}><Play size={19}/>{resume?'Riprendi allenamento':'Avvia scheda'}</button>;
+ return <button ref={buttonRef} type="button" className="btn btn-primary workout-launch" onClick={onOpen}><Play size={19}/>{resume||openSession?'Riprendi allenamento':'Avvia scheda'}</button>;
 }
 
 function WorkoutTimeHistory({entries,exercises,onDelete,deletionOffline}:{entries:Entry[];exercises:Map<string,Exercise>;onDelete?:(entry:Entry)=>void;deletionOffline:boolean}){

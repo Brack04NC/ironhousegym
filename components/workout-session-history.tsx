@@ -22,12 +22,32 @@ async function readDetails(id: string, signal: AbortSignal): Promise<SessionDeta
   return await response.json() as SessionDetails;
 }
 
-export async function readPreviousWorkoutSession(workoutId: string, sessionId: string | undefined, signal: AbortSignal) {
-  const params = new URLSearchParams({sessionHistory: '1', workoutId});
+export async function readOpenWorkoutSession(workoutId: string, sessionId: string | undefined, signal: AbortSignal) {
+  if (!sessionId) {
+    const params = new URLSearchParams({sessionHistory: '1', workoutId, activeOnly: '1'});
+    const response = await fetch('/api/gym?' + params, {cache: 'no-store', signal});
+    if (!response.ok) throw new Error('Impossibile controllare le sessioni in corso.');
+    const {sessions} = await response.json() as WorkoutSessionHistoryPage;
+    sessionId = sessions.find(row => row.status === 'in_progress')?.id;
+    if (!sessionId) return;
+  }
+  const {session} = await readDetails(sessionId, signal);
+  if (session.id !== sessionId || session.workoutId !== workoutId) throw new Error('La sessione non corrisponde alla scheda.');
+  return session;
+}
+
+export async function readPreviousWorkoutSession(workoutId: string, sessionId: string | undefined, signal: AbortSignal, startedAt?: string) {
+  // Use the cursor so an older resumed session cannot compare against later
+  // workouts. This also works while a newly started session is still queued.
+  const params = new URLSearchParams({sessionHistory: '1', workoutId, completedOnly: '1'});
+  if (sessionId && startedAt) {
+    params.set('before', startedAt);
+    params.set('beforeId', sessionId);
+  }
   const response = await fetch('/api/gym?' + params, {cache:'no-store',signal});
   if (!response.ok) return undefined;
   const {sessions} = await response.json() as WorkoutSessionHistoryPage;
-  const latest = sessions.find(session => session.id !== sessionId && (session.status === 'completed' || session.status === 'partial'));
+  const latest = sessions.find(session => session.status === 'completed' || session.status === 'partial');
   return latest ? (await readDetails(latest.id,signal)).session : undefined;
 }
 
@@ -65,6 +85,7 @@ export function WorkoutSessionDetails({sessionId, cached, offline = false, entri
   const current = detail?.session.id === sessionId ? detail : undefined;
   const summary = current?.session ?? cached;
   const measurements = current?.session.entries ?? entries.filter(entry => entry.session_id === sessionId);
+  const Heading = compact ? 'h2' : 'h4';
   const comparison = current?.previous ? workoutSessionComparison(current.session, current.previous) : [];
   return <div className="grid gap-4">
     {summary && <><p>{labels[summary.status]}</p><SessionMetrics summary={summary}/></>}
@@ -72,11 +93,11 @@ export function WorkoutSessionDetails({sessionId, cached, offline = false, entri
       onClick={() => setRetry(value => value + 1)}>Riprova</button></div>}
     {offline && <p>Dettaglio disponibile nella copia del dispositivo. Record e confronto si aggiornano online.</p>}
     {current && current.session.records.length > 0 && <section>
-      <h3>Record della sessione</h3>
+      <Heading>Record della sessione</Heading>
       <ul>{current.session.records.map(record => <li key={record.exerciseId}>{record.name} · {number.format(record.weight)} kg</li>)}</ul>
     </section>}
     {!compact && measurements.length > 0 && <section>
-      <h3>Registrazioni</h3>
+      <Heading>Registrazioni</Heading>
       <ul>{measurements.map(entry => {
         const planned = current?.session.plan.find(item => item.id === entry.workout_item_id);
         return <li key={entry.id} className="py-1">
@@ -93,9 +114,11 @@ export function WorkoutSessionDetails({sessionId, cached, offline = false, entri
       })}</ul>
     </section>}
     {current && <section>
-      <h3>Confronto con l’ultima sessione</h3>
+      <Heading>Confronto con l’ultima sessione</Heading>
       {comparison.length ? <ul>{comparison.map(row => <li key={row.entry.id} className="py-1">
-        <strong>{row.name}</strong> · Serie {row.entry.series_number} · {number.format(row.previous.weight)} kg × {row.previous.reps}
+        <strong>{row.name}</strong> · Serie {row.entry.series_number}
+        {!!row.entry.series_step && <> · Drop {row.entry.series_step}</>}
+        {' · '}{number.format(row.previous.weight)} kg × {row.previous.reps}
         {' → '}{number.format(row.entry.weight)} kg × {row.entry.reps}
         {' · '}{row.weightDifference > 0 ? '+' : ''}{number.format(row.weightDifference)} kg
         {' · '}{row.repsDifference > 0 ? '+' : ''}{row.repsDifference} rip.
@@ -104,8 +127,8 @@ export function WorkoutSessionDetails({sessionId, cached, offline = false, entri
   </div>;
 }
 
-export function WorkoutSessionHistory({owner, offline, sessions = [], entries, exerciseNames, onOpenWorkout}: {
-  owner: string; offline: boolean; sessions?: WorkoutSessionSummary[]; entries?: Entry[]; onOpenWorkout?: (workoutId: string) => void;
+export function WorkoutSessionHistory({owner, offline, sessions = [], entries, exerciseNames, onResume}: {
+  owner: string; offline: boolean; sessions?: WorkoutSessionSummary[]; entries?: Entry[]; onResume?: (session: WorkoutSessionSummary) => void;
   exerciseNames?: ReadonlyMap<string, Pick<Exercise,'name'>>;
 }) {
   const [page, setPage] = useState<{owner:string;sessions:WorkoutSessionSummary[];next:WorkoutSessionCursor|null}>();
@@ -151,8 +174,8 @@ export function WorkoutSessionHistory({owner, offline, sessions = [], entries, e
       <h3>{summary.title}</h3>
       <p><time dateTime={summary.startedAt}>{date.format(new Date(summary.startedAt))}</time></p>
       {open}
-      {summary.status === 'in_progress' && onOpenWorkout && <button type="button" className="btn btn-primary"
-        onClick={() => onOpenWorkout(summary.workoutId)}>Apri scheda</button>}
+      {summary.status === 'in_progress' && onResume && <button type="button" className="btn btn-primary"
+        onClick={() => onResume(summary)}>Riprendi o termina la sessione</button>}
     </> : <>
       {!list.length && <p>{offline || remote || error ? 'Nessuna sessione salvata. Le registrazioni precedenti sono in Esercizi e record.' : 'Caricamento delle sessioni…'}</p>}
       <ul className="divide-y divide-border">{list.map(session => <li key={session.id}>

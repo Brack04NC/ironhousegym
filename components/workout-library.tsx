@@ -1,6 +1,7 @@
 'use client';
 
-import {useEffect, useRef, useState} from 'react';
+import {useRef, useState} from 'react';
+import {usePagedList} from '@/hooks/use-paged-list';
 import {CalendarDays, ChevronRight, ClipboardList, Plus} from 'lucide-react';
 import type {Workout, WorkoutRecipient} from '@/lib/gym-types';
 import {addCalendarDays, formatMemberExpiryDate} from '@/lib/member-expiry';
@@ -22,24 +23,16 @@ export function WorkoutLibrary({owner, revision, disabled, onEdit, onAssigned}: 
   owner:string; revision:number; disabled:boolean;
   onEdit:(template?:WorkoutTemplate, duplicate?:boolean)=>void; onAssigned:()=>void;
 }) {
-  const [list, setList] = useState<WorkoutTemplateSummary[]>();
   const [expanded, setExpanded] = useState(false);
   const [assign, setAssign] = useState<WorkoutTemplateSummary>();
   const [recipients, setRecipients] = useState<WorkoutRecipient[]>([]);
   const [choice, setChoice] = useState<WorkoutRecipient>();
   const [busy, setBusy] = useState(false);
   const [notice, setNotice] = useState('');
-  const [refresh, setRefresh] = useState(0);
+  const {items:list,error,reload,next,loadMore,loadingMore} = usePagedList<WorkoutTemplateSummary>(
+    '/api/gym?templates=1','templates',expanded&&!disabled,revision,
+  );
   const attempt = useRef<{key:string;id:string}>(undefined);
-  useEffect(() => {
-    if (!expanded || disabled) return;
-    const controller = new AbortController();
-    void request<{templates:WorkoutTemplateSummary[]}>(undefined, '1', controller.signal)
-      .then(result => {if (!controller.signal.aborted) setList(result.templates);})
-      .catch(() => {if (!controller.signal.aborted) setNotice('Impossibile caricare i modelli.');});
-    return () => controller.abort();
-  }, [expanded, disabled, revision, refresh]);
-
   async function edit(template:WorkoutTemplateSummary, duplicate=false) {
     setBusy(true);
     setNotice('');
@@ -78,16 +71,20 @@ export function WorkoutLibrary({owner, revision, disabled, onEdit, onAssigned}: 
       </button>}
     </div>
     {expanded && (list?.length ? <ul className="divide-y divide-border">{list.map(model => <li key={model.id} className="py-3">
-      <strong>{model.title} · {model.count} esercizi</strong>
+      <strong>{model.title} · {model.count} {model.count===1?'esercizio':'esercizi'}</strong>
       {model.description && <p>{model.description}</p>}
       <div className="settings-actions">
         <button type="button" className="btn btn-outline" disabled={busy || disabled} onClick={() => void edit(model)}>Modifica modello</button>
         <button type="button" className="btn btn-outline" disabled={busy || disabled} onClick={() => void edit(model,true)}>Duplica</button>
         <button type="button" className="btn btn-primary" disabled={busy || disabled} onClick={() => {setAssign(model);setChoice(undefined);setRecipients([]);setNotice('');}}>Assegna</button>
       </div>
-    </li>)}</ul> : <p>{list ? 'Nessun modello salvato.' : 'Caricamento dei modelli…'}</p>)}
+    </li>)}</ul> : !error && <p>{list ? 'Nessun modello salvato.' : 'Caricamento dei modelli…'}</p>)}
+    {expanded && next && <button type="button" className="btn btn-quiet" onClick={loadMore} disabled={disabled || loadingMore || busy}>
+      {loadingMore?'Caricamento…':'Mostra altri modelli'}
+    </button>}
+    {expanded && error && <p role="alert">{error}</p>}
     {notice && !assign && <p role="status">{notice}</p>}
-    {expanded && notice && !assign && <button type="button" className="btn btn-outline" onClick={() => setRefresh(value=>value+1)}>Aggiorna elenco</button>}
+    {expanded && (notice || error) && !assign && <button type="button" className="btn btn-outline" onClick={reload}>Aggiorna elenco</button>}
     <Dialog open={!!assign} onOpenChange={open => {if (!open && !busy) setAssign(undefined);}}>
       <DialogContent>
         <DialogHeader><DialogTitle>Assegna {assign?.title}</DialogTitle><DialogDescription>Ogni atleta riceve una copia indipendente. Puoi selezionare fino a dieci destinatari.</DialogDescription></DialogHeader>

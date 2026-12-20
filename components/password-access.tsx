@@ -74,7 +74,7 @@ export function PasswordLogin({activationToken=''}:{activationToken?:string}){
  }
  return <form className="password-form" onSubmit={submit}>
   {activation&&<p>Scegli la tua password. Il link può essere usato una sola volta.</p>}
-  {activation?<UsernameField value={identifier} onChange={next=>{setIdentifier(next);setUsernameError('');}} serverError={usernameError}/>:<label className="field"><span>Nome utente o email</span><input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={identifier} onChange={e=>setIdentifier(e.target.value)} required maxLength={254} placeholder="Il tuo nome utente o la tua email"/></label>}
+  {activation?<UsernameField value={identifier} onChange={next=>{setIdentifier(next);setUsernameError('');}} serverError={usernameError}/>:<label className="field"><span>Nome utente o email</span><input name="username" autoComplete="username" autoCapitalize="none" spellCheck={false} value={identifier} onChange={e=>setIdentifier(e.target.value)} required maxLength={254} placeholder="Nome utente o email"/></label>}
   <PasswordField label={activation?'Nuova password':'Password'} value={password} onChange={setPassword} newValue={activation}/>
   {activation&&<PasswordField label="Ripeti la nuova password" value={confirm} onChange={setConfirm} newValue/>}
   {error&&<p className="auth-error" role="alert">{error}</p>}

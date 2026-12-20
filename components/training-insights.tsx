@@ -240,7 +240,7 @@ export function LoadProgression({owner,exerciseId,offline,localEntries,reference
     {!offline && state.error && <div className={style.actions}><p className={style.error} role="alert">{state.error}</p>
       <button type="button" className="btn btn-outline" onClick={state.retry}>Riprova</button></div>}
     {!offline && !state.error && !report && <p role="status">Caricamento progressione…</p>}
-    {plotted.some(point=>point[metric]!=null) ? <ChartContainer className={style.chart}
+    {plotted.some(point=>point[metric]!=null) ? <ChartContainer role="group" className={style.chart}
       config={{[metric]:{label:currentMetric.label,color:'var(--primary)'}}} aria-label={currentMetric.label+' nel tempo'}>
       <LineChart accessibilityLayer data={plotted} margin={{top:12,right:16,bottom:8,left:0}}>
         <CartesianGrid vertical={false} stroke="var(--border)" strokeDasharray="4 5"/>

@@ -1,19 +1,20 @@
 'use client';
 
-import {useEffect, useEffectEvent, useMemo, useRef, useState, type PointerEvent} from 'react';
-import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Dumbbell, Pause, Pencil, Play, RotateCcw, Square, Timer} from 'lucide-react';
+import {memo, useCallback, useEffect, useEffectEvent, useMemo, useRef, useState} from 'react';
+import {ArrowDown, ArrowLeft, ArrowRight, ArrowUp, Bell, Check, Dumbbell, Pause, Pencil, Play, RotateCcw, Square, Timer} from 'lucide-react';
 import {WARMUP_EXERCISE_ID} from '@/lib/gym-types';
 import {warmupMinutes} from '@/lib/workout-duration';
 import {readRecovery} from '@/lib/workout-recovery';
-import {readPreviousWorkoutSession,WorkoutSessionDetails} from '@/components/workout-session-history';
-import type {WorkoutSessionDetail} from '@/lib/workout-session-history';
-import {expandWorkoutPlan, prescribedLoad} from '@/lib/workout-advanced';
+import {readOpenWorkoutSession,readPreviousWorkoutSession,WorkoutSessionDetails} from '@/components/workout-session-history';
+import {restoreWorkoutSession, sameSeriesTechnique, type WorkoutSessionDetail} from '@/lib/workout-session-history';
+import {useWorkoutMotion, type WorkoutAxis, type Direction} from '@/hooks/use-workout-motion';
+import {expandWorkoutPlan, prescribedLoad, workoutAdvancedSteps} from '@/lib/workout-advanced';
 import {ChangedWorkoutSession, readWorkoutCheckpoint, writeWorkoutCheckpoint, type SessionVersion} from '@/lib/offline-store';
 import type {ItemAliases} from '@/lib/offline-model';
 import {closeWorkoutNotification, notificationAvailable, showWorkoutNotification} from '@/lib/workout-notification';
 import {
   elapsedWorkout, formatWorkoutTime, pauseWorkout, workoutClockNow, workoutNotificationCommand, workoutTimeNameLimit,
-  WorkoutAssignmentRemoved,
+  remapWorkoutSession, workoutItemKey, WorkoutAssignmentRemoved,
   type TrainingExercise, type WorkoutLap, type WorkoutNotificationCommand, type WorkoutSeriesLog, type WorkoutSession,
 } from '@/lib/workout-session';
 import {
@@ -31,6 +32,8 @@ type Props = {
   items: TrainingExercise[];
   workoutVersion: number;
   occurrenceDate?: string;
+  openSessionId?: string;
+  historySessionId?: string;
   progressionReferences?: Record<string,number>;
   onBegin: (session: WorkoutSession) => Promise<'device' | 'server'>;
   onFinish: (session: WorkoutSession) => Promise<'device' | 'server'>;
@@ -47,7 +50,29 @@ const loadFormat = new Intl.NumberFormat('it-IT', {maximumFractionDigits: 2});
 type Phase = 'loading' | 'intro' | 'countdown' | 'training' | 'summary';
 type SeriesDraft = {weight: string; reps: string; effortKind: 'rpe' | 'rir'; effort: string} | {duration: string};
 
-export function WorkoutSessionScreen({owner, workoutId, title, items: currentItems, workoutVersion, occurrenceDate, progressionReferences, itemAliases, command, onClose, onSave, onRename, onSaveSeries, onBegin, onFinish}: Props) {
+const SeriesMarkers = memo(function SeriesMarkers({item, logs, itemKey, series}: {
+  item: TrainingExercise; logs: WorkoutSession['loggedSeries']; itemKey: (id: string) => string; series: number;
+}) {
+  const logged = new Map<number, Set<number>>();
+  for (const log of logs ?? []) {
+    if (itemKey(log.itemId) !== itemKey(item.id)) continue;
+    const steps = logged.get(log.series) ?? new Set<number>();
+    steps.add(log.step ?? 0);
+    logged.set(log.series, steps);
+  }
+  const first = Math.max(1, Math.min(series - 3, item.sets - 6));
+  return <div className="training-markers" aria-hidden="true">
+    {Array.from({length: Math.min(item.sets, 7)}, (_, i) => {
+      const number = first + i;
+      const done = logged.get(number)?.size === workoutAdvancedSteps(item.advanced, number);
+      return <span key={number} data-active={number === series} data-done={done}>
+        {done && <Check size={12} strokeWidth={3}/>}
+      </span>;
+    })}
+  </div>;
+});
+
+export function WorkoutSessionScreen({owner, workoutId, title, items: currentItems, workoutVersion, occurrenceDate, openSessionId, historySessionId, progressionReferences, itemAliases, command, onClose, onSave, onRename, onSaveSeries, onBegin, onFinish}: Props) {
   const [phase, setPhase] = useState<Phase>('loading');
   const [session, setSession] = useState<WorkoutSession>();
   const [now, setNow] = useState(workoutClockNow);
@@ -68,10 +93,15 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
   const [confirm, setConfirm] = useState(false);
   const [conflict, setConflict] = useState('');
   const [copyDisabled, setCopyDisabled] = useState(false);
+  const [restored, setRestored] = useState(false);
   const [frozenItems, setFrozenItems] = useState<TrainingExercise[]>();
   const items = frozenItems ?? currentItems;
   const plan = useMemo(() => expandWorkoutPlan(items), [items]);
   const advanced = items.some(item => item.advanced);
+  // Keep the stopwatch and primary controls anchored when an exercise has
+  // no weight entry or the final step no longer offers the skip action.
+  const hasRegistration = items.some(item => item.logWeight || item.exerciseId === WARMUP_EXERCISE_ID);
+  const hasSkip = advanced || items.some(item => item.unavailable && !item.alternative);
   const recovery = useMemo(() => readRecovery(owner), [owner]);
   const current = useRef<WorkoutSession>(undefined);
   const busy = useRef(false);
@@ -90,22 +120,22 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
   const stale = useRef(false);
   const editing = useRef(false);
   const writes = useRef(Promise.resolve());
-  const swipeStart = useRef<{id: number; x: number; y: number} | null>(null);
   const recoveryAudio = useRef<AudioContext>(undefined);
   const activeSessionId = session?.id;
+  const activeStartedAt = session?.startedAt;
 
   useEffect(() => {
     if (phase !== 'intro' && phase !== 'training') return;
     const request = new AbortController();
     function loadPrevious() {
-      void readPreviousWorkoutSession(workoutId, activeSessionId, request.signal).then(result => {
+      void readPreviousWorkoutSession(workoutId, activeSessionId, request.signal, activeStartedAt).then(result => {
         if (!request.signal.aborted) setPreviousSession(result);
       }).catch(() => {});
     }
     if (navigator.onLine) loadPrevious();
     window.addEventListener('online', loadPrevious);
     return () => {request.abort();window.removeEventListener('online',loadPrevious);};
-  }, [workoutId, activeSessionId, phase]);
+  }, [workoutId, activeSessionId, activeStartedAt, phase]);
 
   function checkpoint(state?: WorkoutSession) {
     if (memoryOnly.current) return Promise.resolve();
@@ -153,21 +183,35 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
       else setNow(workoutClockNow());
     }
     let active = true;
-    void readWorkoutCheckpoint(owner, workoutId).then(({session: saved, version: initial, copyDisabled: disabled}) => {
+    const request = new AbortController();
+    async function open() {
+      const local = await readWorkoutCheckpoint(owner, workoutId).catch(() => undefined);
       if (!active) return;
-      version.current = initial;
-      memoryOnly.current = disabled;
-      setCopyDisabled(disabled);
-      current.current = saved;
-      setSession(saved);
-      setFrozenItems(saved?.planItems);
-      setNotify(!!saved?.notifications && notificationAvailable() && Notification.permission === 'granted');
+      version.current = local?.version;
+      // Older clients could leave two sessions open. Never overwrite another
+      // session's checkpoint when the athlete explicitly opens one in history.
+      const other = !!local?.session && !!historySessionId && local.session.id !== historySessionId;
+      memoryOnly.current = other || !local || local.copyDisabled;
+      setCopyDisabled(memoryOnly.current);
+      let state = local?.session && !other ? remapWorkoutSession(local.session, workoutId, itemAliases) : undefined;
+      if (!state && (historySessionId || openSessionId || memoryOnly.current)) {
+        const detail = await readOpenWorkoutSession(workoutId, historySessionId ?? openSessionId, request.signal);
+        if (!active) return;
+        if (detail) {
+          state = restoreWorkoutSession(detail);
+          setRestored(true);
+        }
+      }
+      current.current = state;
+      setSession(state);
+      setFrozenItems(state?.planItems);
+      setNotify(!!state?.notifications && notificationAvailable() && Notification.permission === 'granted');
       setPhase('intro');
-    }).catch(() => {
+    }
+    void open().catch(reason => {
       if (!active) return;
-      memoryOnly.current = true;
-      setCopyDisabled(true);
-      setPhase('intro');
+      setConflict(reason instanceof Error && !(reason instanceof TypeError) ? reason.message :
+        'Riconnettiti per recuperare la sessione e riapri la scheda.');
     });
     const timer = window.setInterval(() => {
       if (current.current?.runningSince != null) saveOnHide();
@@ -176,6 +220,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
     document.addEventListener('visibilitychange', onVisibilityChange);
     return () => {
       active = false;
+      request.abort();
       mounted.current = false;
       if (editing.current && current.current && !completed.current && !stale.current) {
         const paused = pauseWorkout(current.current, workoutClockNow());
@@ -354,17 +399,39 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
     void saveCheckpoint(next).then(saved => { if (saved && !completed.current) updateNotification(next); });
   }
 
+  const itemKey = useCallback((id: string) => {
+    return workoutItemKey(id, workoutId, itemAliases);
+  }, [itemAliases, workoutId]);
+
   function selectedIndex(state?: WorkoutSession) {
     if (!state) return 0;
-    const alias = itemAliases?.[state.itemId];
-    const itemId = alias?.workoutId === workoutId ? alias.itemId : state.itemId;
-    return items.findIndex(row => row.id === itemId && row.exerciseId === state.exerciseId);
+    const itemId = itemKey(state.itemId);
+    return items.findIndex(row => itemKey(row.id) === itemId && row.exerciseId === state.exerciseId);
   }
 
   function seriesRecorded(state?: WorkoutSession, exercise?: TrainingExercise) {
     return !!exercise && !!state?.loggedSeries?.some(log => log.series === state.series &&
       (log.step ?? 0) === (plan[state.planIndex ?? 0]?.step ?? 0) &&
-      (log.itemId === exercise.id || (itemAliases?.[log.itemId]?.workoutId === workoutId && itemAliases[log.itemId].itemId === exercise.id)));
+      itemKey(log.itemId) === itemKey(exercise.id));
+  }
+
+  // Legacy checkpoints may only carry the exercise and series.
+  function stepPosition(state?: WorkoutSession) {
+    if (!state) return 0;
+    return state.planIndex ?? plan.findIndex(candidate =>
+      itemKey(candidate.item.id) === itemKey(state.itemId) && candidate.series === state.series);
+  }
+
+  function prescription(exercise: TrainingExercise, state?: WorkoutSession) {
+    const position = stepPosition(state);
+    const step = plan[position];
+    const previousStep = plan.slice(0, position).findLast(candidate => itemKey(candidate.item.id) === itemKey(exercise.id));
+    const previous = previousStep && state?.loggedSeries?.find(log =>
+      itemKey(log.itemId) === itemKey(exercise.id) && log.series === previousStep.series && (log.step ?? 0) === previousStep.step);
+    const weight = exercise.alternative
+      ? prescribedLoad(step?.load && 'percent' in step.load ? step.load : null, exercise.alternative.startingWeight ?? null, previous?.weight ?? null)
+      : prescribedLoad(step?.load ?? null, step?.step ? null : exercise.weight, previous?.weight ?? null);
+    return {weight, reps: step?.reps ?? exercise.reps};
   }
 
   function openSeries() {
@@ -383,15 +450,9 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
     } else if (exercise.exerciseId === WARMUP_EXERCISE_ID) {
       setSeriesDraft({duration: warmupMinutes(exercise.reps)});
     } else {
-      const step = plan[state.planIndex ?? 0];
-      const previousStep = plan.slice(0, state.planIndex ?? 0).findLast(candidate => candidate.item.id === exercise.id);
-      const previous = previousStep && state.loggedSeries?.find(log =>
-        log.itemId === exercise.id && log.series === previousStep.series && (log.step ?? 0) === previousStep.step);
-      const weight = exercise.alternative
-        ? prescribedLoad(step?.load && 'percent' in step.load ? step.load : null, exercise.alternative.startingWeight ?? null, previous?.weight ?? null)
-        : prescribedLoad(step?.load ?? null, step?.step ? null : exercise.weight, previous?.weight ?? null);
+      const {weight, reps} = prescription(exercise, state);
       setSeriesDraft({weight: weight == null ? '' : String(weight),
-        reps: (step?.reps ?? exercise.reps).match(/^\s*(\d+)/)?.[1] ?? '', effortKind: recovery.effort, effort: ''});
+        reps: reps.match(/^\s*(\d+)/)?.[1] ?? '', effortKind: recovery.effort, effort: ''});
     }
     if (recovery.enabled && recovery.sound) {
       try {
@@ -637,58 +698,6 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
     void saveCheckpoint(next);
   }
 
-  function moveExercise(direction: -1 | 1) {
-    const state = current.current;
-    if (!state) return;
-    if (advanced) {
-      let candidate = (state.planIndex ?? 0) + direction;
-      while (plan[candidate]?.item.id === state.itemId) candidate += direction;
-      const target = plan[candidate];
-      if (target) select(items.indexOf(target.item), target.series, candidate);
-    } else select(selectedIndex(state) + direction, 1);
-  }
-
-  function moveSeries(direction: -1 | 1) {
-    const state = current.current;
-    const index = selectedIndex(state);
-    const item = items[index];
-    if (!state || !item) return;
-    if (advanced) {
-      const candidate = (state.planIndex ?? 0) + direction;
-      const target = plan[candidate];
-      if (target) select(items.indexOf(target.item), target.series, candidate);
-      return;
-    }
-    const series = state.series + direction;
-    if (series >= 1 && series <= item.sets) {
-      select(index, series);
-    } else {
-      const neighbor = items[index + direction];
-      if (neighbor) select(index + direction, direction === 1 ? 1 : neighbor.sets);
-    }
-  }
-
-  function startSwipe(event: PointerEvent<HTMLDivElement>) {
-    if (event.pointerType !== 'touch') return;
-    swipeStart.current = null;
-    if (!selected || phase !== 'training' || !event.isPrimary || !(event.target instanceof Element) ||
-        event.target.closest('button, a, input, select, textarea, [contenteditable="true"]')) return;
-    swipeStart.current = {id: event.pointerId, x: event.clientX, y: event.clientY};
-  }
-
-  function endSwipe(event: PointerEvent<HTMLDivElement>) {
-    const start = swipeStart.current;
-    if (!start || start.id !== event.pointerId) return;
-    swipeStart.current = null;
-    if (phase !== 'training' || !selected) return;
-    const dx = event.clientX - start.x;
-    const dy = event.clientY - start.y;
-    const horizontal = Math.abs(dx);
-    const vertical = Math.abs(dy);
-    if (horizontal >= 44 && horizontal > vertical * 1.25) moveExercise(dx < 0 ? 1 : -1);
-    if (vertical >= 44 && vertical > horizontal * 1.25) moveSeries(dy < 0 ? 1 : -1);
-  }
-
   async function toggleNotifications() {
     setNotificationMessage('');
     const enabled = !notify && await Notification.requestPermission().catch(() => 'denied') === 'granted';
@@ -755,17 +764,16 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
   const warmup = item?.exerciseId === WARMUP_EXERCISE_ID;
   const pendingDuration = session?.pendingSeries?.duration !== undefined;
   const seriesLogged = seriesRecorded(session, item);
-  const planIndex = session?.planIndex ?? 0;
+  const planIndex = stepPosition(session);
   const step = plan[planIndex];
   const nextStep = plan[planIndex + 1];
   const blockedEquipment = item?.unavailable && !item.alternative;
-  const previousItem = item && previousSession?.plan.find(candidate => candidate.id === item.id &&
+  const previousItem = item && previousSession?.plan.find(candidate => itemKey(candidate.id) === itemKey(item.id) &&
     candidate.exerciseId === (item.alternative?.exerciseId ?? item.exerciseId));
-  const comparable = previousItem && previousItem.advanced?.block?.kind === item?.advanced?.block?.kind &&
-    (previousItem.advanced?.series?.find(target => target.series === series)?.drops?.length ?? 0) ===
-    (item?.advanced?.series?.find(target => target.series === series)?.drops?.length ?? 0);
+  const comparable = previousItem && sameSeriesTechnique(previousItem.advanced, item?.advanced, series);
   const previousSeries = comparable && previousSession?.entries.find(entry => entry.kind === 'weight' &&
-    entry.workout_item_id === item?.id && entry.series_number === series && (entry.series_step ?? 0) === (step?.step ?? 0));
+    entry.workout_item_id === previousItem.id && entry.exercise_id === previousItem.exerciseId &&
+    entry.series_number === series && (entry.series_step ?? 0) === (step?.step ?? 0));
   const advanceAfterSave = seriesLogged && !session?.pendingSeries && (advanced ? !!nextStep : series < (item?.sets ?? 0));
   const running = session?.runningSince != null;
   const elapsed = session ? elapsedWorkout(session, now) : 0;
@@ -806,17 +814,61 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
   const effectiveExerciseId=item?.alternative?.exerciseId??item?.exerciseId;
   const referenceKg=effectiveExerciseId && Object.hasOwn(progressionReferences??{},effectiveExerciseId)
     ? progressionReferences?.[effectiveExerciseId] : undefined;
-  const description = item && (warmup ? (plannedMinutes && <p className="training-reps">{loadFormat.format(Number(plannedMinutes))} min</p>)
-    : <><p className="training-reps">{item.sets} × {item.reps}</p>
-      {item.weight != null && <p className="training-weight">{loadFormat.format(item.weight)} kg</p>}
-      {referenceKg!==undefined && <p>Riferimento personale · {loadFormat.format(referenceKg)} kg</p>}</>);
+  const target = item && prescription(item, session);
+  const description = target && <div className="training-target">
+    {warmup ? (plannedMinutes && <p className="training-reps">{loadFormat.format(Number(plannedMinutes))} min</p>) :
+      <p className="training-reps">
+        {target.weight != null && <><span className="training-weight">{loadFormat.format(target.weight)} kg</span> × </>}
+        {target.reps}{item.logWeight && /^\d+$/.test(target.reps) && ' rip.'}
+      </p>}
+  </div>;
+  function destination(axis: WorkoutAxis, direction: Direction) {
+    if (!selected || !session || saving || session.pending || session.pendingSeries || session.finish) return;
+    let candidate = planIndex + direction;
+    if (axis === 'exercise') {
+      if (advanced) {
+        while (plan[candidate] && itemKey(plan[candidate].item.id) === itemKey(session.itemId)) candidate += direction;
+      } else {
+        const neighbor = items[index + direction];
+        candidate = plan.findIndex(target => target.item === neighbor);
+      }
+    }
+    const target = plan[candidate];
+    if (target) return {target, candidate};
+  }
 
+  function preview(axis: WorkoutAxis, direction: Direction) {
+    const next = destination(axis, direction)?.target;
+    if (!next) return;
+    const arrow = axis === 'exercise' ? (direction === 1 ? '→' : '←') : (direction === 1 ? '↓' : '↑');
+    const label = next.item !== item ? next.item.alternative?.name ?? next.item.name :
+      next.step ? `Drop · Passaggio ${next.step + 1}` : `Serie ${next.series}/${item.sets}`;
+    return `${arrow}  ${label}`;
+  }
+
+  const {panel, hint, animate, swipe} = useWorkoutMotion(preview, move);
+
+  function move(axis: WorkoutAxis, direction: Direction) {
+    const next = destination(axis, direction);
+    if (!next || stale.current || busy.current) return;
+    const {target, candidate} = next;
+    const round = target.block && target.block.id === step?.block?.id && target.round !== step.round;
+    const kind = round ? 'round' : target.item !== item ? (axis === 'series' ? 'boundary' : 'exercise')
+      : target.series === series ? 'drop' : 'series';
+    select(items.indexOf(target.item), target.series, candidate);
+    animate(kind, direction);
+  }
+
+  const notices = <>
+    {error && <p className="training-error" role="alert">{error}</p>}
+    {notificationMessage && <p className="training-message" role="status">{notificationMessage}</p>}
+  </>;
   if (conflict) return <main className="training-screen"><div className="training-stage">
     <p className="training-error" role="alert">{conflict}</p>
     <button type="button" className="training-start" onClick={onClose}>Torna alla scheda</button>
   </div></main>;
   return <main className="training-screen" data-phase={phase} data-navigation={phase === 'training' && selected ? true : undefined}>
-    <div className="training-stage" onPointerDown={startSwipe} onPointerUp={endSwipe} onPointerCancel={() => { swipeStart.current = null; }}>
+    <div className="training-stage">
       <button ref={backButton} type="button" className="training-back" onClick={back}><ArrowLeft size={20}/>
         {phase === 'countdown' ? 'Annulla' : 'Indietro'}
       </button>
@@ -826,7 +878,8 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
         {selected && <div className="training-preview"><h2>{item.alternative?.name ?? item.name}</h2>{description}
           {session && <p>{!warmup && `Serie ${series} di ${item.sets} · `}{formatWorkoutTime(elapsed)}</p>}</div>}
         <p>{warmup ? 'Registra la durata del riscaldamento in minuti.' : 'Premi Tempo per registrare il parziale della serie.'}</p>
-        {copyDisabled && <p>Salva i tempi del cronometro prima di chiudere questa finestra.</p>}
+        {restored ? <p>Registrazioni recuperate. Il cronometro riparte da zero, in pausa.</p> :
+          copyDisabled && <p>Salva i tempi del cronometro prima di chiudere questa finestra.</p>}
         <button type="button" className="training-start" disabled={saving} onClick={() => {
           setNotificationMessage('');
           if (session?.startedAt && !session.registered) void begin(session);
@@ -838,6 +891,9 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
             setPhase('countdown');
           }
         }}><Play size={22}/>{session?.startedAt && !session.registered ? 'Riprova l’avvio' : session ? 'Apri sessione in pausa' : 'Inizia'}</button>
+        {session?.registered && !session.pending && !session.pendingSeries &&
+          <button ref={stopButton} type="button" className="btn btn-outline" disabled={saving}
+            onClick={() => setConfirm(true)}>Termina sessione</button>}
         {!copyDisabled && notificationAvailable() && <button type="button" className="training-notify" aria-pressed={notify} onClick={() => void toggleNotifications()}>
           <Bell size={19}/> Mostra nel pannello notifiche
         </button>}
@@ -862,30 +918,44 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
         <button ref={stopButton} type="button" className="training-stop" disabled={saving} onClick={() => setConfirm(true)}>Stop</button>
       </div>}
       {phase === 'training' && session && selected && <>
-        <header className="training-exercise">
-          <h1 ref={heading} tabIndex={-1}>{item.alternative?.name ?? item.name}</h1>
-          {item.alternative && <p>Alternativa a <del>{item.originalName ?? item.name}</del></p>}
-          {blockedEquipment && <p>Macchinario indisponibile. Passa alla serie o all’esercizio successivo.</p>}
-          {step?.block && <p>{step.block.kind === 'superset' ? 'Superset' : 'Circuito'} · Giro {step.round}/{step.block.rounds}</p>}
-          {!!step?.step && <p>Drop set · Passaggio {step.step + 1}</p>}
-          {advanced && step && <p>Obiettivo di questa serie · {step.reps}</p>}
-          {previousSeries && <p>Ultima sessione · {loadFormat.format(previousSeries.weight)} kg × {previousSeries.reps}</p>}
-          {description}
-        </header>
-        <div className="training-clock">
-          <span className="training-time" role="timer" aria-label="Tempo trascorso">{formatWorkoutTime(elapsed)}</span>
-          <span className="training-clock-state" role="status">{running ? 'In corso' : 'In pausa'}</span>
+        <div className="training-body" ref={panel}>
+          <div className="training-details">
+            <header className="training-exercise" aria-live="polite">
+              <p className="training-position">Esercizio {index + 1}/{items.length}</p>
+              <div className="training-progress" aria-hidden="true">
+                <span style={{transform: `scaleX(${(index + 1) / items.length})`}}/>
+              </div>
+              <h1 ref={heading} tabIndex={-1}>{item.alternative?.name ?? item.name}</h1>
+              {item.alternative && <p>Alternativa a <del>{item.originalName ?? item.name}</del></p>}
+              {blockedEquipment && <p>Macchinario indisponibile. Passa alla serie o all’esercizio successivo.</p>}
+              {step?.block && <p>{step.block.kind === 'superset' ? 'Superset' : 'Circuito'} · Giro {step.round}/{step.block.rounds}</p>}
+              {!!step?.step && <p>Drop set · Passaggio {step.step + 1}</p>}
+              {description}
+              {previousSeries && <p>Ultima sessione · {loadFormat.format(previousSeries.weight)} kg × {previousSeries.reps}</p>}
+              {!warmup && referenceKg !== undefined && <p>Riferimento personale · {loadFormat.format(referenceKg)} kg</p>}
+            </header>
+          </div>
+          <div className="training-clock" {...swipe}>
+            <span className="training-time" data-hours={elapsed >= 3600000 || undefined} role="timer" aria-label="Tempo trascorso">{formatWorkoutTime(elapsed)}</span>
+            <span className="training-clock-state" role="status" data-running={running}>{running ? 'In corso' : 'In pausa'}</span>
+            {!warmup && <div className="training-series" aria-live="polite">
+              <span>Serie {series}/{item.sets}</span>
+              <SeriesMarkers item={item} logs={session.loggedSeries} itemKey={itemKey} series={series}/>
+            </div>}
+            <span className="training-hint" ref={hint} aria-hidden="true"/>
+          </div>
           {remaining !== undefined && <div className="training-recovery">
-            <p>Recupero · <span role="timer">{formatWorkoutTime(Math.ceil(remaining / 1000) * 1000)}</span></p>
-            <div className="settings-actions">
-              <button type="button" disabled={saving} onClick={() => void changeRecovery('subtract')}>−15 sec</button>
-              <button type="button" disabled={saving} onClick={() => void changeRecovery('add')}>+15 sec</button>
-              <button type="button" disabled={saving} onClick={() => void changeRecovery('pause')}>{recoverUntil === undefined ? 'Riprendi recupero' : 'Pausa recupero'}</button>
-              <button type="button" disabled={saving} onClick={() => void changeRecovery('skip')}>Salta recupero</button>
+            <p>Recupero · <span role="timer" aria-label="Tempo di recupero">{formatWorkoutTime(Math.ceil(remaining / 1000) * 1000)}</span></p>
+            <div className="training-recovery-actions">
+              <button type="button" disabled={saving} aria-label="−15 sec" onClick={() => void changeRecovery('subtract')}>−15</button>
+              <button type="button" disabled={saving} aria-label="+15 sec" onClick={() => void changeRecovery('add')}>+15</button>
+              <button type="button" disabled={saving} aria-label={recoverUntil === undefined ? 'Riprendi recupero' : 'Pausa recupero'}
+                onClick={() => void changeRecovery('pause')}>{recoverUntil === undefined ? <Play size={18}/> : <Pause size={18}/>}</button>
+              <button type="button" disabled={saving} aria-label="Salta recupero" onClick={() => void changeRecovery('skip')}>Salta</button>
             </div>
           </div>}
           <div className="training-feedback" role="status">
-            {seriesMessage && <p className="training-series-message">{seriesMessage}</p>}
+            {seriesMessage && <p className="training-series-message"><Check aria-hidden="true" size={16}/> {seriesMessage}</p>}
             {savedTime && <button ref={savedTimeButton} type="button" className="training-toast" disabled={saving} onClick={() => {
               renameAttempt.current = undefined;
               setRenameError('');
@@ -896,16 +966,20 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
               <Pencil size={14} aria-hidden="true"/><span className="sr-only">Dai un nome al tempo</span>
             </button>}
           </div>
+          {notices}
         </div>
-        <div className="training-series" aria-live="polite">{!warmup && `Serie ${series}/${item.sets}`}<small>Esercizio {index + 1}/{items.length}</small></div>
         <nav className="training-nav" aria-label="Navigazione allenamento">
-          <button className="training-edge training-edge-left" type="button" aria-label="Esercizio precedente" disabled={(advanced ? !plan.slice(0, planIndex).some(candidate => candidate.item.id !== item.id) : index === 0) || saving || !!session.pending || !!session.finish} onClick={() => moveExercise(-1)}><ArrowLeft aria-hidden="true"/></button>
-          <button className="training-edge training-edge-up" type="button" aria-label="Serie precedente" disabled={(advanced ? planIndex <= 0 : index === 0 && series === 1) || saving || !!session.pending || !!session.finish} onClick={() => moveSeries(-1)}><ArrowUp aria-hidden="true"/></button>
-          <button className="training-edge training-edge-down" type="button" aria-label="Serie successiva" disabled={(advanced ? !nextStep : index === items.length - 1 && series === item.sets) || saving || !!session.pending || !!session.finish} onClick={() => moveSeries(1)}><ArrowDown aria-hidden="true"/></button>
-          <button className="training-edge training-edge-right" type="button" aria-label="Esercizio successivo" disabled={(advanced ? !plan.slice(planIndex + 1).some(candidate => candidate.item.id !== item.id) : index === items.length - 1) || saving || !!session.pending || !!session.finish} onClick={() => moveExercise(1)}><ArrowRight aria-hidden="true"/></button>
+          <button className="training-edge training-edge-left" type="button" aria-label="Esercizio precedente"
+            disabled={!destination('exercise', -1)} onClick={() => move('exercise', -1)}><ArrowLeft aria-hidden="true"/></button>
+          <button className="training-edge training-edge-up" type="button" aria-label="Serie precedente"
+            disabled={!destination('series', -1)} onClick={() => move('series', -1)}><ArrowUp aria-hidden="true"/></button>
+          <button className="training-edge training-edge-down" type="button" aria-label="Serie successiva"
+            disabled={!destination('series', 1)} onClick={() => move('series', 1)}><ArrowDown aria-hidden="true"/></button>
+          <button className="training-edge training-edge-right" type="button" aria-label="Esercizio successivo"
+            disabled={!destination('exercise', 1)} onClick={() => move('exercise', 1)}><ArrowRight aria-hidden="true"/></button>
         </nav>
         <div className="training-controls">
-          <div className="training-buttons">
+          <div className="training-buttons" data-extra-rows={Number(hasRegistration) + Number(hasSkip)}>
             <button type="button" className="training-play" disabled={saving || !!session.finish} onClick={() => toggle(!running)}>
               {running ? <Pause size={22}/> : <Play size={22}/>} {running ? 'Pausa' : 'Avvia'}
             </button>
@@ -918,7 +992,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
             </div>
             {(!blockedEquipment && (item.logWeight || warmup) || session.pendingSeries) && <button ref={seriesButton} type="button" className="training-log-series"
               disabled={saving || !!session.finish || (!session.pendingSeries && seriesLogged && (!advanceAfterSave || !!session.pending))}
-              onClick={advanceAfterSave ? () => moveSeries(1) : openSeries}>
+              onClick={advanceAfterSave ? () => move('series', 1) : openSeries}>
               {advanceAfterSave ? <ArrowDown size={17} aria-hidden="true"/> : warmup || pendingDuration ? <Timer size={17} aria-hidden="true"/>
                 : <Dumbbell size={17} aria-hidden="true"/>}
               {advanceAfterSave ? advanced ? 'Vai al prossimo passaggio' : `Vai alla serie ${series + 1} di ${item.sets}`
@@ -926,7 +1000,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
                   : warmup ? (seriesLogged ? 'Durata registrata' : 'Registra durata') : seriesLogged ? 'Serie registrata' : 'Registra questa serie'}
             </button>}
             {(advanced || blockedEquipment) && nextStep && !seriesLogged && !session.pendingSeries && <button type="button"
-              disabled={saving || !!session.pending || !!session.finish} onClick={() => moveSeries(1)}>Salta passaggio</button>}
+              disabled={saving || !!session.pending || !!session.finish} onClick={() => move('series', 1)}>Salta passaggio</button>}
           </div>
         </div>
       </>}
@@ -944,8 +1018,7 @@ export function WorkoutSessionScreen({owner, workoutId, title, items: currentIte
         </li>)}</ul> : <p>Nessun parziale registrato.</p>}
         <button type="button" className="training-start" onClick={back}>Torna alla scheda</button>
       </div>}
-      {error && <p className="training-error" role="alert">{error}</p>}
-      {notificationMessage && <p className="training-message" role="status">{notificationMessage}</p>}
+      {(phase !== 'training' || !selected) && notices}
     </div>
     <Dialog open={!!seriesDraft} onOpenChange={open => {if (!open && !busy.current) setSeriesDraft(undefined);}}>
       <DialogContent className="training-confirm" showCloseButton={false} onCloseAutoFocus={event => {

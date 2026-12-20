@@ -100,8 +100,9 @@ export function useGymNavigation(data:GymData|null,load:(memberId?:string)=>Prom
    }
   }
   if(target.view==='training'){
-   const own = snapshot.workouts.some(w=>w.id===target.detailId && w.member_id===next.account && !w.archived);
-   const usable = own && target.mode==='user' && snapshot.items.some(i=>i.workout_id===target.detailId);
+   const own = snapshot.workouts.find(w=>w.id===target.detailId && w.member_id===next.account);
+   const active = snapshot.trainingSessions?.some(row=>row.workoutId===target.detailId && row.status==='in_progress');
+   const usable = own && target.mode==='user' && (active || (!own.archived && snapshot.items.some(i=>i.workout_id===target.detailId)));
    if(!usable)target={...home,view:'workouts'};
    else if(operation==='restore')target={...target,view:'workout'};
   }

@@ -7,7 +7,7 @@ const packages = await readdir('node_modules/.pnpm');
 const folder = packages.find(name => name.startsWith('esbuild@'));
 const {build} = await import(pathToFileURL(resolve('node_modules/.pnpm', folder, 'node_modules/esbuild/lib/main.js')).href);
 const compiled = await build({entryPoints: ['lib/offline-model.ts'], bundle: true, write: false, format: 'esm', platform: 'node'});
-const {acknowledge, deviceState, mutationSchema, nextOperation, personalSnapshot, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
+const {acknowledge, assertCompleteSnapshot, deviceState, mutationSchema, nextOperation, personalSnapshot, reconcileLegacyQueue, resolveIssue, validateOwnership, OFFLINE_HISTORY_LIMIT} =
   await import('data:text/javascript;base64,' + Buffer.from(compiled.outputFiles[0].text).toString('base64'));
 
 const owner = 'athlete';
@@ -82,6 +82,45 @@ first.error = {status:409,message:'Versione cambiata'};
 const later = draft('later','Modifica successiva',4);
 later.body.items[0].id = 'device-first-0';
 const account = () => structuredClone({ownerId:owner,snapshot,queue:[first,later,log]});
+
+{
+  const advanced=structuredClone(snapshot);
+  advanced.workouts[0].item_count=2;
+  advanced.items[0].advanced_json=JSON.stringify({version:1,series:[{series:1,drops:[{reps:'12'}]}]});
+  advanced.items.push({...advanced.items[0],id:'second'});
+  advanced.annotations.push({...annotation,item_id:'server-item'});
+  assertCompleteSnapshot(advanced);
+  const missing={...advanced,items:advanced.items.slice(0,2)};
+  assert.throws(()=>assertCompleteSnapshot(missing),/Scheda incompleta/);
+  assert.throws(()=>assertCompleteSnapshot({...advanced,items:[]}),/Scheda incompleta/);
+  const stale=draft('old','Bozza incompleta',7);
+  stale.body.advancedFormat=1;
+  assert.throws(()=>validateOwnership(missing,stale.body),/Scheda incompleta/);
+  assert.throws(()=>validateOwnership(advanced,stale.body),/Scheda incompleta/);
+  assert.throws(()=>validateOwnership(advanced,{...stale.body,items:[{...item,id:'second'}]}),/Scheda incompleta/);
+  const intended=mutationSchema.parse({...stale.body,baseItemCount:2});
+  assert.equal(intended.baseItemCount,2);
+  validateOwnership(advanced,intended);
+  const pending={ownerId:owner,snapshot:advanced,queue:[stale]};
+  assert.deepEqual(deviceState(pending).data.items,advanced.items);
+  assert.deepEqual(deviceState(pending).data.annotations,advanced.annotations);
+  const replay=structuredClone(pending);
+  replay.snapshot.workouts[0].version++;
+  reconcileLegacyQueue(replay);
+  assert.equal(nextOperation(replay).operationId,'old');
+  reconcileLegacyQueue(pending);
+  assert.equal(stale.error.code,'incomplete_workout_base');
+  assert.equal(nextOperation(pending),undefined);
+  assert.equal(deviceState(pending).issues[0].canReapply,false);
+  assert.equal(deviceState(pending).issues[0].canKeepCopy,true);
+  assert.throws(()=>resolveIssue(pending,'old','local'),/Scheda incompleta/);
+  const recovered=resolveIssue(pending,'old','copy');
+  assert.equal(recovered.pending,1);
+  assert.equal(recovered.data.items.filter(row=>row.workout_id==='w').length,2);
+  assert.deepEqual(recovered.data.annotations,advanced.annotations);
+  assert.equal(nextOperation(pending).body.id,undefined);
+  assert.equal(nextOperation(pending).body.baseItemCount,undefined);
+}
 
 const scheduledSnapshot = () => structuredClone({...snapshot,
   workouts:[{...saved,schedule:{days:[1],revision:2}},{...official,schedule:{days:[5],revision:4}}],

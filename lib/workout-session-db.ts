@@ -275,11 +275,24 @@ function sessionSummary(row: SessionRow): WorkoutSessionSummary {
   };
 }
 
+// The compact snapshot must retain every open session, even when it predates
+// the history page. Offline registration and finish both depend on this list.
+export async function readRecentWorkoutSessions(db: D1Database, memberId: string) {
+  const result = await rows<SessionRow>(db,`SELECT ${historyColumns} FROM workout_sessions s
+    WHERE s.member_id=? AND (s.status='in_progress' OR s.id IN (
+      SELECT id FROM workout_sessions WHERE member_id=? AND status<>'in_progress'
+      ORDER BY started_at DESC,id DESC LIMIT 30
+    )) ORDER BY s.started_at DESC,s.id DESC`, memberId, memberId);
+  return result.map(sessionSummary);
+}
+
 export async function readWorkoutSessionHistory(
   db: D1Database, memberId: string, filter: Partial<ReturnType<typeof parseWorkoutSessionHistory>> = {}, pageSize = 30,
 ): Promise<WorkoutSessionHistoryPage> {
   const conditions = ['s.member_id=?'];
   const params = [memberId];
+  if (filter.activeOnly) conditions.push("s.status='in_progress'");
+  if (filter.completedOnly) conditions.push("s.status IN ('completed','partial')");
   if (filter.workoutId) {
     conditions.push('s.workout_id=?');
     params.push(filter.workoutId);

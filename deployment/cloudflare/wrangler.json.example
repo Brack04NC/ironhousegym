@@ -5,7 +5,7 @@
   "compatibility_date": "2026-05-15",
   "compatibility_flags": ["nodejs_compat"],
   "workers_dev": true,
-  "triggers": { "crons": ["*/5 6-7,20-21 * * *"] },
+  "triggers": { "crons": ["*/5 6-7,20-21 * * *", "*/5 * * * *", "*/2 * * * *"] },
   "vars": {
     "AUTH_MODE": "standalone",
     "MEMBERSHIP_EMAIL_ENABLED": "false",

@@ -1,4 +1,4 @@
-import { z } from 'zod';
+import { z } from './validation.mjs';
 
 const loadSchema = z.union([
   z.strictObject({kg:z.number().min(0).max(2000)}),
@@ -38,6 +38,20 @@ export function parseWorkoutAdvanced(value:string|null|undefined):WorkoutItemAdv
   if (!value) return null;
   try {return workoutItemAdvancedSchema.parse(JSON.parse(value));}
   catch {return null;}
+}
+
+export const incompleteWorkoutMessage='Scheda incompleta. Riconnettiti e aggiorna l’app per recuperare gli esercizi. Le modifiche in attesa restano sul dispositivo.';
+
+export function completeWorkoutItems(workout:{item_count?:number},items:readonly {id:string;advanced_json?:string|null}[]) {
+  return items.length>0 && (workout.item_count===undefined || workout.item_count===items.length) &&
+    new Set(items.map(item=>item.id)).size===items.length &&
+    items.every(item=>item.advanced_json==null || parseWorkoutAdvanced(item.advanced_json)!==null);
+}
+
+// Older apps could edit an incomplete copy of an advanced workout. Only
+// allow removals when the editor confirms how many rows it started with.
+export function unverifiedWorkoutBase(original:readonly {advanced_json?:string|null}[],retained:number,count?:number) {
+  return count===undefined ? retained<original.length && original.some(item=>item.advanced_json!=null) : count!==original.length;
 }
 
 export function validateWorkoutProgram(

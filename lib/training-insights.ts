@@ -1,4 +1,4 @@
-import {z} from 'zod';
+import {z} from './validation.mjs';
 import {addCalendarDays, isMemberExpiryDate, romeDate} from './member-expiry';
 import type {Entry} from './gym-types';
 

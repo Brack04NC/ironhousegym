@@ -5,7 +5,7 @@ import {isWarmupRegistration, WARMUP_EXERCISE_ID} from './gym-types';
 import {validateWorkoutProgram} from './workout-advanced';
 import {warmupMinutes} from './workout-duration';
 import {hash} from './gym-auth';
-import {templateItemSchema} from './workout-library';
+import {templateItemSchema, type WorkoutTemplateSummary} from './workout-library';
 
 export class WorkoutLibraryError extends Error {
   constructor(readonly status: number, message: string) {super(message);}
@@ -21,7 +21,7 @@ const validCatalog = `NOT EXISTS (
     OR (j.value->>'$.machineId' IS NOT NULL AND (m.id IS NULL OR m.status<>'available' OR m.exercise_id IS NOT e.id))
 )`;
 
-export async function readWorkoutLibrary(db: D1Database, templateId: string | null) {
+export async function readWorkoutLibrary(db: D1Database, templateId: string | null, before: string | null = null) {
   if (templateId && templateId !== '1') {
     const row = await first<{id:string;title:string;description:string;revision:number;program_json:string}>(
       db, 'SELECT id,title,description,revision,program_json FROM workout_templates WHERE id=?', z.uuid().parse(templateId));
@@ -29,8 +29,13 @@ export async function readWorkoutLibrary(db: D1Database, templateId: string | nu
     const {program_json, ...template} = row;
     return {template: {...template, items: z.array(templateItemSchema).parse(JSON.parse(program_json))}};
   }
-  return {templates: await rows(db, `SELECT id,title,description,revision,json_array_length(program_json) AS count FROM workout_templates
-    ORDER BY updated_at DESC,id DESC LIMIT 100`)};
+  const cursor = before === null ? null : z.tuple([z.string().min(1).max(64),z.string().min(1).max(200)])
+    .parse(JSON.parse(z.string().max(512).parse(before)));
+  const list = await rows<WorkoutTemplateSummary & {updated_at:string}>(db,
+    `SELECT id,title,description,revision,updated_at,json_array_length(program_json) AS count FROM workout_templates
+    ${cursor?'WHERE (updated_at,id)<(?,?)':''} ORDER BY updated_at DESC,id DESC LIMIT 101`, ...(cursor??[]));
+  const last = list[99];
+  return {templates:list.slice(0,100), next:list.length>100 ? JSON.stringify([last.updated_at,last.id]) : null};
 }
 
 const revision = z.number().int().positive();

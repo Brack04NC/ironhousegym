@@ -62,7 +62,7 @@ export async function confirmMemberAccessChange(req:Request,who:GymIdentity,curr
  if(!account.password_hash)throw new AuthError(403,'Accedi nuovamente con Google per confermare il cambio di ruolo o accesso.');
  if(!currentPassword)throw new AuthError(403,'Conferma con la tua password per cambiare il ruolo o l’accesso.');
  await throttle(req,account.id,'member-access-change');
- if(!await passwordMatches(currentPassword,account.password_hash))throw new AuthError(401,'La password attuale non è corretta.');
+ if(!await passwordMatches(currentPassword,account.password_hash))throw new AuthError(401,'La password attuale non è corretta.','reauthentication_failed');
 }
 export async function passwordSignIn(req:Request,identifier:string,password:string):Promise<string>{
  const normalized=identifier.trim().toLowerCase();

@@ -1,6 +1,6 @@
 # Iron House Gym Osimo
 
-L’app gestisce schede, esercizi, carichi, cardio, impostazioni dei macchinari e inviti. L’atleta lavora sui propri dati, il trainer amministra iscritti e schede ufficiali. Questa versione usa React, TypeScript, Vinext, Cloudflare Workers e D1 con migrazioni SQL Drizzle.
+L’app gestisce schede, esercizi, carichi, cardio, impostazioni dei macchinari e inviti. L’atleta lavora sui propri dati. Il trainer gestisce il catalogo e le schede ufficiali. La reception gestisce iscritti, inviti e abbonamenti degli atleti. Il proprietario può anche gestire lo staff e applicare blocchi in gruppo. Questa versione usa React, TypeScript, Vinext, Cloudflare Workers e D1 con migrazioni SQL Drizzle.
 
 ## Sviluppo locale
 
@@ -27,17 +27,27 @@ Accedi con Google e configura l’accesso con password nell’area personale. Il
 
 In **Admin → Iscritti → Modifica** puoi assegnare un codice badge, attivarlo o disattivarlo e registrare le scadenze dell’abbonamento e del certificato medico. Per riassegnare un badge, rimuovi il codice dall’anagrafica precedente. Nell’elenco puoi filtrare le due scadenze, lo stato del badge e il blocco WebApp. Il rosso segnala una scadenza passata, l’ambra una scadenza oggi o entro 30 giorni, il verde una data successiva e il grigio una data mancante. Il giorno di scadenza è incluso, secondo il calendario italiano.
 
+Nel registro degli abbonamenti i periodi adiacenti o sovrapposti estendono la copertura. Se tra la scadenza e il rinnovo restano giorni scoperti, la scadenza passata rimane visibile fino all’inizio del nuovo periodo. Il profilo, gli avvisi, i filtri e il blocco di gruppo seguono lo stesso calendario.
+
 Il flag **Blocca accesso alla WebApp** è disattivato per impostazione iniziale. La segreteria decide quando applicarlo o rimuoverlo. Le date e lo stato del badge sono indipendenti dal flag. Una copia offline recepisce il blocco al successivo contatto con il server. Le modifiche in attesa restano associate all’account e tornano sincronizzabili dopo lo sblocco.
 
 In fondo all’elenco **Iscritti**, il comando **Blocco per scadenze passate** può applicare il flag in gruppo agli atleti con almeno una delle due date già passate. Vale per tutto l’elenco, anche con filtri attivi. Tieni premuto il tasto per 3 secondi, rilascialo, leggi il numero degli atleti e conferma con le tue credenziali. Se il conteggio cambia, la conferma va ripetuta sul totale aggiornato. Puoi riattivare l’accesso dall’anagrafica individuale.
 
 All’apertura dell’area atleta un avviso mostra abbonamento e certificato medico se scaduti o in scadenza entro 30 giorni. L’avviso invita a rivolgersi al desk e si può chiudere per continuare. Nella copia offline è disponibile la scadenza dell’abbonamento. Gli avvisi email dell’abbonamento usano l’indirizzo verificato e si attivano per ambiente dopo aver configurato il mittente. [Configurazione dei promemoria email](GUIDA_ADMIN_INVITI.md#avvisi-email-per-la-scadenza-dellabbonamento)
 
+## Seguire e riprendere una scheda
+
+Scorri sul cronometro verso l’alto o il basso per cambiare serie e verso sinistra o destra per cambiare esercizio. Le frecce ai bordi fanno lo stesso. Alla fine delle serie, la freccia in basso passa all’esercizio successivo. I segni di spunta indicano le serie registrate. Quando è attiva la riduzione del movimento del dispositivo, restano visibili gli indicatori senza transizioni.
+
+Se esci da una sessione in corso, puoi riprenderla dallo storico. Senza copia sul dispositivo il server conserva le serie registrate. La ripresa parte in pausa con il cronometro a zero. Eliminare una registrazione aggiorna anche le sessioni concluse. Una sessione con solo alcune serie rimane parziale, una senza serie diventa interrotta. I tempi del cronometro non contano come serie.
+
 ## Usare le schede senza connessione
 
-Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva. In **Impostazioni → Copia locale** conferma **Questo è il mio dispositivo personale**, attiva la copia e aspetta **App pronta offline**. Se la preparazione si interrompe, usa **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.
+Prova la modalità offline con `pnpm run build` e `pnpm run start`. Sul sito pubblicato usa HTTPS. Accedi come atleta con la rete attiva. In **Impostazioni → Copia locale** conferma **Questo è il mio dispositivo personale**, attiva la copia e aspetta **App pronta offline**. Se la prima installazione si interrompe, l’app riprova al ritorno della rete. Puoi anche usare **Riprova preparazione**. Sotto **Installazione e dati sul dispositivo** trovi le istruzioni per aggiungere l’app alla schermata Home.
 
 La copia comprende le schede personali, le schede ufficiali attive assegnate, i settaggi dei macchinari e fino a 100 registrazioni confermate. Puoi registrare allenamenti su entrambe le tipologie di scheda. Nel cronometro, **Registra questa serie** aggiunge peso e ripetizioni allo storico, anche offline con la copia attiva. **Tempo** registra il parziale. Puoi modificare offline le schede personali. Gli appunti e il peso di riferimento si salvano automaticamente. Con la copia personale attiva, le modifiche offline restano sul dispositivo fino alla sincronizzazione. Se un altro dispositivo ha modificato la stessa riga, confronta le due versioni e scegli quale conservare. Con la copia disattivata, la bozza offline resta solo nella finestra aperta. Se l’API è temporaneamente indisponibile dopo un accesso valido, **Apri le schede salvate** recupera la copia del tuo account. Quando torna la rete, usa **Sincronizza** se ci sono operazioni in attesa. Se la sessione è scaduta, accedi di nuovo con lo stesso account.
+
+La copia conserva anche le sessioni aperte e le 30 più recenti già concluse. Se una scheda avanzata risulta incompleta, torna online e riapri la versione aggiornata prima di modificarla. Il server rifiuta i salvataggi da copie incomplete. Dopo una revoca confermata dal server la copia personale resta bloccata. Per recuperare le modifiche in attesa accedi di nuovo con lo stesso account.
 
 Se l’apertura della home supera tre secondi e il browser ha già preparato l’app per l’uso offline, compare **Apri la copia personale**. La home prosegue il caricamento. Se scegli la copia, il server verifica l’account e il browser apre soltanto i dati salvati per quell’atleta.
 
@@ -161,6 +171,7 @@ La migrazione 0020 revoca i vecchi link di recupero e quelli di prima attivazion
 
 - Configura un controllo HTTP esterno sul dominio effettivo del Worker. Richiedi `GET /api/health` con HTTP 200 e `schema: ready`. Segnala due tentativi consecutivi falliti al responsabile del rilascio.
 - Nei log del Worker cerca `iron.sync.request_failed` per errori lato server nelle scritture sincronizzate e `iron.cron.failed` per guasti dei job. Imposta un avviso per questi eventi tramite il destinatario operativo configurato nell’account. Una coda bloccata o in conflitto su un singolo dispositivo resta visibile all’atleta in Copia locale.
+- Per `iron.workout-reminders.dispatch` verifica gli invii in coda (`backlog`), i tentativi falliti (`retry`), le scadenze senza consegna (`expired`) e il limite tentativi raggiunto (`exhausted`). Il cron degli allenamenti riserva 30 invii ogni due minuti per una finestra di 15 minuti. Dà precedenza al primo invio e consente al massimo tre tentativi per dispositivo e occorrenza. Le comunicazioni della palestra usano un cron separato ogni cinque minuti.
 - Per `iron.reminders.dispatch` controlla `retry` e `backlog`. L’ultimo turno ha `lastTick: true`. Se il backlog è ancora positivo, restano promemoria da consegnare a fine finestra. Si possono tentare fino a 30 invii ogni cinque minuti e fino a 360 tentativi nella finestra. Le ripetizioni riducono la capacità disponibile.
 - Attiva un controllo sull’assenza del riepilogo nell’ora locale prevista dopo aver configurato VAPID. Verifica gli avvisi di esito, di errore e di mancata esecuzione su staging con il canale del responsabile. I riepiloghi contengono numeri aggregati e orari, senza i dati degli iscritti o riferimenti alle sottoscrizioni.
 

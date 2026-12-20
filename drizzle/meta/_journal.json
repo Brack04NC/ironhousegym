@@ -225,6 +225,20 @@
       "when": 1797530593915,
       "tag": "0032_workout_library",
       "breakpoints": true
+    },
+    {
+      "idx": 33,
+      "version": "6",
+      "when": 1797638844334,
+      "tag": "0033_workout_reminder_attempts",
+      "breakpoints": true
+    },
+    {
+      "idx": 34,
+      "version": "6",
+      "when": 1797638844335,
+      "tag": "0034_session_status",
+      "breakpoints": true
     }
   ]
 }

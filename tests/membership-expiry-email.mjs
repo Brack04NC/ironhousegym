@@ -101,6 +101,22 @@ try {
   assert.equal(messages.length, beforeSummer + 30);
   await dispatchMembershipExpiryEmails(env, summerDay + 300_000);
   assert.equal(messages.length, beforeSummer + 31, 'pending members progress after each bounded batch');
+  // A later renewal suppresses the current email only for uninterrupted coverage.
+  const renewal = db.prepare(`INSERT INTO membership_periods
+    (id,member_id,subscription_type,starts_on,ends_on,actor_id,recorded_at)
+    VALUES (?,?, 'Rinnovo',?,'2027-10-25','staff','2027-09-01')`);
+  for (const [id, start] of [['continuous','2027-10-09'],['gap','2027-10-10']]) {
+    addMember(id, '2027-10-08');
+    renewal.run('renew-' + id, id, start);
+    db.prepare("UPDATE members SET subscription_expires_on='2027-10-25' WHERE id=?").run(id);
+  }
+  await runAt('2027-10-07T06:00:00Z');
+  assert.deepEqual(attempts('continuous'), [['2027-10-25', 30, 'sent']]);
+  assert.deepEqual(attempts('gap'), [['2027-10-08', 1, 'sent']]);
+  await runAt('2027-10-09T06:00:00Z');
+  assert.equal(attempts('gap').length,1);
+  await runAt('2027-10-10T06:00:00Z');
+  assert.deepEqual(attempts('gap').at(-1), ['2027-10-25', 30, 'sent']);
 } finally {
   db.close();
 }

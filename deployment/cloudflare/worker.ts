@@ -19,11 +19,15 @@ export function standaloneRequest(request: Request): Request {
 const worker = {
   async scheduled(controller: ScheduledController, env: Cloudflare.Env) {
     if (!env.DB || env.AUTH_MODE !== 'standalone') return;
-    if(controller.cron===workoutReminderCron){
-      const results=await Promise.allSettled([
-        dispatchWorkoutReminders(env,controller.scheduledTime),dispatchGymAnnouncements(env,controller.scheduledTime),
-      ]);
-      if(results.some(result=>result.status==='rejected'))throw new Error('Iron House push dispatch failed');
+    const push=controller.cron===workoutReminderCron?{task:'workout-reminders',dispatch:dispatchWorkoutReminders}:
+      controller.cron==='*/5 * * * *'?{task:'gym-announcements',dispatch:dispatchGymAnnouncements}:null;
+    if(push){
+      try{
+        await push.dispatch(env,controller.scheduledTime);
+      }catch{
+        console.error({event:'iron.cron.failed',task:push.task});
+        throw new Error('Iron House scheduled task failed');
+      }
       return;
     }
     const maintenance = Promise.all([
