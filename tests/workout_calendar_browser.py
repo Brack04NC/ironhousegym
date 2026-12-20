@@ -178,14 +178,30 @@ def _check_snapshot_recovery(page, origin, api_headers):
     expect(page.get_by_text("Sincronizzato", exact=True)).to_be_visible(timeout=20000)
 
     today = page.get_by_role("region", name="Allenamento di oggi", exact=True)
+    network_state = context.new_cdp_session(page)
+
+    def report_connectivity(offline):
+        # Chromium can reset navigator.onLine on navigation while the context
+        # still blocks transport. Keep the native connectivity signal aligned.
+        network_state.send("Network.overrideNetworkState", {
+            "offline": offline, "latency": 0, "downloadThroughput": -1, "uploadThroughput": -1,
+        })
+        page.wait_for_function("offline => navigator.onLine === !offline", arg=offline)
+
     for cycle in range(2):
         context.set_offline(True)
-        page.goto(origin + "/offline")
+        response = page.goto(origin + "/offline")
+        assert response and response.from_service_worker
+        report_connectivity(True)
         expect(today.get_by_role("heading", name=title, exact=True)).to_be_visible()
         if cycle == 0:
             with page.expect_response(lambda r: "snapshot=1" in r.url) as renewed:
                 context.set_offline(False)
+                report_connectivity(False)
             assert renewed.value.ok and "advanced=1" in renewed.value.url
+            rows = [item for item in renewed.value.json()["items"] if item["workout_id"] == workout_id]
+            assert len(rows) == 1 and rows[0]["id"] == item_id
+            assert json.loads(rows[0]["advanced_json"]) == advanced
             expect(page.get_by_text("Sincronizzato", exact=True)).to_be_visible(timeout=20000)
     today.get_by_role("button", name=f"Apri scheda {title}", exact=True).click()
     page.get_by_role("button", name="Modifica scheda", exact=True).click()
@@ -195,6 +211,8 @@ def _check_snapshot_recovery(page, origin, api_headers):
     expect(editor).to_be_hidden()
     with page.expect_response(lambda r: "/api/gym" in r.url and r.request.method == "POST") as saved:
         context.set_offline(False)
+        report_connectivity(False)
+    network_state.detach()
     assert saved.value.ok, saved.value.text()
     remote = context.request.get(origin + "/api/gym?compact=1&advanced=1", headers=headers).json()
     items = [item for item in remote["items"] if item["workout_id"] == workout_id]
